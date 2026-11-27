@@ -1,7 +1,8 @@
 import { FormEvent, useCallback, useEffect, useState } from 'react'
 
 const configuredApiBase = import.meta.env.VITE_API_BASE_URL?.trim()
-const apiBase = configuredApiBase || `${window.location.protocol}//${window.location.hostname}:8000`
+const isLocal = typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+const apiBase = configuredApiBase || (isLocal ? `${window.location.protocol}//${window.location.hostname}:8000` : '')
 
 type Health = { status: string; database: string }
 type Contract = { snapshot_id: string; instrument_identifier: string; underlying: string; option_type: string; strike_price: string; expiry: string; lot_size: number; reference_spot: string; is_atm: boolean; source: string }

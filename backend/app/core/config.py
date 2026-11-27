@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     app_secret_key: str
     database_url: str = "postgresql+psycopg://nifty_app:change-me@localhost:5432/nifty_trading"
     redis_url: str = "redis://localhost:6379/0"
-    frontend_origins: str = "http://localhost:5173"
+    frontend_origins: str = "http://localhost:5173,http://127.0.0.1:5173,https://first-motilalniftyalgo-teal.vercel.app"
     auth_jwt_secret: str = ""
     auth_issuer: str = "nifty-trading-system"
     auth_audience: str = "nifty-dashboard"
