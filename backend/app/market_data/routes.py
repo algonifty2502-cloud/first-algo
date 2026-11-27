@@ -54,7 +54,7 @@ def live_data_provider_status() -> LiveDataProviderStatus:
 def import_historical_csv(
     csv_text: Annotated[str, Body(media_type="text/csv")],
     instrument_id: Annotated[str, Query(min_length=1, max_length=100)],
-    timeframe_minutes: Literal[1, 5, 15] = 1,
+    timeframe_minutes: Literal[1, 5, 15] = 5,
     db: Session = Depends(get_db),
 ) -> CandleBatchResult:
     try:
@@ -90,7 +90,7 @@ def import_historical_csv(
 @router.get("/candles", response_model=list[CandleResponse])
 def read_candles(
     instrument_id: Annotated[str, Query(min_length=1, max_length=100)],
-    timeframe_minutes: Literal[1, 5, 15] = 1,
+    timeframe_minutes: Literal[1, 5, 15] = 5,
     start: datetime | None = None,
     end: datetime | None = None,
     limit: Annotated[int, Query(ge=1, le=10000)] = 5000,

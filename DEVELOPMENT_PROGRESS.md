@@ -15,6 +15,7 @@
 | 9. Automation engine | Entry mapping finalized and deterministic 5-minute setup/volume rules implemented with synthetic fixtures; runtime remains fail-closed until live market data connects |
 | 10. Backtesting and validation | Pending actual NIFTY ATM CE 5-minute candles and the finalized entry mapping; no performance results claimed |
 | 11. Multi-broker architecture (Angel One, Zerodha Kite, Motilal Oswal) | Complete; independent adapters, common protocol, single-broker routing, paper simulation, fail-closed live safeguards, and multi-broker dashboard verified |
+| 12. 5-Minute Chart Lock & Topbar Paper/Live Switch | Complete; strictly 5-minute timeframe locked across UI and backend, interactive topbar Paper/Live toggle switch with confirmation, and local Vite proxy configured |
 
 ## Phase 1 completed tasks
 
@@ -205,3 +206,22 @@
   - Displays masked account ID, token expiry, available cash, used margin, open positions count, and order counts.
   - Highlighted "Active Execution Broker" badge across dashboard header, overview, order book, and trade history.
   - Tagged broker name on every order and trade record.
+
+## Phase 12: 5-Minute Chart Lock, Topbar Paper/Live Switch & Vite Proxy
+
+- **5-Minute Chart Lock**:
+  - Locked chart timeframe strictly to `5 minutes` across the dashboard (Overview price action panel and Live chart panel).
+  - Removed redundant 1-minute and 15-minute dropdown options to prevent conflicting candle analyses with the 5-minute LL-LH strategy engine.
+  - Aligned backend candle defaults (`read_candles`, `import_historical_csv`, `get_candles`) to 5 minutes.
+
+- **Topbar Paper / Live Mode Toggle Switch**:
+  - Implemented interactive toggle switch in the dashboard topbar replacing the static pill:
+    - Dedicated direct buttons for `PAPER` and `LIVE` plus a sliding track toggle.
+    - Neon green indicator dot and border styling when in safe Paper mode.
+    - Pulsing red alert indicator and accent styling when in Live mode.
+    - Guarded with an explicit confirmation dialog before activating real-money execution.
+    - Retained clear display of the currently selected execution broker route (`ROUTE: ANGEL ONE`).
+
+- **Localhost Proxy & Relative Routing**:
+  - Configured Vite development server reverse proxy in `vite.config.ts` mapping `/api` to `http://127.0.0.1:8000`.
+  - Unified `apiBase` to relative `''` for both local development and Vercel production rewrites, ensuring seamless cookie management and zero CORS friction.

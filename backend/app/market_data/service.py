@@ -214,7 +214,7 @@ def get_candles(
     start: datetime | None = None,
     end: datetime | None = None,
     limit: int = 5000,
-    timeframe_minutes: Literal[1, 5, 15] = 1,
+    timeframe_minutes: Literal[1, 5, 15] = 5,
 ) -> list[CandleRecord]:
     direct_statement = select(CandleRecord).where(
         CandleRecord.instrument_id == instrument_id,
