@@ -150,7 +150,7 @@ class LiveTradingReadinessService:
             db.execute(text("SELECT 1"))
             inspector = inspect(db.bind)
             tables = set(inspector.get_table_names())
-            required_tables = {"users", "market_candles", "detected_patterns", "paper_orders", "paper_positions", "risk_settings"}
+            required_tables = {"app_users", "market_candles", "detected_patterns", "paper_orders", "paper_positions", "risk_settings"}
             missing = required_tables - tables
             if missing:
                 blockers.append(f"Missing required database tables: {', '.join(missing)}")
