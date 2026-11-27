@@ -147,3 +147,77 @@
   .mode-switch-control { padding: 3px 6px; gap: 6px; }
   .mode-toggle-btn { font-size: 8px; }
 }
+
+/* Live Trading Readiness Gate UI */
+.readiness-header-actions { display: flex; gap: 10px; align-items: center; }
+.readiness-status-banner {
+  margin-top: 18px;
+  padding: 20px 24px;
+  border-radius: 8px;
+  border: 1px solid #36452f;
+  background: #151e13;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 20px;
+}
+.readiness-status-banner.blocked {
+  border-color: #6a4925;
+  background: #251c14;
+}
+.readiness-status-banner.failing {
+  border-color: #792a2f;
+  background: #281417;
+}
+.readiness-big-badge {
+  display: inline-block;
+  padding: 6px 12px;
+  border-radius: 4px;
+  font: 11px 'DM Mono', monospace;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+}
+.readiness-big-badge.ready {
+  background: #2b401f;
+  color: #bde474;
+  border: 1px solid #577d33;
+}
+.readiness-big-badge.blocked {
+  background: #3d2c17;
+  color: #e5b974;
+  border: 1px solid #75552b;
+}
+.readiness-big-badge.failing {
+  background: #421b20;
+  color: #f17871;
+  border: 1px solid #84323b;
+}
+.status-banner-left p { margin: 8px 0 0; color: #a4b2c4; font-size: 11px; }
+.status-banner-meta { display: flex; flex-direction: column; gap: 6px; font-size: 11px; color: #8797ab; text-align: right; }
+.status-banner-meta strong { color: #d3dde9; }
+.warning-text { color: #e2be79 !important; }
+.readiness-metric-grid { margin-top: 16px; }
+.readiness-checks-container { margin-top: 24px; }
+.readiness-check-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
+@media (max-width: 900px) { .readiness-check-grid { grid-template-columns: 1fr; } }
+.readiness-check-card {
+  border: 1px solid #283341;
+  background: #131922;
+  border-radius: 6px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.readiness-check-card.pass { border-left: 3px solid #78a53a; }
+.readiness-check-card.blocked { border-left: 3px solid #cc9a47; }
+.readiness-check-card.fail { border-left: 3px solid #d94943; }
+.chk-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.chk-category { font: 8px 'DM Mono', monospace; color: #7e8f9f; letter-spacing: 0.08em; text-transform: uppercase; }
+.chk-title { margin: 2px 0 4px; font-size: 13px; font-weight: 600; color: #d8e2ec; }
+.chk-code { color: #627183; font-size: 8px; margin-bottom: 8px; display: inline-block; }
+.chk-summary { color: #9bb0c4; font-size: 11px; line-height: 1.5; margin: 0; }
+.chk-blockers { margin-top: 10px; padding: 8px 10px; background: #221a17; border: 1px solid #4a3424; border-radius: 4px; font-size: 10px; color: #deb77e; }
+.chk-blockers ul { margin: 4px 0 0 16px; padding: 0; }
+.chk-remediation { margin-top: 8px; font-size: 10px; color: #7f95ac; border-top: 1px dashed #24303e; padding-top: 6px; }
+.chk-remediation strong { color: #a6bbd1; }

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 from typing import Any
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.db import get_db
+from app.readiness.service import live_readiness_service
 
 from app.broker.base import (
     BrokerFunds,
@@ -56,10 +60,26 @@ def set_active_broker(body: SetActiveBrokerRequest) -> dict[str, Any]:
 
 
 @router.put("/live/enable")
-def enable_live_trading(body: EnableLiveTradingRequest) -> dict[str, Any]:
-    """Enable LIVE trading for the selected broker. Fail-closed safeguard enforced."""
+def enable_live_trading(
+    body: EnableLiveTradingRequest | None = None,
+    db: Session | None = Depends(get_db),
+) -> dict[str, Any]:
+    """Enable LIVE trading for the selected broker. Strictly guarded by Live Trading Readiness Gate."""
+    if not isinstance(db, Session):
+        raise HTTPException(
+            status_code=409,
+            detail="Live trading is disabled. Active readiness verification requires database session.",
+        )
+    req = body or EnableLiveTradingRequest(confirmation=False)
+    user_id = db.info.get("user_id")
+    report = live_readiness_service.evaluate_readiness(db, user_id=str(user_id) if user_id else None)
+    if not report.can_enable_live:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Live Trading is BLOCKED by Readiness Gate: {report.blockers_count} critical check(s) unresolved. Resolve blockers in Live Readiness page.",
+        )
     try:
-        return multi_broker_registry.enable_live_trading(confirmation=body.confirmation)
+        return multi_broker_registry.enable_live_trading(confirmation=req.confirmation)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -211,7 +231,7 @@ def legacy_motilal_test_connection() -> dict[str, Any]:
 
 
 @legacy_motilal_router.post("/live/enable")
-def enable_live_trading() -> dict:
+def legacy_enable_live_trading() -> dict:
     raise HTTPException(
         status_code=409,
         detail="Live trading is disabled. Successful UAT reconciliation and a separate explicit authorization are required first.",
@@ -219,5 +239,5 @@ def enable_live_trading() -> dict:
 
 
 @legacy_motilal_router.post("/live/disable")
-def disable_live_trading() -> dict:
+def legacy_disable_live_trading() -> dict:
     return {"execution_mode": "PAPER", "live_trading_enabled": False}

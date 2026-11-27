@@ -49,8 +49,14 @@ class MultiBrokerRegistry:
     def selected_broker(self) -> BrokerType:
         return self._selected_broker
 
+    def get_selected_broker(self) -> BrokerType:
+        return self._selected_broker
+
     @property
     def execution_mode(self) -> ExecutionMode:
+        return self._execution_mode
+
+    def get_execution_mode(self) -> ExecutionMode:
         return self._execution_mode
 
     @property
@@ -106,7 +112,6 @@ class MultiBrokerRegistry:
         return {
             "execution_mode": "PAPER",
             "live_trading_enabled": False,
-            "message": "Safe PAPER execution mode restored.",
         }
 
     def get_summary(self) -> dict[str, Any]:
@@ -150,6 +155,13 @@ class MultiBrokerRegistry:
                 )
 
         is_live = self._execution_mode == ExecutionMode.LIVE and self._live_trading_enabled
+        if is_live and order.side.value == "BUY":
+            # Continuous live readiness check before new entries
+            if not status.connected:
+                raise PermissionError("Live order submission blocked: Active broker session disconnected.")
+            if not self._live_trading_enabled:
+                raise PermissionError("Live order submission blocked: Live trading gate is not armed.")
+
         logger.info(
             "Routing %s %d %s to %s (Mode: %s)",
             order.side.value,

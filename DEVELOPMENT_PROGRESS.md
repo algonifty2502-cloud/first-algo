@@ -16,6 +16,7 @@
 | 10. Backtesting and validation | Pending actual NIFTY ATM CE 5-minute candles and the finalized entry mapping; no performance results claimed |
 | 11. Multi-broker architecture (Angel One, Zerodha Kite, Motilal Oswal) | Complete; independent adapters, common protocol, single-broker routing, paper simulation, fail-closed live safeguards, and multi-broker dashboard verified |
 | 12. 5-Minute Chart Lock & Topbar Paper/Live Switch | Complete; strictly 5-minute timeframe locked across UI and backend, interactive topbar Paper/Live toggle switch with confirmation, and local Vite proxy configured |
+| 13. Live Trading Readiness Gate (20 Checks) | Complete; centralized LiveTradingReadinessService enforcing 20 strict checkpoints, backend-enforced live gate, continuous health monitor, dedicated Live Readiness dashboard, and LIVE_READINESS_REPORT.md produced |
 
 ## Phase 1 completed tasks
 
@@ -225,3 +226,46 @@
 - **Localhost Proxy & Relative Routing**:
   - Configured Vite development server reverse proxy in `vite.config.ts` mapping `/api` to `http://127.0.0.1:8000`.
   - Unified `apiBase` to relative `''` for both local development and Vercel production rewrites, ensuring seamless cookie management and zero CORS friction.
+
+## Phase 13: Live Trading Readiness Gate (20 Checks) & Continuous Health Monitoring
+
+- **Central LiveTradingReadinessService**:
+  - Built comprehensive readiness verification engine in `backend/app/readiness/service.py` independently testing 20 distinct critical safety checkpoints:
+    1. `CHECK_01_NEON_DATABASE`: NeonDB connection, tables, transactions, schema persistence.
+    2. `CHECK_02_MARKET_DATA_API`: Live market data provider authentication and 5-min candle stream.
+    3. `CHECK_03_CANDLE_VALIDATION`: 5-min timeframe validation, 09:15-15:30 session alignment, uniqueness.
+    4. `CHECK_04_LL_LH_STRATEGY`: LL → LH → LL → bullish breakout non-repainting rules.
+    5. `CHECK_05_VOLUME_RULE`: Breakout volume > 1.0x average of prior 5 completed 5-min candles.
+    6. `CHECK_06_CONTRACT_SELECTION`: Verified session NIFTY ATM CE contract selection.
+    7. `CHECK_07_TOKEN_VALIDITY`: Contract expiry, strike price, and lot size validity.
+    8. `CHECK_08_RISK_BRACKETS`: Fill-based 10% Stop Loss and 20% Profit Target bracket rules.
+    9. `CHECK_09_CAPITAL_MAX_LOSS`: Total capital, capital allocation %, and daily maximum loss limit.
+    10. `CHECK_10_BROKER_AUTH`: Active broker authentication and valid session token.
+    11. `CHECK_11_BROKER_FUNDS_MARGIN`: Broker funds, cash available, and margin requirements.
+    12. `CHECK_12_ORDER_CAPABILITY`: BUY entry and SELL exit execution protocol capability.
+    13. `CHECK_13_FILL_HANDLING`: PARTIALLY_FILLED, REJECTED, PENDING, CANCELLED state handling.
+    14. `CHECK_14_POSITION_RECONCILIATION`: Broker/application position reconciliation.
+    15. `CHECK_15_ONE_POSITION_GUARD`: Strict single open position invariant system-wide.
+    16. `CHECK_16_EMERGENCY_STOP`: Emergency stop switch and STOP ALGO entry halting.
+    17. `CHECK_17_SQUARE_OFF_1515`: 15:15 IST intraday automatic square-off enforcement.
+    18. `CHECK_18_RESTART_RECOVERY`: Cold restart recovery from persistent PostgreSQL storage.
+    19. `CHECK_19_JWT_AUTH_ISOLATION`: JWT authentication, tenant isolation, and CSRF protection.
+    20. `CHECK_20_AUDIT_LOGGING_SECRETS`: Audit event logging and secret masking.
+
+- **Backend Readiness Gate Enforcement**:
+  - `PUT /api/v1/brokers/live/enable` and `/api/v1/readiness/live/enable` strictly invoke `evaluate_readiness()` and block activation with HTTP 409 if any critical check is `FAIL`, `BLOCKED`, or `NOT_TESTED`.
+  - Frontend-only bypass is impossible; backend independently guards live activation and order routing.
+  - Continuous monitor (`/api/v1/readiness/monitor`) periodically checks database, market data, broker, and risk state.
+
+- **Live Readiness Dashboard**:
+  - Added dedicated Live Readiness tab in navigation (`🛡 Live Readiness`).
+  - Overall status banner (`READY FOR LIVE TRADING`, `LIVE TRADING BLOCKED`, or `SYSTEM FAILING`).
+  - Active broker display, verification timestamp, summary cards (Total, Passed, Blocked, Failed).
+  - Detailed cards for all 20 checks with category, status badge, summary, blockers, and remediation steps.
+  - Active `↻ Run Verification` button and disabled `Enable Live Mode` button until all checks pass.
+
+- **Reports & Verification**:
+  - Produced `LIVE_READINESS_REPORT.md` documenting the complete assessment.
+  - Verified 5 unit tests in `tests/test_live_readiness.py` passing 100%.
+  - Verified full test suite (75 tests) passing cleanly.
+  - Frontend production build (`npm run build`) completed with 0 errors.

@@ -19,7 +19,40 @@ type BrokerStatus = { provider: string; connected: boolean; account_id_masked: s
 type BrokerType = 'ANGEL_ONE' | 'ZERODHA' | 'MOTILAL_OSWAL'
 type BrokerConnection = { broker: BrokerType; display_name: string; connected: boolean; account_id_masked: string | null; token_expiry: string | null; execution_mode: string; live_trading_enabled: boolean; is_selected_for_execution: boolean; available_funds: string | null; used_margin: string | null; positions_count: number; orders_count: number; blockers: string[]; message: string }
 type MultiBrokerSummary = { selected_broker: BrokerType; execution_mode: string; live_trading_enabled: boolean; brokers: BrokerConnection[] }
-type Page = 'overview' | 'chart' | 'contracts' | 'positions' | 'orders' | 'trades' | 'brokers' | 'risk' | 'strategy' | 'system'
+type Page = 'overview' | 'chart' | 'contracts' | 'positions' | 'orders' | 'trades' | 'brokers' | 'readiness' | 'risk' | 'strategy' | 'system'
+
+type CheckStatus = 'PASS' | 'FAIL' | 'BLOCKED' | 'NOT_TESTED'
+type OverallStatus = 'READY' | 'BLOCKED' | 'FAILING'
+type ReadinessCheckItem = {
+  code: string
+  title: string
+  category: string
+  status: CheckStatus
+  is_critical: boolean
+  summary: string
+  details: Record<string, unknown>
+  blockers: string[]
+  remediation: string
+  verified_at: string
+}
+type ReadinessSummary = {
+  total_checks: number
+  passed: number
+  blocked: number
+  failed: number
+  not_tested: number
+}
+type ReadinessReport = {
+  overall_status: OverallStatus
+  can_enable_live: boolean
+  selected_broker: string
+  execution_mode: string
+  summary: ReadinessSummary
+  blockers_count: number
+  critical_failures: string[]
+  checks: ReadinessCheckItem[]
+  evaluated_at: string
+}
 
 class ApiError extends Error {
   constructor(message: string, readonly statusCode: number) { super(message) }
@@ -203,6 +236,8 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const [notice, setNotice] = useState('')
   const [loading, setLoading] = useState(true)
   const [timeframe, setTimeframe] = useState(5)
+  const [readinessReport, setReadinessReport] = useState<ReadinessReport | null>(null)
+  const [verifyingReadiness, setVerifyingReadiness] = useState(false)
   const [form, setForm] = useState({ spot: '', step: '', lot: '', expiry: '' })
   const [capitalForm, setCapitalForm] = useState({ total_capital: '', brokerage_per_order: '', transaction_cost_pct: '' })
   const [riskForm, setRiskForm] = useState({ capital_allocation_pct: '', daily_max_loss: '', square_off_time: '15:15' })
@@ -211,19 +246,21 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const refresh = useCallback(async () => {
     setLoading(true)
     setError('')
-    const [h, p, a, r, s, o, t, provider, automation, broker, mb] = await Promise.allSettled([
+    const [h, p, a, r, s, o, t, provider, automation, broker, mb, readi] = await Promise.allSettled([
       request<Health>('/api/v1/health'), request<Portfolio>('/api/v1/portfolio/summary'), request<{ total_capital: string | null; brokerage_per_order: string | null; transaction_cost_pct: string | null }>('/api/v1/portfolio/account'), request<Risk>('/api/v1/risk/settings'),
       request<Selected>('/api/v1/options/session/contract'), request<Order[]>('/api/v1/paper/orders?limit=100'), request<Trade[]>('/api/v1/paper/trades?limit=100'),
       request<LiveProviderStatus>('/api/v1/market-data/provider/status'),
       request<AutomationStatus>('/api/v1/strategy/automation/status'),
       request<BrokerStatus>('/api/v1/broker/motilal/status'),
       request<MultiBrokerSummary>('/api/v1/brokers/summary'),
+      request<ReadinessReport>('/api/v1/readiness/report'),
     ])
     if (h.status === 'fulfilled') setHealth(h.value); else { setHealth(null); setError(h.reason instanceof Error ? h.reason.message : 'API unavailable') }
     setLiveProvider(provider.status === 'fulfilled' ? provider.value : { connected: false, provider: null, status: 'disconnected', message: 'Live market data is not connected.' })
     setAutomationStatus(automation.status === 'fulfilled' ? automation.value : null)
     setBrokerStatus(broker.status === 'fulfilled' ? broker.value : null)
     if (mb.status === 'fulfilled') setMultiBrokers(mb.value)
+    if (readi.status === 'fulfilled') setReadinessReport(readi.value)
     if (p.status === 'fulfilled') setPortfolio(p.value)
     if (a.status === 'fulfilled') {
       setCapitalForm({ total_capital: a.value.total_capital ?? '', brokerage_per_order: a.value.brokerage_per_order ?? '', transaction_cost_pct: a.value.transaction_cost_pct ?? '' })
@@ -319,11 +356,30 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
 
   async function handleToggleLiveMode(enable: boolean) {
     if (enable) {
+      if (readinessReport && !readinessReport.can_enable_live) {
+        setPage('readiness')
+        setError(`Live Trading BLOCKED by Readiness Gate: ${readinessReport.blockers_count} critical check(s) unresolved. Resolve blockers below before enabling live trading.`)
+        return
+      }
       const ok = window.confirm('CAUTION: Enabling LIVE mode allows the algorithm to place REAL orders using real funds on the selected broker. Proceed?')
       if (!ok) return
       await runAction(() => request('/api/v1/brokers/live/enable', { method: 'PUT', body: JSON.stringify({ confirmation: true }) }), 'Live trading enabled.')
     } else {
       await runAction(() => request('/api/v1/brokers/live/disable', { method: 'PUT' }), 'Reverted to safe PAPER mode.')
+    }
+  }
+
+  async function handleRunReadinessVerification() {
+    setVerifyingReadiness(true)
+    setError('')
+    try {
+      const rep = await request<ReadinessReport>('/api/v1/readiness/verify', { method: 'POST' })
+      setReadinessReport(rep)
+      setNotice(`Readiness verification complete: ${rep.summary.passed}/20 passed. Status: ${rep.overall_status}.`)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Readiness verification failed')
+    } finally {
+      setVerifyingReadiness(false)
     }
   }
 
@@ -335,6 +391,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     ['orders', 'Order history', '≡'],
     ['trades', 'Trade history', '⇄'],
     ['brokers', 'Multi-Broker', '⚡'],
+    ['readiness', 'Live Readiness', '🛡'],
     ['risk', 'Risk management', '⚙'],
     ['strategy', 'Strategy', '⌘'],
     ['system', 'System & logs', '⋯'],
@@ -478,6 +535,99 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
             </div>
           </section>
         </div>}
+        {page === 'readiness' && <section className="panel full-panel">
+          <div className="panel-head">
+            <div>
+              <span className="eyebrow">PRODUCTION READINESS GATE · 20 CRITICAL CHECKS</span>
+              <h2>Live Trading Readiness Assessment</h2>
+              <p className="subheading">Live trading can only be armed when every single critical check passes. Fail-closed security is independently enforced by the backend.</p>
+            </div>
+            <div className="readiness-header-actions">
+              <button className="secondary-button" disabled={verifyingReadiness} onClick={() => void handleRunReadinessVerification()}>
+                {verifyingReadiness ? 'Verifying system…' : '↻ Run Verification'}
+              </button>
+              {multiBrokers?.live_trading_enabled ? (
+                <button className="danger-button" style={{ marginTop: 0 }} onClick={() => void handleToggleLiveMode(false)}>Revert to Safe Paper Mode</button>
+              ) : (
+                <button
+                  className="primary-button"
+                  disabled={!readinessReport?.can_enable_live || saving}
+                  onClick={() => void handleToggleLiveMode(true)}
+                  title={readinessReport?.can_enable_live ? 'Enable live trading with real funds' : `Blocked: ${readinessReport?.blockers_count ?? 'Unverified'} check(s) unresolved`}
+                >
+                  Enable Live Mode
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className={`readiness-status-banner ${readinessReport?.overall_status === 'READY' ? 'ready' : readinessReport?.overall_status === 'FAILING' ? 'failing' : 'blocked'}`}>
+            <div className="status-banner-left">
+              <span className={`readiness-big-badge ${readinessReport?.overall_status === 'READY' ? 'ready' : readinessReport?.overall_status === 'FAILING' ? 'failing' : 'blocked'}`}>
+                {readinessReport?.overall_status === 'READY' ? 'READY FOR LIVE TRADING' : readinessReport?.overall_status === 'FAILING' ? 'SYSTEM FAILING - UNRESOLVED ERRORS' : 'LIVE TRADING BLOCKED'}
+              </span>
+              <p>{readinessReport?.overall_status === 'READY' ? 'All 20 safety and broker checks have passed. Live trading can be authorized.' : `${readinessReport?.blockers_count ?? 0} critical requirement(s) are currently preventing live mode activation. All blockers must be resolved first.`}</p>
+            </div>
+            <div className="status-banner-meta">
+              <span>Selected Broker: <strong>{(readinessReport?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</strong></span>
+              <span>Execution Mode: <strong>{multiBrokers?.execution_mode ?? 'PAPER'}</strong></span>
+              <span>Last Checked: <strong className="mono">{readinessReport ? new Date(readinessReport.evaluated_at).toLocaleTimeString('en-IN') : 'Pending'}</strong></span>
+            </div>
+          </div>
+
+          <div className="metric-grid readiness-metric-grid">
+            <div className="metric-card">
+              <div className="metric-top"><span>TOTAL CHECKS</span><i className="metric-icon">✓</i></div>
+              <strong>{readinessReport?.summary.total_checks ?? 20}</strong>
+              <small>Comprehensive checks</small>
+            </div>
+            <div className="metric-card">
+              <div className="metric-top"><span>VERIFIED PASS</span><i className="metric-icon positive">●</i></div>
+              <strong className="positive">{readinessReport?.summary.passed ?? 0}</strong>
+              <small>Passed verification</small>
+            </div>
+            <div className="metric-card">
+              <div className="metric-top"><span>BLOCKED</span><i className="metric-icon warning">▲</i></div>
+              <strong className="warning-text">{readinessReport?.summary.blocked ?? 0}</strong>
+              <small>Missing API / config</small>
+            </div>
+            <div className="metric-card">
+              <div className="metric-top"><span>FAILING</span><i className="metric-icon negative">✕</i></div>
+              <strong className="negative">{readinessReport?.summary.failed ?? 0}</strong>
+              <small>Direct test failures</small>
+            </div>
+          </div>
+
+          <div className="readiness-checks-container">
+            <h3 className="section-title">Independent Readiness Verifications ({readinessReport?.checks.length ?? 0} Checks)</h3>
+            <div className="readiness-check-grid">
+              {(readinessReport?.checks ?? []).map((chk) => (
+                <div key={chk.code} className={`readiness-check-card ${chk.status.toLowerCase()}`}>
+                  <div className="chk-top">
+                    <span className="chk-category">{chk.category}</span>
+                    <span className={`status-badge ${chk.status === 'PASS' ? 'filled' : chk.status === 'FAIL' ? 'rejected' : 'pending'}`}>
+                      {chk.status}
+                    </span>
+                  </div>
+                  <h4 className="chk-title">{chk.title}</h4>
+                  <span className="chk-code mono">{chk.code}</span>
+                  <p className="chk-summary">{chk.summary}</p>
+                  {chk.blockers.length > 0 && (
+                    <div className="chk-blockers">
+                      <strong>Blockers:</strong>
+                      <ul>{chk.blockers.map((b, i) => <li key={i}>{b}</li>)}</ul>
+                    </div>
+                  )}
+                  {chk.remediation && (
+                    <div className="chk-remediation">
+                      <strong>Action:</strong> {chk.remediation}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>}
         {page === 'risk' && <div className="settings-grid"><section className="panel full-panel"><span className="eyebrow">CAPITAL & COST ASSUMPTIONS</span><h2>Portfolio settings</h2><p className="subheading">Values are user supplied. No broker fee assumptions are prefilled.</p><form className="form-grid" onSubmit={saveCapital}><Field label="Total capital (₹)" value={capitalForm.total_capital} onChange={(v) => setCapitalForm({ ...capitalForm, total_capital: v })} type="number" required /><Field label="Brokerage per order (₹)" value={capitalForm.brokerage_per_order} onChange={(v) => setCapitalForm({ ...capitalForm, brokerage_per_order: v })} type="number" /><Field label="Transaction cost (%)" value={capitalForm.transaction_cost_pct} onChange={(v) => setCapitalForm({ ...capitalForm, transaction_cost_pct: v })} type="number" /><button className="primary-button" disabled={saving}>{saving ? 'Saving…' : 'Save portfolio settings'}</button></form><div className="notice-strip">Current capital: {money(portfolio?.total_capital ?? null)} · Cost estimates {portfolio?.cost_estimate_configured ? 'configured' : 'not configured'}.</div></section><section className="panel full-panel"><span className="eyebrow">ENTRY GUARDRAILS</span><h2>Risk management</h2><p className="subheading">Stop loss and target are fixed by the project rules.</p><form className="form-grid" onSubmit={saveRisk}><Field label="Capital allocation (%)" value={riskForm.capital_allocation_pct} onChange={(v) => setRiskForm({ ...riskForm, capital_allocation_pct: v })} type="number" /><Field label="Daily maximum loss (₹)" value={riskForm.daily_max_loss} onChange={(v) => setRiskForm({ ...riskForm, daily_max_loss: v })} type="number" /><label className="field"><span>Intraday square-off (IST)</span><input type="time" value={riskForm.square_off_time} onChange={(e) => setRiskForm({ ...riskForm, square_off_time: e.target.value })} /></label><button className="primary-button" disabled={saving}>{saving ? 'Saving…' : 'Save risk settings'}</button></form><div className="guardrail-list"><Guard label="Stop loss" value="10% of actual average fill" /><Guard label="Target" value="20% of actual average fill" /><Guard label="Open positions" value="Maximum 1 · sequential trades allowed" /><Guard label="Emergency stop" value={risk?.emergency_stop ? 'Active' : 'Inactive'} /></div><button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} disabled={saving} onClick={() => void runAction(() => request('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) }), risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.')}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Activate emergency stop'}</button></section></div>}
         {page === 'strategy' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">CONFIRMED ENTRY RULE · NO INDICATORS</span><h2>LL-LH BUY CE automation</h2></div><span className="tag">{automationStatus?.setup_state ?? 'CHECKING'}</span></div><div className="strategy-warning"><strong>{automationStatus?.reason ?? 'Checking live market readiness.'}</strong><p>The entry mapping is finalized: confirmed first LL → confirmed LH → confirmed second LL strictly below the first → completed green 5-minute candle close strictly above the LH. Wick-only breaks and incomplete candles do not qualify.</p></div><div className="guardrail-list"><Guard label="Pattern sequence" value={automationStatus?.entry_mapping ?? 'Loading approved rules'} /><Guard label="Volume filter" value={`Breakout volume > ${automationStatus?.volume_rule.multiplier ?? '1.0'}× average of previous ${automationStatus?.volume_rule.lookback_completed_candles ?? 5} completed 5-minute candles`} /><Guard label="Volume validity" value="All six volumes must be present, valid, and greater than zero; equality fails" /><Guard label="Setup status" value={automationStatus?.setup_state ?? 'Checking'} /><Guard label="Live feed" value={automationStatus?.live_data_connected ? 'Connected' : 'LIVE DATA NOT CONNECTED'} /><Guard label="Execution" value="Paper only · live orders disabled" /></div><h3 className="section-title">Stored pattern events · {patterns.length}</h3>{patterns.length ? <div className="table-wrap"><table><thead><tr><th>Confirmed</th><th>Lower low</th><th>Lower high</th><th>Event</th></tr></thead><tbody>{patterns.map((p) => <tr key={p.event_id}><td>{dateTime(p.confirmed_at)}</td><td>{p.lower_low_price} · {dateTime(p.lower_low_at)}</td><td>{p.lower_high_price} · {dateTime(p.lower_high_at)}</td><td className="mono">{p.event_id.slice(0, 12)}</td></tr>)}</tbody></table></div> : <Empty title="No stored pattern events" detail="Stored structure history is separate from the live-only automation feed." />}</section>}
         {page === 'system' && <div className="settings-grid"><section className="panel full-panel"><span className="eyebrow">SYSTEM CONNECTIONS</span><h2>Service status</h2><div className="guardrail-list"><Guard label="API" value={health?.status === 'ok' ? 'Connected' : error ? 'Unavailable' : 'Checking'} /><Guard label="Database" value={health?.database ?? 'Checking'} /><Guard label="Execution mode" value={brokerStatus?.execution_mode ?? 'PAPER'} /><Guard label="Algorithm" value="Stopped" /><Guard label="Market data" value={liveProvider.connected ? 'Connected' : 'LIVE DATA NOT CONNECTED'} /></div><button className="secondary-button" onClick={() => void refresh()} disabled={loading}>{loading ? 'Checking…' : 'Refresh connections'}</button></section><section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">BROKER ACCOUNT</span><h2>Motilal Oswal</h2></div><span className="tag">{brokerStatus?.connected ? 'CONNECTED' : 'NOT CONNECTED'}</span></div><div className="strategy-warning"><strong>{brokerStatus?.message ?? 'Checking broker readiness'}</strong><p>The current official API documentation conflicts on authentication: its API reference describes legacy token login, while its FAQ requires OAuth. Live broker calls remain disabled until Motilal Oswal confirms the current OAuth flow and this app passes UAT.</p></div><div className="guardrail-list"><Guard label="Account ID" value={brokerStatus?.account_id_masked ?? 'Unavailable'} /><Guard label="Account funds" value={brokerStatus?.available_funds ?? 'Unavailable'} /><Guard label="Used margin" value={brokerStatus?.used_margin ?? 'Unavailable'} /><Guard label="Live positions / holdings / orders" value="Unavailable until authenticated" /><Guard label="Execution mode" value="PAPER · default" /></div><div className="broker-actions"><button className="secondary-button" disabled title={brokerStatus?.blockers.join(' ')}>Connect Motilal Oswal</button><button className="secondary-button" disabled title="Requires a supported OAuth session">Test Connection</button><button className="primary-button" disabled title="Requires successful UAT and separate explicit authorization">Enable Live Trading</button><button className="secondary-button" disabled={!brokerStatus?.live_trading_enabled} title="Live trading cannot be enabled in the current configuration">Disable Live Trading</button></div><div className="notice-strip"><strong>Outstanding setup</strong>{brokerStatus?.blockers.map((item) => <div key={item}>• {item}</div>)}</div></section><section className="panel full-panel"><span className="eyebrow">ORDER SAFETY</span><h2>Live execution safeguards</h2><div className="guardrail-list"><Guard label="Mode" value="PAPER only" /><Guard label="Live broker requests" value="Disabled" /><Guard label="Emergency stop" value={risk?.emergency_stop ? 'Active' : 'Inactive'} /></div><button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} disabled={saving} onClick={() => void runAction(() => request('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) }), risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.')}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Emergency Stop'}</button></section><section className="panel full-panel log-panel"><div className="panel-head"><div><span className="eyebrow">PERSISTED AUDIT EVENTS</span><h2>System logs</h2></div><button className="text-action" onClick={() => void request<LogEntry[]>('/api/v1/system/logs?limit=200').then(setLogs).catch((reason) => setError(reason instanceof Error ? reason.message : 'Could not load system logs'))}>Refresh logs ↻</button></div>{logs.length ? <div className="log-list">{logs.map((log) => <article className="log-entry" key={log.id}><span className={`log-level ${log.severity.toLowerCase()}`}>{log.severity}</span><div className="log-copy"><div><strong>{log.event.replaceAll('_', ' ')}</strong><span>{log.category}</span></div><p>{log.message}</p>{log.instrument_identifier && <small>{log.instrument_identifier}</small>}</div><time>{dateTime(log.created_at)}</time></article>)}</div> : <Empty title="No audit events recorded" detail="User settings, market data imports, contract selection, and paper execution activity will appear here." />}</section></div>}

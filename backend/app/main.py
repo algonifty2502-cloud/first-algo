@@ -21,6 +21,7 @@ from app.execution.routes import router as paper_router
 from app.portfolio.routes import router as portfolio_router
 from app.audit.routes import router as system_router
 from app.broker.routes import router as broker_router, legacy_motilal_router
+from app.readiness.routes import router as readiness_router
 from app.auth.routes import router as auth_router, require_authenticated_user
 
 configure_logging()
@@ -63,7 +64,7 @@ async def enforce_cookie_csrf(request: Request, call_next):
     return await call_next(request)
 app.include_router(router)
 app.include_router(auth_router)
-for protected_router in (market_data_router, strategy_router, options_router, risk_router, paper_router, portfolio_router, system_router, broker_router, legacy_motilal_router):
+for protected_router in (market_data_router, strategy_router, options_router, risk_router, paper_router, portfolio_router, system_router, broker_router, legacy_motilal_router, readiness_router):
     app.include_router(protected_router, dependencies=[Depends(require_authenticated_user)])
 
 
