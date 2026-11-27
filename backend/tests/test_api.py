@@ -1,0 +1,104 @@
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from app.api.routes import health, root
+from app.core.config import Settings
+from app.main import app
+from app.market_data.routes import live_data_provider_status
+from app.strategy.routes import automation_status, start_automation
+from fastapi import HTTPException
+from app.broker.routes import broker_readiness, connect, enable_live_trading, disable_live_trading
+
+
+def test_root_reports_safe_paper_only_state() -> None:
+    assert root() == {
+        "service": "NIFTY LL-LH Trading System",
+        "stage": "development",
+        "execution_mode": "paper_only",
+    }
+
+
+def test_health_checks_database_connection() -> None:
+    engine = create_engine("sqlite+pysqlite://")
+    try:
+        with Session(engine) as session:
+            result = health(session)
+    finally:
+        engine.dispose()
+
+    assert result == {"status": "ok", "database": "connected"}
+
+
+def test_health_route_is_registered() -> None:
+    paths = app.openapi()["paths"]
+    assert "/api/v1/health" in paths
+    assert "/api/v1/strategy/patterns" in paths
+    assert "/api/v1/options/session/contract" in paths
+    assert "/api/v1/portfolio/summary" in paths
+    assert "/api/v1/system/logs" in paths
+    assert "/api/v1/market-data/provider/status" in paths
+    assert "/api/v1/strategy/automation/status" in paths
+    assert "/api/v1/strategy/automation/start" in paths
+    assert "/api/v1/broker/motilal/status" in paths
+    assert "/api/v1/broker/motilal/connect" in paths
+    assert "/api/v1/broker/motilal/test-connection" in paths
+    assert "/api/v1/broker/motilal/live/enable" in paths
+
+
+def test_automation_status_reports_approved_rule_but_requires_live_data():
+    status = automation_status()
+
+    assert status["entry_mapping_approved"] is True
+    assert status["volume_rule"]["lookback_completed_candles"] == 5
+    assert status["volume_rule"]["multiplier"] == "1.0"
+    assert status["live_data_connected"] is False
+    assert status["start_enabled"] is False
+
+
+def test_start_automation_fails_closed_without_live_provider():
+    try:
+        start_automation()
+    except HTTPException as error:
+        assert error.status_code == 409
+        assert "LIVE DATA NOT CONNECTED" in error.detail
+    else:
+        raise AssertionError("automation must remain stopped without live data")
+
+
+def test_broker_status_is_paper_only_and_does_not_expose_account_secrets():
+    state = broker_readiness()
+    assert state["connected"] is False
+    assert state["execution_mode"] == "PAPER"
+    assert state["live_trading_enabled"] is False
+    assert state["live_order_calls_enabled"] is False
+    assert state["account_id_masked"] is None
+    assert any("OAuth" in item for item in state["blockers"])
+
+
+def test_broker_live_actions_fail_closed_and_disable_returns_to_paper():
+    for action in (connect, enable_live_trading):
+        try:
+            action()
+        except HTTPException as error:
+            assert error.status_code == 409
+        else:
+            raise AssertionError("broker action must remain blocked")
+    assert disable_live_trading() == {"execution_mode": "PAPER", "live_trading_enabled": False}
+
+
+def test_live_market_data_fails_closed_when_no_adapter_is_connected() -> None:
+    status = live_data_provider_status()
+
+    assert status.connected is False
+    assert status.status == "disconnected"
+    assert status.provider is None
+    assert "no live market data api" in status.message.lower()
+
+
+def test_postgres_url_uses_installed_psycopg_driver() -> None:
+    settings = Settings(
+        app_secret_key="test-only",
+        database_url="postgresql://test-user:test-password@localhost/test-db",
+    )
+
+    assert settings.database_url.startswith("postgresql+psycopg://")

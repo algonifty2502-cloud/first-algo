@@ -1,0 +1,240 @@
+from datetime import date, datetime
+from decimal import Decimal, ROUND_HALF_UP
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from app.audit.service import record_event
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
+
+from app.options.models import (
+    OptionContractRecord,
+    OptionMasterEntryRecord,
+    OptionMasterSnapshotRecord,
+    SelectedInstrumentRecord,
+)
+from app.options.schemas import OptionContract, SimulatedMasterRequest
+
+MARKET_TZ = ZoneInfo("Asia/Kolkata")
+
+
+class ContractSelectionError(ValueError):
+    pass
+
+
+class ContractLockedError(ContractSelectionError):
+    pass
+
+
+def current_session_date() -> date:
+    return datetime.now(MARKET_TZ).date()
+
+
+def _insert_do_nothing(db: Session, model, rows: list[dict], conflict_columns: list[str]):
+    dialect = db.bind.dialect.name if db.bind else ""
+    if dialect == "postgresql":
+        return db.execute(
+            pg_insert(model).values(rows).on_conflict_do_nothing(index_elements=conflict_columns)
+        )
+    if dialect == "sqlite":
+        return db.execute(
+            sqlite_insert(model).values(rows).on_conflict_do_nothing(index_elements=conflict_columns)
+        )
+    raise ValueError("Simulated instrument master supports PostgreSQL or SQLite")
+
+
+def build_simulated_master(
+    db: Session, request: SimulatedMasterRequest
+) -> tuple[str, list[OptionContractRecord], OptionMasterSnapshotRecord, list[OptionMasterEntryRecord]]:
+    today = current_session_date()
+    if request.expiry < today:
+        raise ContractSelectionError("expiry must not be in the past")
+    atm_strike = (request.reference_spot / request.strike_step).quantize(
+        Decimal("1"), rounding=ROUND_HALF_UP
+    ) * request.strike_step
+    snapshot_id = uuid4().hex
+    snapshot = OptionMasterSnapshotRecord(
+        snapshot_id=snapshot_id,
+        reference_spot=request.reference_spot,
+        strike_step=request.strike_step,
+        lot_size=request.lot_size,
+        expiry=request.expiry,
+    )
+    db.add(snapshot)
+    db.flush()
+    contract_rows: list[dict] = []
+    entry_rows: list[dict] = []
+    for offset in (-2, -1, 0, 1, 2):
+        strike = atm_strike + request.strike_step * offset
+        if strike <= 0:
+            continue
+        identifier = f"SIM:NIFTY:{request.expiry:%Y%m%d}:{format(strike.normalize(), 'f')}:CE"
+        contract_rows.append({
+            "instrument_identifier": identifier,
+            "underlying": "NIFTY",
+            "segment": "OPTIONS",
+            "option_type": "CE",
+            "strike_price": strike,
+            "expiry": request.expiry,
+            "source": "simulated",
+        })
+        entry_rows.append({
+            "user_id": db.info.get("user_id"),
+            "snapshot_id": snapshot_id,
+            "instrument_identifier": identifier,
+            "is_atm": strike == atm_strike,
+        })
+
+    try:
+        _insert_do_nothing(db, OptionContractRecord, contract_rows, ["instrument_identifier"])
+        _insert_do_nothing(db, OptionMasterEntryRecord, entry_rows, ["user_id", "snapshot_id", "instrument_identifier"])
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    entries = list(db.scalars(
+        select(OptionMasterEntryRecord)
+        .where(OptionMasterEntryRecord.snapshot_id == snapshot_id)
+        .order_by(OptionMasterEntryRecord.instrument_identifier)
+    ))
+    contracts = [db.get(OptionContractRecord, entry.instrument_identifier) for entry in entries]
+    contracts = [contract for contract in contracts if contract is not None]
+    return snapshot_id, contracts, snapshot, entries
+
+
+def list_contracts(
+    db: Session, snapshot_id: str
+) -> list[tuple[OptionMasterEntryRecord, OptionContractRecord, OptionMasterSnapshotRecord]]:
+    statement = (
+        select(OptionMasterEntryRecord, OptionContractRecord, OptionMasterSnapshotRecord)
+        .join(OptionContractRecord, OptionContractRecord.instrument_identifier == OptionMasterEntryRecord.instrument_identifier)
+        .join(OptionMasterSnapshotRecord, OptionMasterSnapshotRecord.snapshot_id == OptionMasterEntryRecord.snapshot_id)
+        .where(OptionMasterEntryRecord.snapshot_id == snapshot_id)
+        .order_by(OptionContractRecord.strike_price)
+    )
+    return list(db.execute(statement).all())
+
+
+def get_selected_contract(
+    db: Session, session_date: date | None = None
+) -> tuple[
+    SelectedInstrumentRecord,
+    OptionMasterEntryRecord,
+    OptionContractRecord,
+    OptionMasterSnapshotRecord,
+] | None:
+    session_date = session_date or current_session_date()
+    selected = _selected_for_session(db, session_date)
+    if selected is None:
+        return None
+    entry = db.get(
+        OptionMasterEntryRecord,
+        (selected.snapshot_id, selected.instrument_identifier),
+    )
+    contract = db.get(OptionContractRecord, selected.instrument_identifier)
+    snapshot = db.get(OptionMasterSnapshotRecord, selected.snapshot_id)
+    if entry is None or contract is None or snapshot is None:
+        return None
+    return selected, entry, contract, snapshot
+
+
+def select_contract(
+    db: Session,
+    snapshot_id: str,
+    instrument_identifier: str,
+    session_date: date | None = None,
+) -> tuple[
+    SelectedInstrumentRecord,
+    OptionMasterEntryRecord,
+    OptionContractRecord,
+    OptionMasterSnapshotRecord,
+]:
+    session_date = session_date or current_session_date()
+    entry = db.get(OptionMasterEntryRecord, (snapshot_id, instrument_identifier))
+    contract = db.get(OptionContractRecord, instrument_identifier)
+    snapshot = db.get(OptionMasterSnapshotRecord, snapshot_id)
+    if entry is None or contract is None or snapshot is None:
+        raise ContractSelectionError("contract is not present in the selected simulated master snapshot")
+    if contract.underlying != "NIFTY" or contract.segment != "OPTIONS" or contract.option_type != "CE":
+        raise ContractSelectionError("only NIFTY options call contracts are supported")
+    if not entry.is_atm:
+        raise ContractSelectionError("selected contract must be marked ATM in the chosen snapshot")
+    if contract.expiry < session_date:
+        raise ContractSelectionError("contract expiry is before the current trading session")
+
+    selected = _selected_for_session(db, session_date)
+    if selected and selected.algo_locked:
+        raise ContractLockedError("selected contract is locked while the algorithm is running")
+    if selected is None:
+        selected = SelectedInstrumentRecord(
+            session_date=session_date,
+            snapshot_id=snapshot_id,
+            instrument_identifier=instrument_identifier,
+        )
+        db.add(selected)
+    else:
+        selected.snapshot_id = snapshot_id
+        selected.instrument_identifier = instrument_identifier
+        selected.selected_at = datetime.now(MARKET_TZ)
+        selected.unlocked_at = None
+    record_event(db, category="options", event="contract_selected",
+                 message="User selected the simulated ATM CE contract",
+                 instrument_identifier=instrument_identifier,
+                 details={"snapshot_id": snapshot_id, "session_date": str(session_date)})
+    db.commit()
+    db.refresh(selected)
+    return selected, entry, contract, snapshot
+
+
+def set_algo_lock(db: Session, locked: bool, session_date: date | None = None) -> SelectedInstrumentRecord:
+    session_date = session_date or current_session_date()
+    selected = _selected_for_session(db, session_date)
+    if selected is None:
+        raise ContractSelectionError("select a valid contract before starting the algorithm")
+    selected.algo_locked = locked
+    now = datetime.now(MARKET_TZ)
+    if locked:
+        selected.locked_at = now
+        selected.unlocked_at = None
+    else:
+        selected.unlocked_at = now
+    record_event(db, category="automation", event="contract_lock_changed",
+                 message="Selected contract session lock changed",
+                 instrument_identifier=selected.instrument_identifier,
+                 details={"locked": locked, "session_date": str(session_date)})
+    db.commit()
+    db.refresh(selected)
+    return selected
+
+
+def contract_to_schema(
+    entry: OptionMasterEntryRecord,
+    contract: OptionContractRecord,
+    snapshot: OptionMasterSnapshotRecord,
+) -> OptionContract:
+    return OptionContract(
+        snapshot_id=snapshot.snapshot_id,
+        instrument_identifier=contract.instrument_identifier,
+        underlying=contract.underlying,
+        segment=contract.segment,
+        option_type=contract.option_type,
+        strike_price=contract.strike_price,
+        expiry=contract.expiry,
+        lot_size=snapshot.lot_size,
+        reference_spot=snapshot.reference_spot,
+        is_atm=entry.is_atm,
+        source=contract.source,
+    )
+
+
+def _selected_for_session(db: Session, session_date: date) -> SelectedInstrumentRecord | None:
+    user_id = db.info.get("user_id")
+    statement = select(SelectedInstrumentRecord).where(SelectedInstrumentRecord.session_date == session_date)
+    if user_id:
+        statement = statement.where(SelectedInstrumentRecord.user_id == user_id)
+    else:
+        statement = statement.where(SelectedInstrumentRecord.user_id.is_(None))
+    return db.scalar(statement)

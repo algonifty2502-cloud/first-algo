@@ -1,0 +1,73 @@
+import logging
+import secrets
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi import Depends
+from sqlalchemy import text
+
+from app.api.routes import router
+from app.core.config import get_settings
+from app.core.logging import configure_logging
+from app.db import engine
+from app.market_data.provider import simulated_provider
+from app.market_data.routes import router as market_data_router
+from app.strategy.routes import router as strategy_router
+from app.options.routes import router as options_router
+from app.risk.routes import router as risk_router
+from app.execution.routes import router as paper_router
+from app.portfolio.routes import router as portfolio_router
+from app.audit.routes import router as system_router
+from app.broker.routes import router as broker_router
+from app.auth.routes import router as auth_router, require_authenticated_user
+
+configure_logging()
+logger = logging.getLogger(__name__)
+settings = get_settings()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+        logger.info("Database connectivity verified")
+    except Exception:
+        logger.exception("Database is unavailable during startup")
+    yield
+    await simulated_provider.stop_all()
+    engine.dispose()
+
+
+app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],
+)
+
+
+@app.middleware("http")
+async def enforce_cookie_csrf(request: Request, call_next):
+    if request.method not in {"GET", "HEAD", "OPTIONS"} and (
+        request.cookies.get("nifty_access") or request.cookies.get("nifty_refresh")
+    ):
+        cookie_token = request.cookies.get("nifty_csrf", "")
+        header_token = request.headers.get("x-csrf-token", "")
+        if not cookie_token or not header_token or not secrets.compare_digest(cookie_token, header_token):
+            return JSONResponse(status_code=403, content={"detail": "CSRF validation failed"})
+    return await call_next(request)
+app.include_router(router)
+app.include_router(auth_router)
+for protected_router in (market_data_router, strategy_router, options_router, risk_router, paper_router, portfolio_router, system_router, broker_router):
+    app.include_router(protected_router, dependencies=[Depends(require_authenticated_user)])
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled error while processing %s", request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})

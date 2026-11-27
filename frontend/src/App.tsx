@@ -1,0 +1,356 @@
+import { FormEvent, useCallback, useEffect, useState } from 'react'
+
+const configuredApiBase = import.meta.env.VITE_API_BASE_URL?.trim()
+const apiBase = configuredApiBase || `${window.location.protocol}//${window.location.hostname}:8000`
+
+type Health = { status: string; database: string }
+type Contract = { snapshot_id: string; instrument_identifier: string; underlying: string; option_type: string; strike_price: string; expiry: string; lot_size: number; reference_spot: string; is_atm: boolean; source: string }
+type Selected = { contract: Contract; algo_locked: boolean; session_date: string }
+type Candle = { timestamp: string; open: string; high: string; low: string; close: string; volume: number; instrument_id: string; timeframe_minutes: number; source: string }
+type Position = { id: number; instrument_identifier: string; quantity: number; average_entry_price: string; stop_loss_price: string; target_price: string; opened_at: string }
+type Order = { order_id: string; instrument_identifier: string; side: string; requested_quantity: number; filled_quantity: number; average_fill_price: string | null; reference_price: string; status: string; created_at: string }
+type Trade = { id: number; instrument_identifier: string; entry_quantity: number; exit_quantity: number; average_entry_price: string; average_exit_price: string | null; gross_realized_pnl: string; transaction_costs: string; net_realized_pnl: string; status: string; opened_at: string; closed_at: string | null }
+type Portfolio = { total_capital: string | null; available_capital: string | null; used_capital: string; open_positions: Position[]; closed_positions: number; realized_gross_pnl: string; realized_pnl: string; unrealized_pnl: string | null; daily_realized_pnl: string; daily_unrealized_pnl: string | null; daily_pnl: string; winning_trades: number; losing_trades: number; break_even_trades: number; win_rate_pct: string | null; brokerage_and_cost_estimate: string; cost_estimate_configured: boolean; latest_mark_price: string | null; latest_mark_at: string | null }
+type Risk = { capital_allocation_pct: string | null; daily_max_loss: string | null; square_off_time: string; emergency_stop: boolean; stop_loss_pct: number; profit_target_pct: number }
+type LogEntry = { id: number; category: string; severity: 'INFO' | 'WARNING' | 'ERROR'; event: string; message: string; instrument_identifier: string | null; details: Record<string, unknown> | null; created_at: string }
+type LiveProviderStatus = { connected: boolean; provider: string | null; status: 'connected' | 'disconnected'; message: string }
+type AutomationStatus = { automation: string; setup_state: string; entry_mapping: string; entry_mapping_approved: boolean; volume_rule: { lookback_completed_candles: number; multiplier: string; comparison: string; approval: string }; live_data_connected: boolean; start_enabled: boolean; reason: string; execution_mode: string; live_order_execution: boolean }
+type BrokerStatus = { provider: string; connected: boolean; account_id_masked: string | null; execution_mode: 'PAPER' | 'LIVE'; live_trading_enabled: boolean; available_funds: string | null; used_margin: string | null; positions: unknown[] | null; holdings: unknown[] | null; orders: unknown[] | null; live_order_calls_enabled: boolean; blockers: string[]; message: string }
+type Page = 'overview' | 'chart' | 'contracts' | 'positions' | 'orders' | 'trades' | 'risk' | 'strategy' | 'system'
+
+class ApiError extends Error {
+  constructor(message: string, readonly statusCode: number) { super(message) }
+}
+
+class SessionExpiredError extends Error {
+  constructor() { super('Your session has expired. Please sign in again.') }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers)
+  if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
+  const csrf = document.cookie.split('; ').find((item) => item.startsWith('nifty_csrf='))?.split('=').slice(1).join('=')
+  if (csrf && !['GET', 'HEAD', 'OPTIONS'].includes((init?.method ?? 'GET').toUpperCase())) headers.set('X-CSRF-Token', decodeURIComponent(csrf))
+  let response = await fetch(`${apiBase}${path}`, { ...init, headers, credentials: 'include' })
+  if (response.status === 401 && !path.startsWith('/api/v1/auth/')) {
+    try { await refreshSession() }
+    catch (reason) {
+      if (reason instanceof SessionExpiredError) window.dispatchEvent(new Event('nifty-auth-expired'))
+      throw reason
+    }
+    const newCsrf = document.cookie.split('; ').find((item) => item.startsWith('nifty_csrf='))?.split('=').slice(1).join('=')
+    if (newCsrf && !['GET', 'HEAD', 'OPTIONS'].includes((init?.method ?? 'GET').toUpperCase())) headers.set('X-CSRF-Token', decodeURIComponent(newCsrf))
+    response = await fetch(`${apiBase}${path}`, { ...init, headers, credentials: 'include' })
+    if (response.status === 401) window.dispatchEvent(new Event('nifty-auth-expired'))
+  }
+  if (!response.ok) {
+    const body = await response.json().catch(() => null) as { detail?: string } | null
+    throw new ApiError(body?.detail ?? `Request failed (${response.status})`, response.status)
+  }
+  return response.json() as Promise<T>
+}
+
+type AppUser = { id: string; full_name: string; client_id: string; email: string; role: string }
+let refreshPromise: Promise<void> | null = null
+async function refreshSession(): Promise<void> {
+  if (!refreshPromise) {
+    const headers = new Headers({ 'Content-Type': 'application/json' })
+    const csrf = document.cookie.split('; ').find((item) => item.startsWith('nifty_csrf='))?.split('=').slice(1).join('=')
+    if (csrf) headers.set('X-CSRF-Token', decodeURIComponent(csrf))
+    refreshPromise = fetch(`${apiBase}/api/v1/auth/refresh`, { method: 'POST', headers, credentials: 'include' }).then((response) => {
+      if (response.status === 401) throw new SessionExpiredError()
+      if (!response.ok) throw new ApiError(response.status === 403 ? 'Session check was blocked. Check CSRF and cookie settings.' : 'Could not verify your session right now.', response.status)
+    }).finally(() => { refreshPromise = null })
+  }
+  return refreshPromise
+}
+
+const money = (value: string | null | undefined) => value == null ? '—' : `₹${Number(value).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+const dateTime = (value: string | null | undefined) => value ? new Date(value).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'
+
+export default function App() {
+  type AuthState = { status: 'LOADING' | 'AUTHENTICATED' | 'UNAUTHENTICATED' | 'UNAVAILABLE'; user?: AppUser }
+  const [auth, setAuth] = useState<AuthState>({ status: 'LOADING' })
+  const [retryAuthCheck, setRetryAuthCheck] = useState(0)
+  const [screen, setScreen] = useState<'sign_in' | 'sign_up' | 'forgot' | 'reset' | 'verify'>('sign_in')
+  const [token, setToken] = useState('')
+
+  useEffect(() => {
+    let active = true
+    const expired = () => setAuth({ status: 'UNAUTHENTICATED' })
+    window.addEventListener('nifty-auth-expired', expired)
+    const hash = window.location.hash
+    if (hash.startsWith('#reset=')) { setToken(decodeURIComponent(hash.slice(7))); setScreen('reset') }
+    if (hash.startsWith('#verify=')) { setToken(decodeURIComponent(hash.slice(8))); setScreen('verify') }
+    setAuth({ status: 'LOADING' })
+    const init = async () => {
+      try {
+        const result = await request<{ user: AppUser }>('/api/v1/auth/me')
+        if (active) setAuth({ status: 'AUTHENTICATED', user: result.user })
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.statusCode !== 401) {
+          if (active) setAuth({ status: 'UNAVAILABLE' })
+          return
+        }
+        try {
+          await refreshSession()
+          const result = await request<{ user: AppUser }>('/api/v1/auth/me')
+          if (active) setAuth({ status: 'AUTHENTICATED', user: result.user })
+        } catch (refreshError) {
+          if (!active) return
+          if (refreshError instanceof SessionExpiredError || (refreshError instanceof ApiError && refreshError.statusCode === 401)) {
+            setAuth({ status: 'UNAUTHENTICATED' })
+          } else {
+            setAuth({ status: 'UNAVAILABLE' })
+          }
+        }
+      }
+    }
+    void init()
+    return () => { active = false; window.removeEventListener('nifty-auth-expired', expired) }
+  }, [retryAuthCheck])
+
+  if (auth.status === 'LOADING') return <div className="auth-screen"><div className="auth-card"><span className="brand-mark">N</span><p>Checking your secure session…</p></div></div>
+  if (auth.status === 'UNAVAILABLE') return <div className="auth-screen"><section className="auth-card"><div className="auth-brand"><span className="brand-mark">N</span><span>NIFTY <small>SYSTEM DESK</small></span></div><h1>Can’t verify your session</h1><p className="auth-copy">The server did not confirm your session. Your sign-in state has been kept; check the connection and try again.</p><button className="primary-button auth-submit" onClick={() => setRetryAuthCheck((value) => value + 1)}>Retry connection</button><button className="auth-back" onClick={() => setAuth({ status: 'UNAUTHENTICATED' })}>Go to sign in</button></section></div>
+  if (auth.status === 'UNAUTHENTICATED') return <AuthScreen screen={screen} setScreen={setScreen} token={token} setToken={setToken} onSignedIn={(user) => setAuth({ status: 'AUTHENTICATED', user })} />
+  return <DashboardApp user={auth.user!} onSignOut={() => setAuth({ status: 'UNAUTHENTICATED' })} />
+}
+
+function AuthScreen({ screen, setScreen, token, setToken, onSignedIn }: {
+  screen: 'sign_in' | 'sign_up' | 'forgot' | 'reset' | 'verify'
+  setScreen: (screen: 'sign_in' | 'sign_up' | 'forgot' | 'reset' | 'verify') => void
+  token: string; setToken: (token: string) => void; onSignedIn: (user: AppUser) => void
+}) {
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [showPassword, setShowPassword] = useState(false)
+  const [fields, setFields] = useState({ full_name: '', client_id: '', email: '', password: '', confirm: '' })
+  const title = screen === 'sign_up' ? 'Create your account' : screen === 'forgot' ? 'Reset your password' : screen === 'reset' ? 'Choose a new password' : screen === 'verify' ? 'Verify your email' : 'Welcome back'
+  const submit = async (event: FormEvent) => {
+    event.preventDefault(); setError(''); setNotice(''); setBusy(true)
+    try {
+      if (screen === 'sign_up') {
+        if (fields.password !== fields.confirm) throw new Error('Passwords do not match')
+        const result = await request<{ message: string; verification_required: boolean }>('/api/v1/auth/signup', { method: 'POST', body: JSON.stringify({ full_name: fields.full_name, client_id: fields.client_id, email: fields.email, password: fields.password }) })
+        setNotice(result.verification_required ? 'Account created. Check your email to verify, then sign in.' : 'Account created. Sign in to continue.')
+        setScreen('sign_in')
+      } else if (screen === 'sign_in') {
+        await request<{ user: AppUser }>('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({ client_id: fields.client_id, password: fields.password }) })
+        let session: { user: AppUser }
+        try {
+          session = await request<{ user: AppUser }>('/api/v1/auth/me')
+        } catch (error) {
+          if (!(error instanceof ApiError) || error.statusCode !== 401) throw error
+          await refreshSession()
+          session = await request<{ user: AppUser }>('/api/v1/auth/me')
+        }
+        onSignedIn(session.user)
+      } else if (screen === 'forgot') {
+        const result = await request<{ message: string }>('/api/v1/auth/forgot-password', { method: 'POST', body: JSON.stringify({ email: fields.email }) })
+        setNotice(result.message)
+      } else if (screen === 'reset') {
+        if (fields.password !== fields.confirm) throw new Error('Passwords do not match')
+        const result = await request<{ message: string }>('/api/v1/auth/reset-password', { method: 'POST', body: JSON.stringify({ token, password: fields.password }) })
+        setNotice(result.message); setToken(''); window.history.replaceState(null, '', window.location.pathname); setScreen('sign_in')
+      } else {
+        const result = await request<{ message: string }>('/api/v1/auth/verify-email', { method: 'POST', body: JSON.stringify({ token }) })
+        setNotice(result.message); setToken(''); window.history.replaceState(null, '', window.location.pathname); setScreen('sign_in')
+      }
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Request failed') }
+    finally { setBusy(false) }
+  }
+  return <main className="auth-screen"><section className="auth-card">
+    <div className="auth-brand"><span className="brand-mark">N</span><span>NIFTY <small>SYSTEM DESK</small></span></div>
+    <p className="eyebrow">PAPER TRADING · INDIA</p><h1>{title}</h1>
+    <p className="auth-copy">Secure access to your personal trading workspace.</p>
+    <form onSubmit={(event) => void submit(event)}>
+      {screen === 'sign_up' && <label className="auth-field">Full name<input required minLength={2} maxLength={120} autoComplete="name" value={fields.full_name} onChange={(e) => setFields({ ...fields, full_name: e.target.value })} /></label>}
+      {(screen === 'sign_in' || screen === 'sign_up') && <label className="auth-field">Client ID<input required minLength={3} maxLength={30} autoComplete="username" value={fields.client_id} onChange={(e) => setFields({ ...fields, client_id: e.target.value })} /></label>}
+      {(screen === 'sign_up' || screen === 'forgot') && <label className="auth-field">Email<input required type="email" autoComplete="email" value={fields.email} onChange={(e) => setFields({ ...fields, email: e.target.value })} /></label>}
+      {(screen === 'sign_in' || screen === 'sign_up' || screen === 'reset') && <label className="auth-field">{screen === 'reset' ? 'New password' : 'Password'}<span className="password-row"><input required minLength={screen === 'sign_in' ? 1 : 12} maxLength={256} type={showPassword ? 'text' : 'password'} autoComplete={screen === 'sign_in' ? 'current-password' : 'new-password'} value={fields.password} onChange={(e) => setFields({ ...fields, password: e.target.value })} /><button type="button" onClick={() => setShowPassword(!showPassword)}>{showPassword ? 'Hide' : 'Show'}</button></span></label>}
+      {(screen === 'sign_up' || screen === 'reset') && <label className="auth-field">Confirm password<input required minLength={12} maxLength={256} type={showPassword ? 'text' : 'password'} autoComplete="new-password" value={fields.confirm} onChange={(e) => setFields({ ...fields, confirm: e.target.value })} /></label>}
+      {screen === 'verify' && <p className="auth-copy">Confirm your email address to finish setting up your account.</p>}
+      {error && <p className="auth-error" role="alert">{error}</p>}{notice && <p className="auth-notice" role="status">{notice}</p>}
+      <button className="primary-button auth-submit" disabled={busy}>{busy ? 'Please wait…' : screen === 'sign_in' ? 'Sign in' : screen === 'sign_up' ? 'Create account' : screen === 'forgot' ? 'Send reset link' : screen === 'reset' ? 'Save new password' : 'Verify email'}</button>
+    </form>
+    <div className="auth-links">{screen === 'sign_in' && <><button onClick={() => setScreen('forgot')}>Forgot password?</button><button onClick={() => setScreen('sign_up')}>Create account</button></>}{screen !== 'sign_in' && <button onClick={() => { setScreen('sign_in'); setError(''); setNotice('') }}>Back to sign in</button>}</div>
+  </section></main>
+}
+
+function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => void }) {
+  const [page, setPage] = useState<Page>('overview')
+  const [health, setHealth] = useState<Health | null>(null)
+  const [liveProvider, setLiveProvider] = useState<LiveProviderStatus>({ connected: false, provider: null, status: 'disconnected', message: 'Live market data is not connected.' })
+  const [automationStatus, setAutomationStatus] = useState<AutomationStatus | null>(null)
+  const [brokerStatus, setBrokerStatus] = useState<BrokerStatus | null>(null)
+  const [portfolio, setPortfolio] = useState<Portfolio | null>(null)
+  const [risk, setRisk] = useState<Risk | null>(null)
+  const [selected, setSelected] = useState<Selected | null>(null)
+  const [contracts, setContracts] = useState<Contract[]>([])
+  const [candles, setCandles] = useState<Candle[]>([])
+  const [orders, setOrders] = useState<Order[]>([])
+  const [trades, setTrades] = useState<Trade[]>([])
+  const [patterns, setPatterns] = useState<Array<{ event_id: string; lower_low_at: string; lower_low_price: string; lower_high_at: string; lower_high_price: string; confirmed_at: string }>>([])
+  const [logs, setLogs] = useState<LogEntry[]>([])
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [timeframe, setTimeframe] = useState(1)
+  const [form, setForm] = useState({ spot: '', step: '', lot: '', expiry: '' })
+  const [capitalForm, setCapitalForm] = useState({ total_capital: '', brokerage_per_order: '', transaction_cost_pct: '' })
+  const [riskForm, setRiskForm] = useState({ capital_allocation_pct: '', daily_max_loss: '', square_off_time: '15:15' })
+  const [saving, setSaving] = useState(false)
+
+  const refresh = useCallback(async () => {
+    setLoading(true)
+    setError('')
+    const [h, p, a, r, s, o, t, provider, automation, broker] = await Promise.allSettled([
+      request<Health>('/api/v1/health'), request<Portfolio>('/api/v1/portfolio/summary'), request<{ total_capital: string | null; brokerage_per_order: string | null; transaction_cost_pct: string | null }>('/api/v1/portfolio/account'), request<Risk>('/api/v1/risk/settings'),
+      request<Selected>('/api/v1/options/session/contract'), request<Order[]>('/api/v1/paper/orders?limit=100'), request<Trade[]>('/api/v1/paper/trades?limit=100'),
+      request<LiveProviderStatus>('/api/v1/market-data/provider/status'),
+      request<AutomationStatus>('/api/v1/strategy/automation/status'),
+      request<BrokerStatus>('/api/v1/broker/motilal/status'),
+    ])
+    if (h.status === 'fulfilled') setHealth(h.value); else { setHealth(null); setError(h.reason instanceof Error ? h.reason.message : 'API unavailable') }
+    setLiveProvider(provider.status === 'fulfilled' ? provider.value : { connected: false, provider: null, status: 'disconnected', message: 'Live market data is not connected.' })
+    setAutomationStatus(automation.status === 'fulfilled' ? automation.value : null)
+    setBrokerStatus(broker.status === 'fulfilled' ? broker.value : null)
+    if (p.status === 'fulfilled') setPortfolio(p.value)
+    if (a.status === 'fulfilled') {
+      setCapitalForm({ total_capital: a.value.total_capital ?? '', brokerage_per_order: a.value.brokerage_per_order ?? '', transaction_cost_pct: a.value.transaction_cost_pct ?? '' })
+    }
+    if (r.status === 'fulfilled') { setRisk(r.value); setRiskForm({ capital_allocation_pct: r.value.capital_allocation_pct ?? '', daily_max_loss: r.value.daily_max_loss ?? '', square_off_time: r.value.square_off_time.slice(0, 5) }) }
+    setSelected(s.status === 'fulfilled' ? s.value : null)
+    if (o.status === 'fulfilled') setOrders(o.value)
+    if (t.status === 'fulfilled') setTrades(t.value)
+    setLoading(false)
+  }, [])
+
+  useEffect(() => { void refresh() }, [refresh])
+
+  const instrument = selected?.contract.instrument_identifier ?? portfolio?.open_positions[0]?.instrument_identifier
+  useEffect(() => {
+    if (!instrument) { setCandles([]); setPatterns([]); return }
+    let alive = true
+    const params = new URLSearchParams({ instrument_id: instrument, timeframe_minutes: String(timeframe), limit: '500' })
+    Promise.allSettled([
+      request<Candle[]>(`/api/v1/market-data/candles?${params}`), request<typeof patterns>(`/api/v1/strategy/patterns?instrument_id=${encodeURIComponent(instrument)}&limit=100`),
+    ]).then(([c, p]) => { if (!alive) return; setCandles(c.status === 'fulfilled' ? c.value : []); setPatterns(p.status === 'fulfilled' ? p.value : []) })
+    return () => { alive = false }
+  }, [instrument, timeframe])
+
+  useEffect(() => {
+    if (page !== 'contracts' || !selected) return
+    void request<Contract[]>(`/api/v1/options/contracts?snapshot_id=${selected.contract.snapshot_id}`).then(setContracts).catch(() => setContracts([]))
+  }, [page, selected])
+
+  useEffect(() => {
+    if (page !== 'system') return
+    void request<LogEntry[]>('/api/v1/system/logs?limit=200').then(setLogs).catch(() => setLogs([]))
+  }, [page, notice])
+
+  async function runAction(action: () => Promise<unknown>, success: string) {
+    setSaving(true); setError(''); setNotice('')
+    try { await action(); setNotice(success); await refresh() }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'The request could not be completed') }
+    finally { setSaving(false) }
+  }
+
+  async function createMaster(event: FormEvent) {
+    event.preventDefault()
+    setSaving(true); setError(''); setNotice('')
+    try {
+      const result = await request<{ snapshot_id: string; contracts: Contract[] }>('/api/v1/options/simulated-master', { method: 'POST', body: JSON.stringify({ reference_spot: form.spot, strike_step: form.step, lot_size: Number(form.lot), expiry: form.expiry }) })
+      setContracts(result.contracts); setNotice('Simulated candidates are ready. Review and manually select one.');
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not create candidate list') }
+    finally { setSaving(false) }
+  }
+
+  async function chooseContract(contract: Contract) {
+    await runAction(() => request('/api/v1/options/session/contract', { method: 'POST', body: JSON.stringify({ snapshot_id: contract.snapshot_id, instrument_identifier: contract.instrument_identifier }) }), 'ATM CE selected for this session.')
+  }
+
+  async function saveCapital(event: FormEvent) {
+    event.preventDefault()
+    await runAction(async () => {
+      const body = { total_capital: capitalForm.total_capital, brokerage_per_order: capitalForm.brokerage_per_order || null, transaction_cost_pct: capitalForm.transaction_cost_pct || null }
+      await request('/api/v1/portfolio/account', { method: 'PUT', body: JSON.stringify(body) })
+    }, 'Portfolio settings saved.')
+  }
+
+  async function saveRisk(event: FormEvent) {
+    event.preventDefault()
+    await runAction(() => request('/api/v1/risk/settings', { method: 'PUT', body: JSON.stringify({ capital_allocation_pct: riskForm.capital_allocation_pct || null, daily_max_loss: riskForm.daily_max_loss || null, square_off_time: riskForm.square_off_time }) }), 'Risk settings saved.')
+  }
+
+  const nav: Array<[Page, string, string]> = [['overview', 'Overview', '⌂'], ['chart', 'Live chart', '⌁'], ['contracts', 'ATM CE selection', '◇'], ['positions', 'Positions', '▣'], ['orders', 'Order history', '≡'], ['trades', 'Trade history', '⇄'], ['risk', 'Risk management', '⚙'], ['strategy', 'Strategy', '⌘'], ['system', 'System & broker', '⋯']]
+
+  return <div className="app-shell">
+    <aside className="sidebar">
+      <div className="brand"><span className="brand-mark">N</span><span>NIFTY<span className="brand-sub">SYSTEM DESK</span></span></div>
+      <div className="session-label">PAPER TRADING · INDIA</div>
+      <nav aria-label="Dashboard pages">{nav.map(([key, label, icon]) => <button key={key} title={label} aria-label={label} aria-current={page === key ? 'page' : undefined} className={`nav-item ${page === key ? 'active' : ''}`} onClick={() => { setPage(key); setError(''); setNotice('') }}><span className="nav-icon" aria-hidden="true">{icon}</span>{label}</button>)}</nav>
+      <div className="side-bottom"><span className={`tiny-dot ${health?.status === 'ok' ? 'on' : ''}`} />API {health?.status === 'ok' ? 'CONNECTED' : 'CHECKING'}<small>Live orders disabled</small></div>
+    </aside>
+    <main className="main-area">
+      <header className="topbar"><div><span className="crumb">WORKSPACE /</span> {nav.find(([key]) => key === page)?.[1]}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><span className="mode-pill"><i /> PAPER MODE</span><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(onSignOut) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
+      <section className="content">
+        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{page === 'overview' ? 'Trading overview' : nav.find(([key]) => key === page)?.[1]}</h1><p className="subheading">{page === 'overview' ? 'Your paper trading workspace at a glance.' : `Review ${nav.find(([key]) => key === page)?.[1].toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className="state-indicator" />ALGO STOPPED<button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/start', { method: 'POST' }), 'Algo started.')} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button><small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
+        {(error || notice) && <div className={`message ${error ? 'error' : 'success'}`} role="status">{error || notice}<button onClick={() => { setError(''); setNotice('') }} aria-label="Dismiss">×</button></div>}
+        {page === 'overview' && <>
+          <section className="metric-grid">
+            <Metric label="DAILY P&L" value={money(portfolio?.daily_pnl ?? null)} detail={portfolio?.cost_estimate_configured ? 'Net of estimated costs' : 'Cost rates not configured'} positive={Number(portfolio?.daily_pnl ?? 0) >= 0} />
+            <Metric label="AVAILABLE CAPITAL" value={money(portfolio?.available_capital ?? null)} detail={portfolio?.total_capital ? `₹${Number(portfolio.used_capital).toLocaleString('en-IN')} currently used` : 'Set account capital in Risk'} />
+            <Metric label="OPEN POSITION" value={portfolio?.open_positions.length ? `${portfolio.open_positions[0].quantity} units` : 'None'} detail={portfolio?.open_positions[0]?.instrument_identifier ?? 'Maximum one position'} />
+            <Metric label="WIN RATE" value={portfolio?.win_rate_pct == null ? '—' : `${portfolio.win_rate_pct}%`} detail={`${portfolio?.winning_trades ?? 0} wins · ${portfolio?.losing_trades ?? 0} losses`} />
+          </section>
+          <section className="overview-grid"><article className="panel chart-panel"><div className="panel-head"><div><span className="eyebrow">PRICE ACTION</span><h2>{selected?.contract.instrument_identifier ?? 'Select a contract to view chart'}</h2></div><select value={timeframe} onChange={(e) => setTimeframe(Number(e.target.value))} aria-label="Chart timeframe"><option value={1}>1 minute</option><option value={5}>5 minutes</option><option value={15}>15 minutes</option></select></div><Chart candles={candles} patterns={patterns} /></article>
+            <article className="panel contract-panel"><div className="panel-head"><div><span className="eyebrow">SESSION CONTRACT</span><h2>Selected instrument</h2></div><span className="tag">{selected ? selected.algo_locked ? 'LOCKED WHILE ALGO RUNS' : 'SELECTED THIS SESSION' : 'NOT SELECTED'}</span></div>{selected ? <><div className="contract-name">{selected.contract.instrument_identifier}</div><div className="contract-details"><span>Strike<strong>{money(selected.contract.strike_price)}</strong></span><span>Expiry<strong>{selected.contract.expiry}</strong></span><span>Lot size<strong>{selected.contract.lot_size}</strong></span><span>Source<strong>Simulated master</strong></span></div><button className="text-action" onClick={() => setPage('contracts')}>Review contract →</button></> : <div className="empty-state">No contract selected.<button className="secondary-button" onClick={() => setPage('contracts')}>Open ATM CE selection</button></div>}</article></section>
+          <section className="bottom-grid"><DataPanel title="Recent orders" eyebrow="PAPER EXECUTION" action="View all" onAction={() => setPage('orders')}><OrdersTable rows={orders.slice(0, 5)} /></DataPanel><DataPanel title="Risk guardrails" eyebrow="CONFIGURED RULES" action="Manage risk" onAction={() => setPage('risk')}><div className="guardrail-list"><Guard label="Stop loss" value={`${risk?.stop_loss_pct ?? 10}% of average fill`} /><Guard label="Profit target" value={`${risk?.profit_target_pct ?? 20}% of average fill`} /><Guard label="Square off" value={`${(risk?.square_off_time ?? '15:15').slice(0, 5)} IST`} /><Guard label="Emergency stop" value={risk?.emergency_stop ? 'ACTIVE' : 'Inactive'} /></div></DataPanel></section>
+        </>}
+        {page === 'chart' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">CANDLE DATA · {candles.length} BARS</span><h2>{instrument ?? 'No selected instrument'}</h2></div><select value={timeframe} onChange={(e) => setTimeframe(Number(e.target.value))} aria-label="Chart timeframe"><option value={1}>1 minute</option><option value={5}>5 minutes</option><option value={15}>15 minutes</option></select></div><Chart candles={candles} patterns={patterns} large /><div className="chart-note">Structure events are read from stored pattern history. Pattern scanning is not started by this page.</div></section>}
+        {page === 'contracts' && <>
+          <section className="panel full-panel live-contract-panel">
+            <div className="panel-head"><div><span className="eyebrow">LIVE CONTRACT MASTER</span><h2>Manual ATM CE selection</h2><p className="subheading">Expiry, spot and instrument details will come only from the configured live market data API.</p></div><span className="tag disconnected">LIVE DATA NOT CONNECTED</span></div>
+            <div className="live-status-banner"><span className="state-indicator"/><div><strong>LIVE DATA NOT CONNECTED</strong><p>{liveProvider.message}</p></div></div>
+            <div className="form-grid live-fields">
+              <label className="field"><span>Live NIFTY spot</span><input value="Unavailable" disabled readOnly /></label>
+              <label className="field"><span>Expiry date</span><select disabled defaultValue=""><option value="">Waiting for live API</option></select></label>
+              <label className="field"><span>ATM CE contract</span><select disabled defaultValue=""><option value="">Waiting for expiry selection</option></select></label>
+              <label className="field"><span>Strike step · lot size · token</span><input value="Unavailable" disabled readOnly /></label>
+            </div>
+            <div className="notice-strip">Live selection is disabled because no supported live market data API adapter is configured. No expiry date, strike, symbol, or token is being guessed or simulated here.</div>
+            {selected && <div className="notice-strip">Session currently has a {selected.contract.source} selection: <span className="mono">{selected.contract.instrument_identifier}</span>. This is not a live API selection.</div>}
+          </section>
+          <details className="panel full-panel simulation-details"><summary><span><span className="eyebrow">SIMULATION ONLY</span><strong>Open simulated contract tools</strong></span><span className="tag">NOT LIVE</span></summary>
+            <div className="simulated-contract-content"><div className="panel-head"><div><h2>Manual simulated ATM CE selection</h2><p className="subheading">For local plumbing checks only. These user-entered values must not be used as live market data.</p></div>{selected && <span className="tag">SESSION {selected.session_date}</span>}</div>
+              <form className="form-grid" onSubmit={createMaster}><Field label="Reference NIFTY spot" value={form.spot} onChange={(v) => setForm({ ...form, spot: v })} placeholder="e.g. 24000" required /><Field label="Strike step" value={form.step} onChange={(v) => setForm({ ...form, step: v })} placeholder="e.g. 50" required /><Field label="Lot size" value={form.lot} onChange={(v) => setForm({ ...form, lot: v })} placeholder="Enter lot size" required /><Field label="Expiry date" value={form.expiry} onChange={(v) => setForm({ ...form, expiry: v })} type="date" required /><button className="primary-button" disabled={saving}>{saving ? 'Generating…' : 'Generate simulated candidates'}</button></form>
+              {contracts.length > 0 && <div className="table-wrap"><table><thead><tr><th>Instrument</th><th>Strike</th><th>Expiry</th><th>Lot size</th><th>ATM</th><th>Selection</th></tr></thead><tbody>{contracts.map((c) => <tr key={c.instrument_identifier}><td className="mono">{c.instrument_identifier}</td><td>{money(c.strike_price)}</td><td>{c.expiry}</td><td>{c.lot_size}</td><td>{c.is_atm ? <span className="tag lime">ATM</span> : '—'}</td><td><button className="small-button" disabled={saving || !c.is_atm} onClick={() => void chooseContract(c)}>{selected?.contract.instrument_identifier === c.instrument_identifier ? 'Selected' : 'Select simulated ATM CE'}</button></td></tr>)}</tbody></table></div>}
+            </div>
+          </details>
+        </>}
+        {page === 'positions' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">PAPER PORTFOLIO</span><h2>Active positions</h2></div><span className="tag">{portfolio?.open_positions.length ?? 0} / 1 OPEN</span></div>{portfolio?.open_positions.length ? <div className="position-grid">{portfolio.open_positions.map((p) => <div className="position-card" key={p.id}><div className="position-title"><strong>{p.instrument_identifier}</strong><span className="tag lime">OPEN</span></div><div className="position-stats"><span>Quantity<strong>{p.quantity}</strong></span><span>Avg. entry<strong>{money(p.average_entry_price)}</strong></span><span>Stop loss<strong>{money(p.stop_loss_price)}</strong></span><span>Target<strong>{money(p.target_price)}</strong></span><span>Latest mark<strong>{money(portfolio.latest_mark_price)}</strong></span><span>Unrealized P&L<strong className={Number(portfolio.unrealized_pnl ?? 0) >= 0 ? 'positive' : 'negative'}>{money(portfolio.unrealized_pnl)}</strong></span></div><p className="muted-text">Opened {dateTime(p.opened_at)} · exits are monitored by the paper execution service.</p></div>)}</div> : <Empty title="No open position" detail="Positions appear here after a paper order is explicitly filled." />}</section>}
+        {page === 'orders' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">PAPER EXECUTION</span><h2>Order history</h2></div><span className="tag">{orders.length} RECORDS</span></div><OrdersTable rows={orders} expanded /></section>}
+        {page === 'trades' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">CLOSED & OPEN PAPER TRADES</span><h2>Trade history</h2></div><span className="tag">{trades.length} RECORDS</span></div>{trades.length ? <div className="table-wrap"><table><thead><tr><th>Instrument</th><th>Status</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Gross P&L</th><th>Costs</th><th>Net P&L</th><th>Opened</th></tr></thead><tbody>{trades.map((t) => <tr key={t.id}><td className="mono">{t.instrument_identifier}</td><td><Status value={t.status} /></td><td>{t.exit_quantity}/{t.entry_quantity}</td><td>{money(t.average_entry_price)}</td><td>{money(t.average_exit_price)}</td><td>{money(t.gross_realized_pnl)}</td><td>{money(t.transaction_costs)}</td><td className={Number(t.net_realized_pnl) >= 0 ? 'positive' : 'negative'}>{money(t.net_realized_pnl)}</td><td>{dateTime(t.opened_at)}</td></tr>)}</tbody></table></div> : <Empty title="No trades recorded" detail="Filled paper positions will be listed here when they are closed." />}</section>}
+        {page === 'risk' && <div className="settings-grid"><section className="panel full-panel"><span className="eyebrow">CAPITAL & COST ASSUMPTIONS</span><h2>Portfolio settings</h2><p className="subheading">Values are user supplied. No broker fee assumptions are prefilled.</p><form className="form-grid" onSubmit={saveCapital}><Field label="Total capital (₹)" value={capitalForm.total_capital} onChange={(v) => setCapitalForm({ ...capitalForm, total_capital: v })} type="number" required /><Field label="Brokerage per order (₹)" value={capitalForm.brokerage_per_order} onChange={(v) => setCapitalForm({ ...capitalForm, brokerage_per_order: v })} type="number" /><Field label="Transaction cost (%)" value={capitalForm.transaction_cost_pct} onChange={(v) => setCapitalForm({ ...capitalForm, transaction_cost_pct: v })} type="number" /><button className="primary-button" disabled={saving}>{saving ? 'Saving…' : 'Save portfolio settings'}</button></form><div className="notice-strip">Current capital: {money(portfolio?.total_capital ?? null)} · Cost estimates {portfolio?.cost_estimate_configured ? 'configured' : 'not configured'}.</div></section><section className="panel full-panel"><span className="eyebrow">ENTRY GUARDRAILS</span><h2>Risk management</h2><p className="subheading">Stop loss and target are fixed by the project rules.</p><form className="form-grid" onSubmit={saveRisk}><Field label="Capital allocation (%)" value={riskForm.capital_allocation_pct} onChange={(v) => setRiskForm({ ...riskForm, capital_allocation_pct: v })} type="number" /><Field label="Daily maximum loss (₹)" value={riskForm.daily_max_loss} onChange={(v) => setRiskForm({ ...riskForm, daily_max_loss: v })} type="number" /><label className="field"><span>Intraday square-off (IST)</span><input type="time" value={riskForm.square_off_time} onChange={(e) => setRiskForm({ ...riskForm, square_off_time: e.target.value })} /></label><button className="primary-button" disabled={saving}>{saving ? 'Saving…' : 'Save risk settings'}</button></form><div className="guardrail-list"><Guard label="Stop loss" value="10% of actual average fill" /><Guard label="Target" value="20% of actual average fill" /><Guard label="Open positions" value="Maximum 1 · sequential trades allowed" /><Guard label="Emergency stop" value={risk?.emergency_stop ? 'Active' : 'Inactive'} /></div><button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} disabled={saving} onClick={() => void runAction(() => request('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) }), risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.')}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Activate emergency stop'}</button></section></div>}
+        {page === 'strategy' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">CONFIRMED ENTRY RULE · NO INDICATORS</span><h2>LL-LH BUY CE automation</h2></div><span className="tag">{automationStatus?.setup_state ?? 'CHECKING'}</span></div><div className="strategy-warning"><strong>{automationStatus?.reason ?? 'Checking live market readiness.'}</strong><p>The entry mapping is finalized: confirmed first LL → confirmed LH → confirmed second LL strictly below the first → completed green 5-minute candle close strictly above the LH. Wick-only breaks and incomplete candles do not qualify.</p></div><div className="guardrail-list"><Guard label="Pattern sequence" value={automationStatus?.entry_mapping ?? 'Loading approved rules'} /><Guard label="Volume filter" value={`Breakout volume > ${automationStatus?.volume_rule.multiplier ?? '1.0'}× average of previous ${automationStatus?.volume_rule.lookback_completed_candles ?? 5} completed 5-minute candles`} /><Guard label="Volume validity" value="All six volumes must be present, valid, and greater than zero; equality fails" /><Guard label="Setup status" value={automationStatus?.setup_state ?? 'Checking'} /><Guard label="Live feed" value={automationStatus?.live_data_connected ? 'Connected' : 'LIVE DATA NOT CONNECTED'} /><Guard label="Execution" value="Paper only · live orders disabled" /></div><h3 className="section-title">Stored pattern events · {patterns.length}</h3>{patterns.length ? <div className="table-wrap"><table><thead><tr><th>Confirmed</th><th>Lower low</th><th>Lower high</th><th>Event</th></tr></thead><tbody>{patterns.map((p) => <tr key={p.event_id}><td>{dateTime(p.confirmed_at)}</td><td>{p.lower_low_price} · {dateTime(p.lower_low_at)}</td><td>{p.lower_high_price} · {dateTime(p.lower_high_at)}</td><td className="mono">{p.event_id.slice(0, 12)}</td></tr>)}</tbody></table></div> : <Empty title="No stored pattern events" detail="Stored structure history is separate from the live-only automation feed." />}</section>}
+        {page === 'system' && <div className="settings-grid"><section className="panel full-panel"><span className="eyebrow">SYSTEM CONNECTIONS</span><h2>Service status</h2><div className="guardrail-list"><Guard label="API" value={health?.status === 'ok' ? 'Connected' : error ? 'Unavailable' : 'Checking'} /><Guard label="Database" value={health?.database ?? 'Checking'} /><Guard label="Execution mode" value={brokerStatus?.execution_mode ?? 'PAPER'} /><Guard label="Algorithm" value="Stopped" /><Guard label="Market data" value={liveProvider.connected ? 'Connected' : 'LIVE DATA NOT CONNECTED'} /></div><button className="secondary-button" onClick={() => void refresh()} disabled={loading}>{loading ? 'Checking…' : 'Refresh connections'}</button></section><section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">BROKER ACCOUNT</span><h2>Motilal Oswal</h2></div><span className="tag">{brokerStatus?.connected ? 'CONNECTED' : 'NOT CONNECTED'}</span></div><div className="strategy-warning"><strong>{brokerStatus?.message ?? 'Checking broker readiness'}</strong><p>The current official API documentation conflicts on authentication: its API reference describes legacy token login, while its FAQ requires OAuth. Live broker calls remain disabled until Motilal Oswal confirms the current OAuth flow and this app passes UAT.</p></div><div className="guardrail-list"><Guard label="Account ID" value={brokerStatus?.account_id_masked ?? 'Unavailable'} /><Guard label="Account funds" value={brokerStatus?.available_funds ?? 'Unavailable'} /><Guard label="Used margin" value={brokerStatus?.used_margin ?? 'Unavailable'} /><Guard label="Live positions / holdings / orders" value="Unavailable until authenticated" /><Guard label="Execution mode" value="PAPER · default" /></div><div className="broker-actions"><button className="secondary-button" disabled title={brokerStatus?.blockers.join(' ')}>Connect Motilal Oswal</button><button className="secondary-button" disabled title="Requires a supported OAuth session">Test Connection</button><button className="primary-button" disabled title="Requires successful UAT and separate explicit authorization">Enable Live Trading</button><button className="secondary-button" disabled={!brokerStatus?.live_trading_enabled} title="Live trading cannot be enabled in the current configuration">Disable Live Trading</button></div><div className="notice-strip"><strong>Outstanding setup</strong>{brokerStatus?.blockers.map((item) => <div key={item}>• {item}</div>)}</div></section><section className="panel full-panel"><span className="eyebrow">ORDER SAFETY</span><h2>Live execution safeguards</h2><div className="guardrail-list"><Guard label="Mode" value="PAPER only" /><Guard label="Live broker requests" value="Disabled" /><Guard label="Emergency stop" value={risk?.emergency_stop ? 'Active' : 'Inactive'} /></div><button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} disabled={saving} onClick={() => void runAction(() => request('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) }), risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.')}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Emergency Stop'}</button></section><section className="panel full-panel log-panel"><div className="panel-head"><div><span className="eyebrow">PERSISTED AUDIT EVENTS</span><h2>System logs</h2></div><button className="text-action" onClick={() => void request<LogEntry[]>('/api/v1/system/logs?limit=200').then(setLogs).catch((reason) => setError(reason instanceof Error ? reason.message : 'Could not load system logs'))}>Refresh logs ↻</button></div>{logs.length ? <div className="log-list">{logs.map((log) => <article className="log-entry" key={log.id}><span className={`log-level ${log.severity.toLowerCase()}`}>{log.severity}</span><div className="log-copy"><div><strong>{log.event.replaceAll('_', ' ')}</strong><span>{log.category}</span></div><p>{log.message}</p>{log.instrument_identifier && <small>{log.instrument_identifier}</small>}</div><time>{dateTime(log.created_at)}</time></article>)}</div> : <Empty title="No audit events recorded" detail="User settings, market data imports, contract selection, and paper execution activity will appear here." />}</section></div>}
+        <footer className="page-footer"><span>Paper environment · live order execution disabled</span><span>{loading ? 'Updating…' : `Updated ${new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}`}</span></footer>
+      </section>
+    </main>
+  </div>
+}
+
+function Metric({ label, value, detail, positive }: { label: string; value: string; detail: string; positive?: boolean }) { return <article className="metric-card"><div className="metric-top"><span>{label}</span><i className="metric-icon">↗</i></div><strong className={positive == null ? '' : positive ? 'positive' : 'negative'}>{value}</strong><small>{detail}</small></article> }
+function DataPanel({ title, eyebrow, action, onAction, children }: { title: string; eyebrow: string; action: string; onAction: () => void; children: React.ReactNode }) { return <article className="panel data-panel"><div className="panel-head"><div><span className="eyebrow">{eyebrow}</span><h2>{title}</h2></div><button className="text-action" onClick={onAction}>{action} →</button></div>{children}</article> }
+function Guard({ label, value }: { label: string; value: string }) { return <div className="guard-row"><span>{label}</span><strong>{value}</strong></div> }
+function Field({ label, value, onChange, placeholder, type = 'number', required = false }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; type?: string; required?: boolean }) { return <label className="field"><span>{label}</span><input type={type} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} required={required} min={type === 'number' ? '0' : undefined} step={type === 'number' ? 'any' : undefined} /></label> }
+function Status({ value }: { value: string }) { return <span className={`status-badge ${value.toLowerCase()}`}>{value.replace('_', ' ')}</span> }
+function OrdersTable({ rows, expanded = false }: { rows: Order[]; expanded?: boolean }) { return rows.length ? <div className="table-wrap"><table><thead><tr><th>Instrument</th><th>Side</th><th>Qty</th><th>Fill / request</th><th>Price</th><th>Status</th>{expanded && <th>Created</th>}</tr></thead><tbody>{rows.map((r) => <tr key={r.order_id}><td className="mono">{r.instrument_identifier}</td><td><span className={`side ${r.side.toLowerCase()}`}>{r.side}</span></td><td>{r.requested_quantity}</td><td>{r.filled_quantity} / {r.requested_quantity}</td><td>{money(r.average_fill_price ?? r.reference_price)}</td><td><Status value={r.status} /></td>{expanded && <td>{dateTime(r.created_at)}</td>}</tr>)}</tbody></table></div> : <Empty title="No paper orders" detail="Orders are recorded after an explicit paper execution request." /> }
+function Empty({ title, detail }: { title: string; detail: string }) { return <div className="empty-state"><strong>{title}</strong><span>{detail}</span></div> }
+function Chart({ candles, patterns, large = false }: { candles: Candle[]; patterns: Array<{ event_id: string; lower_low_at: string; lower_low_price: string; lower_high_at: string; lower_high_price: string }>; large?: boolean }) {
+  if (!candles.length) return <div className={`chart-empty ${large ? 'large' : ''}`}><span className="empty-chart-icon">⌁</span><strong>No candle data available</strong><span>Select a contract and import or explicitly start a market data source.</span></div>
+  const first = Number(candles[0].close); const last = Number(candles[candles.length - 1].close); const low = Math.min(...candles.map((c) => Number(c.low))); const high = Math.max(...candles.map((c) => Number(c.high)))
+  return <><div className="chart-legend"><span>LAST CLOSE <strong>{money(String(last))}</strong></span><span>HIGH <strong>{money(String(high))}</strong></span><span>LOW <strong>{money(String(low))}</strong></span><span className="source-label">{candles[candles.length - 1].source.toUpperCase()}</span></div><div className={`chart-canvas ${large ? 'large' : ''}`}><div className="chart-y"><span>{money(String(high))}</span><span>{money(String((high + low) / 2))}</span><span>{money(String(low))}</span></div><svg viewBox="0 0 800 260" preserveAspectRatio="none" role="img" aria-label="OHLC candlestick chart"><g>{candles.map((candle, i) => { const yFor = (price: number) => 230 - ((price - low) / (high - low || 1)) * 195; const x = 40 + i * (720 / Math.max(candles.length - 1, 1)); const bodyWidth = Math.max(1, Math.min(7, 650 / candles.length)); const opening = Number(candle.open); const closing = Number(candle.close); const rising = closing >= opening; const top = yFor(Math.max(opening, closing)); const bottom = yFor(Math.min(opening, closing)); return <g key={candle.timestamp}><line x1={x} x2={x} y1={yFor(Number(candle.high))} y2={yFor(Number(candle.low))} stroke={rising ? '#a9cf69' : '#d67e78'} strokeWidth="1" vectorEffect="non-scaling-stroke"/><rect x={x - bodyWidth / 2} y={top} width={bodyWidth} height={Math.max(1, bottom - top)} fill={rising ? '#a9cf69' : '#d67e78'} opacity=".88"><title>{dateTime(candle.timestamp)} · O {candle.open} H {candle.high} L {candle.low} C {candle.close}</title></rect></g> })}</g>{patterns.slice(-8).map((p) => { const candleAt = (timestamp: string) => candles.findIndex((c) => new Date(c.timestamp).getTime() >= new Date(timestamp).getTime()); const llAt = candleAt(p.lower_low_at); const lhAt = candleAt(p.lower_high_at); if (llAt < 0 && lhAt < 0) return null; const xFor = (at: number) => 40 + at * (720 / Math.max(candles.length - 1, 1)); const yFor = (price: string) => 230 - ((Number(price) - low) / (high - low || 1)) * 195; const llY = yFor(p.lower_low_price); const lhY = yFor(p.lower_high_price); return <g key={p.event_id}>{llAt >= 0 && <><circle cx={xFor(llAt)} cy={llY} r="4" fill="#ed897f"/><text x={xFor(llAt) + 6} y={llY - 6} fill="#ed897f" fontSize="9">LL</text></>}{lhAt >= 0 && <><circle cx={xFor(lhAt)} cy={lhY} r="4" fill="#e7aa66"/><text x={xFor(lhAt) + 6} y={lhY - 6} fill="#e7aa66" fontSize="9">LH</text></>}<title>LL-LH confirmed at {dateTime(p.lower_high_at)}</title></g> })}</svg></div><div className="chart-x"><span>{dateTime(candles[0].timestamp)}</span><span>{candles.length} candles</span><span>{dateTime(candles[candles.length - 1].timestamp)}</span></div><div className="chart-foot"><span>Previous close {money(String(first))}</span><span className={last >= first ? 'positive' : 'negative'}>{last >= first ? '+' : ''}{money(String(last - first))}</span></div></>
+}
