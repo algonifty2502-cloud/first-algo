@@ -1,0 +1,14 @@
+# Exclude frontend from Docker build (backend only)
+frontend/
+node_modules/
+.env
+.tools/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.log
+dist/
