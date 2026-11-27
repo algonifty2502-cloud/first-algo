@@ -13,3 +13,26 @@
 .auth-screen{min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(ellipse at top,#182331 0,#0d1118 60%)}.auth-card{width:min(100%,420px);padding:34px;border:1px solid #293441;border-radius:9px;background:linear-gradient(145deg,#171f29,#121820);box-shadow:0 24px 80px #0005}.auth-brand{display:flex;align-items:center;gap:11px;margin-bottom:38px;color:#e9edf4;font-size:13px;font-weight:700;letter-spacing:.1em}.auth-brand small{display:block;margin-top:4px;color:#758195;font:9px 'DM Mono',monospace;letter-spacing:.15em}.auth-card h1{margin:8px 0;color:#e8edf4;font-size:25px;font-weight:500;letter-spacing:-.04em}.auth-copy{margin:8px 0 22px;color:#7d8a9e;font-size:11px;line-height:1.7}.auth-field{display:flex;flex-direction:column;gap:7px;margin:13px 0;color:#97a4b6;font-size:10px}.auth-field input{height:40px;width:100%;border:1px solid #364150;border-radius:4px;background:#101720;color:#e5ebf3;padding:0 11px;font-size:12px;outline:none}.auth-field input:focus{border-color:#91ae56}.password-row{display:flex;position:relative}.password-row input{padding-right:53px}.password-row button{position:absolute;right:8px;top:10px;border:0;background:none;color:#a9c86c;font-size:10px}.auth-submit{width:100%;height:40px;margin-top:14px}.auth-error,.auth-notice{margin:12px 0 0;padding:10px;border-radius:4px;font-size:10px;line-height:1.5}.auth-error{border:1px solid #60363b;background:#301c20;color:#e99a92}.auth-notice{border:1px solid #485b34;background:#1c2518;color:#c5e989}.auth-links{display:flex;justify-content:space-between;gap:12px;margin-top:19px}.auth-links button{border:0;background:none;color:#b8d77c;padding:4px 0;font-size:10px}.account-label{color:#8d9bae;font-size:10px}.signout-button{border:1px solid #303a48;background:#171e28;color:#a5b1c2;border-radius:5px;padding:7px 9px;font-size:9px}
 @media(max-width:760px){.auth-card{padding:25px 21px}.account-label{display:none}.signout-button{padding:6px;font-size:8px}.top-actions{gap:6px}}
 @media(max-width:430px){.topbar{height:auto;min-height:54px;flex-wrap:wrap;padding:8px 10px;row-gap:5px}.topbar>div:first-child{flex:1 1 100%}.top-actions{width:100%;justify-content:flex-end;gap:6px}.main-area{overflow-x:hidden}}
+
+/* Multi-Broker Dashboard Architecture */
+.multi-broker-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 16px; }
+@media (max-width: 1060px) { .multi-broker-grid { grid-template-columns: 1fr; } }
+.broker-card { border: 1px solid #293441; border-radius: 8px; padding: 20px; background: linear-gradient(145deg, #161e28, #111720); display: flex; flex-direction: column; justify-content: space-between; }
+.broker-card.active-route { border-color: #7da53c; box-shadow: 0 0 15px rgba(166, 203, 93, 0.15); }
+.broker-card-header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px; }
+.broker-logo-title h3 { margin: 4px 0 0; font-size: 15px; font-weight: 600; color: #e5ebf3; }
+.broker-meta-list { display: grid; gap: 8px; margin: 14px 0; font-size: 11px; }
+.broker-meta-item { display: flex; justify-content: space-between; border-bottom: 1px solid #212b37; padding-bottom: 6px; }
+.broker-meta-item span { color: #7f8e9f; }
+.broker-meta-item strong { color: #d0d9e5; font-family: 'DM Mono', monospace; }
+.broker-card-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
+.broker-card-actions .btn-row { display: flex; gap: 8px; }
+.active-route-pill { background: #26381e; border: 1px solid #57772c; color: #bde778; font: 9px 'DM Mono', monospace; padding: 4px 8px; border-radius: 4px; display: inline-flex; align-items: center; gap: 6px; }
+.broker-connect-form { background: #131a24; border: 1px solid #334050; border-radius: 6px; padding: 14px; margin-top: 12px; }
+.broker-connect-form h4 { margin: 0 0 10px; font-size: 12px; color: #bed58b; }
+.broker-connect-form .form-actions { display: flex; gap: 8px; margin-top: 10px; }
+.live-toggle-banner { display: flex; justify-content: space-between; align-items: center; padding: 16px 20px; border-radius: 6px; border: 1px solid #485c33; background: #1a2418; margin-bottom: 16px; }
+.live-toggle-banner.live-active { border-color: #923a3a; background: #291819; }
+.live-toggle-banner h3 { margin: 0; font-size: 14px; }
+.live-toggle-banner p { margin: 4px 0 0; font-size: 11px; color: #9bb37d; }
+.live-toggle-banner.live-active p { color: #e59f97; }

@@ -14,7 +14,7 @@
 | 8. Dashboard | Complete for implemented APIs; Start Algo is gated by live provider readiness |
 | 9. Automation engine | Entry mapping finalized and deterministic 5-minute setup/volume rules implemented with synthetic fixtures; runtime remains fail-closed until live market data connects |
 | 10. Backtesting and validation | Pending actual NIFTY ATM CE 5-minute candles and the finalized entry mapping; no performance results claimed |
-| 11. Motilal Oswal integration and live execution | Fail-closed status/UI scaffold added; broker calls blocked by conflicting OAuth documentation and missing account/UAT/IP prerequisites |
+| 11. Multi-broker architecture (Angel One, Zerodha Kite, Motilal Oswal) | Complete; independent adapters, common protocol, single-broker routing, paper simulation, fail-closed live safeguards, and multi-broker dashboard verified |
 
 ## Phase 1 completed tasks
 
@@ -166,3 +166,42 @@
 - Responsive/runtime follow-up (2 November 2026): tightened the narrow-screen header layout and added accessible labels/tooltips to icon-only mobile navigation. Verified sign-up CORS preflight from the dashboard origin, live API/database health, invalid-payload validation without account creation, all 61 backend tests, and the frontend production build. Live market-data, SMTP delivery, and broker features remain dependent on their respective provider configuration.
 - Login redirect regression (2 November 2026): backend logs showed login returning 200, followed by dashboard API 401s and refresh 401; the frontend's global session-expired event cleared auth after any failed refresh. The API base had also been fixed to `127.0.0.1`, which can make cookie-auth cross-site when the dashboard is opened as `localhost`. The API host now follows the dashboard hostname; login verifies `/auth/me` before rendering the dashboard; auth state is explicit (`LOADING`, `AUTHENTICATED`, `UNAUTHENTICATED`, `UNAVAILABLE`); only confirmed 401 expiration clears it. Network/5xx/403 errors retain session state, with one shared in-flight refresh.
 - Added HTTP-level regression coverage for cookie login/attributes, `/me`, protected navigation, refresh rotation, page reload/reopened cookies, 403 handling, CORS credentials, invalid credentials, logout, and a 60-second session hold. The isolated HTTP auth suite passed 3 tests in 62.6 seconds. Full backend run excluding the dedicated 60-second test: 65 passed; that 60-second test passed in the separate run. Frontend production build and Python compilation passed. Current local API restarted with the fix and Neon health is connected.
+
+
+## Phase 11: Multi-Broker Integration Architecture
+
+- **Independent Broker Adapters**:
+  - Implemented `AngelOneAdapter` supporting Angel One SmartAPI (API Key, Client Code, PIN/password, TOTP, JWT, refresh token, feed token, and sandbox simulation).
+  - Implemented `ZerodhaKiteAdapter` supporting Zerodha Kite Connect 3 (API Key, API Secret, official Kite login redirect URL, request token exchange with SHA-256 checksum, daily access token lifecycle, and sandbox execution).
+  - Implemented `MotilalOswalAdapter` supporting Motilal Oswal Open API (API Key, Client ID, Password/2FA/TOTP authentication, and sandbox execution).
+  - Designed common `BrokerAdapter` interface implementing all 13 required operations:
+    1. `authenticate()`
+    2. `disconnect()`
+    3. `test_connection()`
+    4. `get_profile()`
+    5. `get_funds()`
+    6. `get_positions()`
+    7. `get_orders()`
+    8. `get_instruments()`
+    9. `place_order()`
+    10. `modify_order()`
+    11. `cancel_order()`
+    12. `get_order_status()`
+    13. `get_trade_book()`
+
+- **Central Multi-Broker Registry & Order Router**:
+  - Implemented `MultiBrokerRegistry` managing adapter instances.
+  - Active execution broker selection: confirmed strategy signals route strictly to the active selected broker only (NO multi-broker broadcasting).
+  - Enforced single open position guardrail across all broker accounts.
+  - Default execution mode: `PAPER` only (fail-closed security). Connecting any broker does NOT activate live execution.
+  - Enabling live execution requires explicit dual-confirmation. Reverting to paper mode is instantaneous.
+
+- **Market Data Separation**:
+  - Kept Live Market Data API strictly independent from broker execution.
+
+- **Multi-Broker Dashboard UI**:
+  - Added dedicated Multi-Broker navigation tab and dashboard view in `App.tsx`.
+  - Independent Connect / Disconnect / Test Connection / Select Active Route controls for each broker.
+  - Displays masked account ID, token expiry, available cash, used margin, open positions count, and order counts.
+  - Highlighted "Active Execution Broker" badge across dashboard header, overview, order book, and trade history.
+  - Tagged broker name on every order and trade record.

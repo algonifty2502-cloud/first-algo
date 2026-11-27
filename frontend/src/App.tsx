@@ -17,7 +17,10 @@ type LogEntry = { id: number; category: string; severity: 'INFO' | 'WARNING' | '
 type LiveProviderStatus = { connected: boolean; provider: string | null; status: 'connected' | 'disconnected'; message: string }
 type AutomationStatus = { automation: string; setup_state: string; entry_mapping: string; entry_mapping_approved: boolean; volume_rule: { lookback_completed_candles: number; multiplier: string; comparison: string; approval: string }; live_data_connected: boolean; start_enabled: boolean; reason: string; execution_mode: string; live_order_execution: boolean }
 type BrokerStatus = { provider: string; connected: boolean; account_id_masked: string | null; execution_mode: 'PAPER' | 'LIVE'; live_trading_enabled: boolean; available_funds: string | null; used_margin: string | null; positions: unknown[] | null; holdings: unknown[] | null; orders: unknown[] | null; live_order_calls_enabled: boolean; blockers: string[]; message: string }
-type Page = 'overview' | 'chart' | 'contracts' | 'positions' | 'orders' | 'trades' | 'risk' | 'strategy' | 'system'
+type BrokerType = 'ANGEL_ONE' | 'ZERODHA' | 'MOTILAL_OSWAL'
+type BrokerConnection = { broker: BrokerType; display_name: string; connected: boolean; account_id_masked: string | null; token_expiry: string | null; execution_mode: string; live_trading_enabled: boolean; is_selected_for_execution: boolean; available_funds: string | null; used_margin: string | null; positions_count: number; orders_count: number; blockers: string[]; message: string }
+type MultiBrokerSummary = { selected_broker: BrokerType; execution_mode: string; live_trading_enabled: boolean; brokers: BrokerConnection[] }
+type Page = 'overview' | 'chart' | 'contracts' | 'positions' | 'orders' | 'trades' | 'brokers' | 'risk' | 'strategy' | 'system'
 
 class ApiError extends Error {
   constructor(message: string, readonly statusCode: number) { super(message) }
@@ -185,6 +188,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const [liveProvider, setLiveProvider] = useState<LiveProviderStatus>({ connected: false, provider: null, status: 'disconnected', message: 'Live market data is not connected.' })
   const [automationStatus, setAutomationStatus] = useState<AutomationStatus | null>(null)
   const [brokerStatus, setBrokerStatus] = useState<BrokerStatus | null>(null)
+  const [multiBrokers, setMultiBrokers] = useState<MultiBrokerSummary | null>(null)
+  const [connectingBroker, setConnectingBroker] = useState<BrokerType | null>(null)
+  const [brokerCreds, setBrokerCreds] = useState({ api_key: '', client_code: '', password: '', totp: '', api_secret: '', request_token: '' })
   const [portfolio, setPortfolio] = useState<Portfolio | null>(null)
   const [risk, setRisk] = useState<Risk | null>(null)
   const [selected, setSelected] = useState<Selected | null>(null)
@@ -206,17 +212,19 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const refresh = useCallback(async () => {
     setLoading(true)
     setError('')
-    const [h, p, a, r, s, o, t, provider, automation, broker] = await Promise.allSettled([
+    const [h, p, a, r, s, o, t, provider, automation, broker, mb] = await Promise.allSettled([
       request<Health>('/api/v1/health'), request<Portfolio>('/api/v1/portfolio/summary'), request<{ total_capital: string | null; brokerage_per_order: string | null; transaction_cost_pct: string | null }>('/api/v1/portfolio/account'), request<Risk>('/api/v1/risk/settings'),
       request<Selected>('/api/v1/options/session/contract'), request<Order[]>('/api/v1/paper/orders?limit=100'), request<Trade[]>('/api/v1/paper/trades?limit=100'),
       request<LiveProviderStatus>('/api/v1/market-data/provider/status'),
       request<AutomationStatus>('/api/v1/strategy/automation/status'),
       request<BrokerStatus>('/api/v1/broker/motilal/status'),
+      request<MultiBrokerSummary>('/api/v1/brokers/summary'),
     ])
     if (h.status === 'fulfilled') setHealth(h.value); else { setHealth(null); setError(h.reason instanceof Error ? h.reason.message : 'API unavailable') }
     setLiveProvider(provider.status === 'fulfilled' ? provider.value : { connected: false, provider: null, status: 'disconnected', message: 'Live market data is not connected.' })
     setAutomationStatus(automation.status === 'fulfilled' ? automation.value : null)
     setBrokerStatus(broker.status === 'fulfilled' ? broker.value : null)
+    if (mb.status === 'fulfilled') setMultiBrokers(mb.value)
     if (p.status === 'fulfilled') setPortfolio(p.value)
     if (a.status === 'fulfilled') {
       setCapitalForm({ total_capital: a.value.total_capital ?? '', brokerage_per_order: a.value.brokerage_per_order ?? '', transaction_cost_pct: a.value.transaction_cost_pct ?? '' })
@@ -285,17 +293,63 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     await runAction(() => request('/api/v1/risk/settings', { method: 'PUT', body: JSON.stringify({ capital_allocation_pct: riskForm.capital_allocation_pct || null, daily_max_loss: riskForm.daily_max_loss || null, square_off_time: riskForm.square_off_time }) }), 'Risk settings saved.')
   }
 
-  const nav: Array<[Page, string, string]> = [['overview', 'Overview', '⌂'], ['chart', 'Live chart', '⌁'], ['contracts', 'ATM CE selection', '◇'], ['positions', 'Positions', '▣'], ['orders', 'Order history', '≡'], ['trades', 'Trade history', '⇄'], ['risk', 'Risk management', '⚙'], ['strategy', 'Strategy', '⌘'], ['system', 'System & broker', '⋯']]
+  async function handleConnectBroker(event: FormEvent) {
+    event.preventDefault()
+    if (!connectingBroker) return
+    await runAction(async () => {
+      await request(`/api/v1/brokers/${connectingBroker}/connect`, {
+        method: 'POST',
+        body: JSON.stringify(brokerCreds),
+      })
+      setConnectingBroker(null)
+      setBrokerCreds({ api_key: '', client_code: '', password: '', totp: '', api_secret: '', request_token: '' })
+    }, `Connected to ${connectingBroker.replace('_', ' ')} successfully.`)
+  }
+
+  async function handleDisconnectBroker(b: BrokerType) {
+    await runAction(() => request(`/api/v1/brokers/${b}/disconnect`, { method: 'POST' }), `Disconnected ${b.replace('_', ' ')}.`)
+  }
+
+  async function handleTestBroker(b: BrokerType) {
+    await runAction(() => request(`/api/v1/brokers/${b}/test-connection`, { method: 'POST' }), `Connection handshake verified for ${b.replace('_', ' ')}.`)
+  }
+
+  async function handleSetActiveBroker(b: BrokerType) {
+    await runAction(() => request('/api/v1/brokers/active', { method: 'PUT', body: JSON.stringify({ broker: b }) }), `Active execution broker set to ${b.replace('_', ' ')}.`)
+  }
+
+  async function handleToggleLiveMode(enable: boolean) {
+    if (enable) {
+      const ok = window.confirm('CAUTION: Enabling LIVE mode allows the algorithm to place REAL orders using real funds on the selected broker. Proceed?')
+      if (!ok) return
+      await runAction(() => request('/api/v1/brokers/live/enable', { method: 'PUT', body: JSON.stringify({ confirmation: true }) }), 'Live trading enabled.')
+    } else {
+      await runAction(() => request('/api/v1/brokers/live/disable', { method: 'PUT' }), 'Reverted to safe PAPER mode.')
+    }
+  }
+
+  const nav: Array<[Page, string, string]> = [
+    ['overview', 'Overview', '⌂'],
+    ['chart', 'Live chart', '⌁'],
+    ['contracts', 'ATM CE selection', '◇'],
+    ['positions', 'Positions', '▣'],
+    ['orders', 'Order history', '≡'],
+    ['trades', 'Trade history', '⇄'],
+    ['brokers', 'Multi-Broker', '⚡'],
+    ['risk', 'Risk management', '⚙'],
+    ['strategy', 'Strategy', '⌘'],
+    ['system', 'System & logs', '⋯'],
+  ]
 
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand"><span className="brand-mark">N</span><span>NIFTY<span className="brand-sub">SYSTEM DESK</span></span></div>
-      <div className="session-label">PAPER TRADING · INDIA</div>
+      <div className="session-label">MULTI-BROKER TRADING · INDIA</div>
       <nav aria-label="Dashboard pages">{nav.map(([key, label, icon]) => <button key={key} title={label} aria-label={label} aria-current={page === key ? 'page' : undefined} className={`nav-item ${page === key ? 'active' : ''}`} onClick={() => { setPage(key); setError(''); setNotice('') }}><span className="nav-icon" aria-hidden="true">{icon}</span>{label}</button>)}</nav>
-      <div className="side-bottom"><span className={`tiny-dot ${health?.status === 'ok' ? 'on' : ''}`} />API {health?.status === 'ok' ? 'CONNECTED' : 'CHECKING'}<small>Live orders disabled</small></div>
+      <div className="side-bottom"><span className={`tiny-dot ${health?.status === 'ok' ? 'on' : ''}`} />API {health?.status === 'ok' ? 'CONNECTED' : 'CHECKING'}<small>{multiBrokers?.live_trading_enabled ? 'LIVE ORDERS ARMED' : 'Paper mode active'}</small></div>
     </aside>
     <main className="main-area">
-      <header className="topbar"><div><span className="crumb">WORKSPACE /</span> {nav.find(([key]) => key === page)?.[1]}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><span className="mode-pill"><i /> PAPER MODE</span><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(onSignOut) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
+      <header className="topbar"><div><span className="crumb">WORKSPACE /</span> {nav.find(([key]) => key === page)?.[1]}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><span className="mode-pill"><i /> {multiBrokers?.execution_mode ?? 'PAPER'} MODE · ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(onSignOut) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
       <section className="content">
         <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{page === 'overview' ? 'Trading overview' : nav.find(([key]) => key === page)?.[1]}</h1><p className="subheading">{page === 'overview' ? 'Your paper trading workspace at a glance.' : `Review ${nav.find(([key]) => key === page)?.[1].toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className="state-indicator" />ALGO STOPPED<button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/start', { method: 'POST' }), 'Algo started.')} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button><small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
         {(error || notice) && <div className={`message ${error ? 'error' : 'success'}`} role="status">{error || notice}<button onClick={() => { setError(''); setNotice('') }} aria-label="Dismiss">×</button></div>}
@@ -332,8 +386,99 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
           </details>
         </>}
         {page === 'positions' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">PAPER PORTFOLIO</span><h2>Active positions</h2></div><span className="tag">{portfolio?.open_positions.length ?? 0} / 1 OPEN</span></div>{portfolio?.open_positions.length ? <div className="position-grid">{portfolio.open_positions.map((p) => <div className="position-card" key={p.id}><div className="position-title"><strong>{p.instrument_identifier}</strong><span className="tag lime">OPEN</span></div><div className="position-stats"><span>Quantity<strong>{p.quantity}</strong></span><span>Avg. entry<strong>{money(p.average_entry_price)}</strong></span><span>Stop loss<strong>{money(p.stop_loss_price)}</strong></span><span>Target<strong>{money(p.target_price)}</strong></span><span>Latest mark<strong>{money(portfolio.latest_mark_price)}</strong></span><span>Unrealized P&L<strong className={Number(portfolio.unrealized_pnl ?? 0) >= 0 ? 'positive' : 'negative'}>{money(portfolio.unrealized_pnl)}</strong></span></div><p className="muted-text">Opened {dateTime(p.opened_at)} · exits are monitored by the paper execution service.</p></div>)}</div> : <Empty title="No open position" detail="Positions appear here after a paper order is explicitly filled." />}</section>}
-        {page === 'orders' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">PAPER EXECUTION</span><h2>Order history</h2></div><span className="tag">{orders.length} RECORDS</span></div><OrdersTable rows={orders} expanded /></section>}
-        {page === 'trades' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">CLOSED & OPEN PAPER TRADES</span><h2>Trade history</h2></div><span className="tag">{trades.length} RECORDS</span></div>{trades.length ? <div className="table-wrap"><table><thead><tr><th>Instrument</th><th>Status</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Gross P&L</th><th>Costs</th><th>Net P&L</th><th>Opened</th></tr></thead><tbody>{trades.map((t) => <tr key={t.id}><td className="mono">{t.instrument_identifier}</td><td><Status value={t.status} /></td><td>{t.exit_quantity}/{t.entry_quantity}</td><td>{money(t.average_entry_price)}</td><td>{money(t.average_exit_price)}</td><td>{money(t.gross_realized_pnl)}</td><td>{money(t.transaction_costs)}</td><td className={Number(t.net_realized_pnl) >= 0 ? 'positive' : 'negative'}>{money(t.net_realized_pnl)}</td><td>{dateTime(t.opened_at)}</td></tr>)}</tbody></table></div> : <Empty title="No trades recorded" detail="Filled paper positions will be listed here when they are closed." />}</section>}
+        {page === 'orders' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">ORDER EXECUTION ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span><h2>Order history</h2></div><span className="tag">{orders.length} RECORDS</span></div><OrdersTable rows={orders} broker={multiBrokers?.selected_broker} expanded /></section>}
+        {page === 'trades' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">RECONCILED TRADES · ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span><h2>Trade history</h2></div><span className="tag">{trades.length} RECORDS</span></div>{trades.length ? <div className="table-wrap"><table><thead><tr><th>Instrument</th><th>Broker</th><th>Status</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Gross P&L</th><th>Costs</th><th>Net P&L</th><th>Opened</th></tr></thead><tbody>{trades.map((t) => <tr key={t.id}><td className="mono">{t.instrument_identifier}</td><td><span className="tag lime">{(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></td><td><Status value={t.status} /></td><td>{t.exit_quantity}/{t.entry_quantity}</td><td>{money(t.average_entry_price)}</td><td>{money(t.average_exit_price)}</td><td>{money(t.gross_realized_pnl)}</td><td>{money(t.transaction_costs)}</td><td className={Number(t.net_realized_pnl) >= 0 ? 'positive' : 'negative'}>{money(t.net_realized_pnl)}</td><td>{dateTime(t.opened_at)}</td></tr>)}</tbody></table></div> : <Empty title="No trades recorded" detail="Filled positions will be listed here when they are closed." />}</section>}
+        {page === 'brokers' && <div>
+          <div className={`live-toggle-banner ${multiBrokers?.live_trading_enabled ? 'live-active' : ''}`}>
+            <div>
+              <h3>Execution Engine: <strong>{multiBrokers?.execution_mode ?? 'PAPER'} MODE</strong></h3>
+              <p>{multiBrokers?.live_trading_enabled ? '⚠️ CAUTION: LIVE TRADING ARMED. Strategy signals will place real BUY/SELL orders using broker funds.' : '🛡️ SAFE PAPER TRADING ACTIVE. Signals execute in simulation mode. Live broker orders remain disabled.'}</p>
+            </div>
+            <div>
+              {multiBrokers?.live_trading_enabled ? (
+                <button className="secondary-button" onClick={() => void handleToggleLiveMode(false)}>Revert to Safe Paper Mode</button>
+              ) : (
+                <button className="danger-button" onClick={() => void handleToggleLiveMode(true)}>Enable Live Trading</button>
+              )}
+            </div>
+          </div>
+          <section className="panel full-panel">
+            <div className="panel-head">
+              <div>
+                <span className="eyebrow">MULTI-BROKER ARCHITECTURE</span>
+                <h2>Broker Accounts & Signal Routing</h2>
+                <p className="subheading">Connect brokers independently. All confirmed NIFTY LL-LH strategy signals route exclusively to the active selected broker.</p>
+              </div>
+              <span className="tag lime">ACTIVE ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span>
+            </div>
+            <div className="multi-broker-grid">
+              {(multiBrokers?.brokers ?? [
+                { broker: 'ANGEL_ONE', display_name: 'Angel One SmartAPI', connected: false, account_id_masked: null, token_expiry: null, execution_mode: 'PAPER', live_trading_enabled: false, is_selected_for_execution: true, available_funds: null, used_margin: null, positions_count: 0, orders_count: 0, blockers: [], message: 'NOT CONNECTED' },
+                { broker: 'ZERODHA', display_name: 'Zerodha Kite Connect', connected: false, account_id_masked: null, token_expiry: null, execution_mode: 'PAPER', live_trading_enabled: false, is_selected_for_execution: false, available_funds: null, used_margin: null, positions_count: 0, orders_count: 0, blockers: [], message: 'NOT CONNECTED' },
+                { broker: 'MOTILAL_OSWAL', display_name: 'Motilal Oswal Open API', connected: false, account_id_masked: null, token_expiry: null, execution_mode: 'PAPER', live_trading_enabled: false, is_selected_for_execution: false, available_funds: null, used_margin: null, positions_count: 0, orders_count: 0, blockers: [], message: 'NOT CONNECTED' }
+              ]).map((b) => (
+                <div key={b.broker} className={`broker-card ${b.broker === multiBrokers?.selected_broker ? 'active-route' : ''}`}>
+                  <div>
+                    <div className="broker-card-header">
+                      <div className="broker-logo-title">
+                        <span className="eyebrow">{b.broker.replace('_', ' ')}</span>
+                        <h3>{b.display_name}</h3>
+                      </div>
+                      <span className={`status-badge ${b.connected ? 'filled' : 'cancelled'}`}>{b.connected ? 'CONNECTED' : 'DISCONNECTED'}</span>
+                    </div>
+                    {b.broker === multiBrokers?.selected_broker && <div style={{ marginBottom: 10 }}><span className="active-route-pill">✓ ACTIVE EXECUTION ROUTE</span></div>}
+                    <div className="broker-meta-list">
+                      <div className="broker-meta-item"><span>Account / User:</span><strong>{b.account_id_masked ?? 'Not linked'}</strong></div>
+                      <div className="broker-meta-item"><span>Available Cash:</span><strong>{money(b.available_funds)}</strong></div>
+                      <div className="broker-meta-item"><span>Used Margin:</span><strong>{money(b.used_margin)}</strong></div>
+                      <div className="broker-meta-item"><span>Open Positions:</span><strong>{b.positions_count}</strong></div>
+                      <div className="broker-meta-item"><span>Orders Today:</span><strong>{b.orders_count}</strong></div>
+                      <div className="broker-meta-item"><span>Session Valid:</span><strong>{b.token_expiry ? dateTime(b.token_expiry) : 'No active token'}</strong></div>
+                    </div>
+                    <div className="notice-strip" style={{ fontSize: 10, marginTop: 8 }}>{b.message}</div>
+                  </div>
+                  <div className="broker-card-actions">
+                    <div className="btn-row">
+                      {b.connected ? (
+                        <>
+                          <button className="secondary-button" style={{ flex: 1 }} onClick={() => void handleTestBroker(b.broker)}>Test</button>
+                          <button className="secondary-button" style={{ flex: 1 }} onClick={() => void handleDisconnectBroker(b.broker)}>Disconnect</button>
+                        </>
+                      ) : (
+                        <button className="primary-button" style={{ width: '100%' }} onClick={() => { setConnectingBroker(b.broker); setBrokerCreds({ api_key: '', client_code: '', password: '', totp: '', api_secret: '', request_token: '' }) }}>Connect {b.display_name.split(' ')[0]}</button>
+                      )}
+                    </div>
+                    {b.broker !== multiBrokers?.selected_broker ? (
+                      <button className="secondary-button" style={{ width: '100%' }} onClick={() => void handleSetActiveBroker(b.broker)}>Route Signals to {b.display_name.split(' ')[0]}</button>
+                    ) : (
+                      <small style={{ textAlign: 'center', color: '#9bb37d', display: 'block', marginTop: 4 }}>✓ Signals route exclusively to this broker</small>
+                    )}
+                  </div>
+                  {connectingBroker === b.broker && (
+                    <form className="broker-connect-form" onSubmit={handleConnectBroker}>
+                      <h4>Authenticate {b.display_name}</h4>
+                      <Field label="API Key" value={brokerCreds.api_key} onChange={(v) => setBrokerCreds({ ...brokerCreds, api_key: v })} placeholder="Enter API Key" required type="text" />
+                      <Field label={b.broker === 'ZERODHA' ? 'User ID' : 'Client Code / User ID'} value={brokerCreds.client_code} onChange={(v) => setBrokerCreds({ ...brokerCreds, client_code: v })} placeholder="e.g. AB1234" required type="text" />
+                      {b.broker === 'ZERODHA' && <>
+                        <Field label="API Secret" value={brokerCreds.api_secret} onChange={(v) => setBrokerCreds({ ...brokerCreds, api_secret: v })} placeholder="Enter API Secret" required type="password" />
+                        <Field label="Request Token" value={brokerCreds.request_token} onChange={(v) => setBrokerCreds({ ...brokerCreds, request_token: v })} placeholder="From Kite Login Redirect" type="text" />
+                        {brokerCreds.api_key && <div style={{ margin: '8px 0', fontSize: 10 }}><a href={`https://kite.zerodha.com/connect/login?v=3&api_key=${brokerCreds.api_key}`} target="_blank" rel="noreferrer" style={{ color: '#bed58b' }}>🔗 Open Kite Login Page to get Request Token</a></div>}
+                      </>}
+                      {b.broker !== 'ZERODHA' && <>
+                        <Field label="PIN / Password" value={brokerCreds.password} onChange={(v) => setBrokerCreds({ ...brokerCreds, password: v })} placeholder="PIN / Password" type="password" />
+                        <Field label="TOTP (6-digit)" value={brokerCreds.totp} onChange={(v) => setBrokerCreds({ ...brokerCreds, totp: v })} placeholder="Current Authenticator Code" type="text" />
+                      </>}
+                      <div className="form-actions">
+                        <button className="primary-button" type="submit" disabled={saving}>{saving ? 'Connecting…' : 'Authenticate & Save'}</button>
+                        <button className="secondary-button" type="button" onClick={() => setConnectingBroker(null)}>Cancel</button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>}
         {page === 'risk' && <div className="settings-grid"><section className="panel full-panel"><span className="eyebrow">CAPITAL & COST ASSUMPTIONS</span><h2>Portfolio settings</h2><p className="subheading">Values are user supplied. No broker fee assumptions are prefilled.</p><form className="form-grid" onSubmit={saveCapital}><Field label="Total capital (₹)" value={capitalForm.total_capital} onChange={(v) => setCapitalForm({ ...capitalForm, total_capital: v })} type="number" required /><Field label="Brokerage per order (₹)" value={capitalForm.brokerage_per_order} onChange={(v) => setCapitalForm({ ...capitalForm, brokerage_per_order: v })} type="number" /><Field label="Transaction cost (%)" value={capitalForm.transaction_cost_pct} onChange={(v) => setCapitalForm({ ...capitalForm, transaction_cost_pct: v })} type="number" /><button className="primary-button" disabled={saving}>{saving ? 'Saving…' : 'Save portfolio settings'}</button></form><div className="notice-strip">Current capital: {money(portfolio?.total_capital ?? null)} · Cost estimates {portfolio?.cost_estimate_configured ? 'configured' : 'not configured'}.</div></section><section className="panel full-panel"><span className="eyebrow">ENTRY GUARDRAILS</span><h2>Risk management</h2><p className="subheading">Stop loss and target are fixed by the project rules.</p><form className="form-grid" onSubmit={saveRisk}><Field label="Capital allocation (%)" value={riskForm.capital_allocation_pct} onChange={(v) => setRiskForm({ ...riskForm, capital_allocation_pct: v })} type="number" /><Field label="Daily maximum loss (₹)" value={riskForm.daily_max_loss} onChange={(v) => setRiskForm({ ...riskForm, daily_max_loss: v })} type="number" /><label className="field"><span>Intraday square-off (IST)</span><input type="time" value={riskForm.square_off_time} onChange={(e) => setRiskForm({ ...riskForm, square_off_time: e.target.value })} /></label><button className="primary-button" disabled={saving}>{saving ? 'Saving…' : 'Save risk settings'}</button></form><div className="guardrail-list"><Guard label="Stop loss" value="10% of actual average fill" /><Guard label="Target" value="20% of actual average fill" /><Guard label="Open positions" value="Maximum 1 · sequential trades allowed" /><Guard label="Emergency stop" value={risk?.emergency_stop ? 'Active' : 'Inactive'} /></div><button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} disabled={saving} onClick={() => void runAction(() => request('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) }), risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.')}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Activate emergency stop'}</button></section></div>}
         {page === 'strategy' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">CONFIRMED ENTRY RULE · NO INDICATORS</span><h2>LL-LH BUY CE automation</h2></div><span className="tag">{automationStatus?.setup_state ?? 'CHECKING'}</span></div><div className="strategy-warning"><strong>{automationStatus?.reason ?? 'Checking live market readiness.'}</strong><p>The entry mapping is finalized: confirmed first LL → confirmed LH → confirmed second LL strictly below the first → completed green 5-minute candle close strictly above the LH. Wick-only breaks and incomplete candles do not qualify.</p></div><div className="guardrail-list"><Guard label="Pattern sequence" value={automationStatus?.entry_mapping ?? 'Loading approved rules'} /><Guard label="Volume filter" value={`Breakout volume > ${automationStatus?.volume_rule.multiplier ?? '1.0'}× average of previous ${automationStatus?.volume_rule.lookback_completed_candles ?? 5} completed 5-minute candles`} /><Guard label="Volume validity" value="All six volumes must be present, valid, and greater than zero; equality fails" /><Guard label="Setup status" value={automationStatus?.setup_state ?? 'Checking'} /><Guard label="Live feed" value={automationStatus?.live_data_connected ? 'Connected' : 'LIVE DATA NOT CONNECTED'} /><Guard label="Execution" value="Paper only · live orders disabled" /></div><h3 className="section-title">Stored pattern events · {patterns.length}</h3>{patterns.length ? <div className="table-wrap"><table><thead><tr><th>Confirmed</th><th>Lower low</th><th>Lower high</th><th>Event</th></tr></thead><tbody>{patterns.map((p) => <tr key={p.event_id}><td>{dateTime(p.confirmed_at)}</td><td>{p.lower_low_price} · {dateTime(p.lower_low_at)}</td><td>{p.lower_high_price} · {dateTime(p.lower_high_at)}</td><td className="mono">{p.event_id.slice(0, 12)}</td></tr>)}</tbody></table></div> : <Empty title="No stored pattern events" detail="Stored structure history is separate from the live-only automation feed." />}</section>}
         {page === 'system' && <div className="settings-grid"><section className="panel full-panel"><span className="eyebrow">SYSTEM CONNECTIONS</span><h2>Service status</h2><div className="guardrail-list"><Guard label="API" value={health?.status === 'ok' ? 'Connected' : error ? 'Unavailable' : 'Checking'} /><Guard label="Database" value={health?.database ?? 'Checking'} /><Guard label="Execution mode" value={brokerStatus?.execution_mode ?? 'PAPER'} /><Guard label="Algorithm" value="Stopped" /><Guard label="Market data" value={liveProvider.connected ? 'Connected' : 'LIVE DATA NOT CONNECTED'} /></div><button className="secondary-button" onClick={() => void refresh()} disabled={loading}>{loading ? 'Checking…' : 'Refresh connections'}</button></section><section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">BROKER ACCOUNT</span><h2>Motilal Oswal</h2></div><span className="tag">{brokerStatus?.connected ? 'CONNECTED' : 'NOT CONNECTED'}</span></div><div className="strategy-warning"><strong>{brokerStatus?.message ?? 'Checking broker readiness'}</strong><p>The current official API documentation conflicts on authentication: its API reference describes legacy token login, while its FAQ requires OAuth. Live broker calls remain disabled until Motilal Oswal confirms the current OAuth flow and this app passes UAT.</p></div><div className="guardrail-list"><Guard label="Account ID" value={brokerStatus?.account_id_masked ?? 'Unavailable'} /><Guard label="Account funds" value={brokerStatus?.available_funds ?? 'Unavailable'} /><Guard label="Used margin" value={brokerStatus?.used_margin ?? 'Unavailable'} /><Guard label="Live positions / holdings / orders" value="Unavailable until authenticated" /><Guard label="Execution mode" value="PAPER · default" /></div><div className="broker-actions"><button className="secondary-button" disabled title={brokerStatus?.blockers.join(' ')}>Connect Motilal Oswal</button><button className="secondary-button" disabled title="Requires a supported OAuth session">Test Connection</button><button className="primary-button" disabled title="Requires successful UAT and separate explicit authorization">Enable Live Trading</button><button className="secondary-button" disabled={!brokerStatus?.live_trading_enabled} title="Live trading cannot be enabled in the current configuration">Disable Live Trading</button></div><div className="notice-strip"><strong>Outstanding setup</strong>{brokerStatus?.blockers.map((item) => <div key={item}>• {item}</div>)}</div></section><section className="panel full-panel"><span className="eyebrow">ORDER SAFETY</span><h2>Live execution safeguards</h2><div className="guardrail-list"><Guard label="Mode" value="PAPER only" /><Guard label="Live broker requests" value="Disabled" /><Guard label="Emergency stop" value={risk?.emergency_stop ? 'Active' : 'Inactive'} /></div><button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} disabled={saving} onClick={() => void runAction(() => request('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) }), risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.')}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Emergency Stop'}</button></section><section className="panel full-panel log-panel"><div className="panel-head"><div><span className="eyebrow">PERSISTED AUDIT EVENTS</span><h2>System logs</h2></div><button className="text-action" onClick={() => void request<LogEntry[]>('/api/v1/system/logs?limit=200').then(setLogs).catch((reason) => setError(reason instanceof Error ? reason.message : 'Could not load system logs'))}>Refresh logs ↻</button></div>{logs.length ? <div className="log-list">{logs.map((log) => <article className="log-entry" key={log.id}><span className={`log-level ${log.severity.toLowerCase()}`}>{log.severity}</span><div className="log-copy"><div><strong>{log.event.replaceAll('_', ' ')}</strong><span>{log.category}</span></div><p>{log.message}</p>{log.instrument_identifier && <small>{log.instrument_identifier}</small>}</div><time>{dateTime(log.created_at)}</time></article>)}</div> : <Empty title="No audit events recorded" detail="User settings, market data imports, contract selection, and paper execution activity will appear here." />}</section></div>}
@@ -348,7 +493,7 @@ function DataPanel({ title, eyebrow, action, onAction, children }: { title: stri
 function Guard({ label, value }: { label: string; value: string }) { return <div className="guard-row"><span>{label}</span><strong>{value}</strong></div> }
 function Field({ label, value, onChange, placeholder, type = 'number', required = false }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; type?: string; required?: boolean }) { return <label className="field"><span>{label}</span><input type={type} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} required={required} min={type === 'number' ? '0' : undefined} step={type === 'number' ? 'any' : undefined} /></label> }
 function Status({ value }: { value: string }) { return <span className={`status-badge ${value.toLowerCase()}`}>{value.replace('_', ' ')}</span> }
-function OrdersTable({ rows, expanded = false }: { rows: Order[]; expanded?: boolean }) { return rows.length ? <div className="table-wrap"><table><thead><tr><th>Instrument</th><th>Side</th><th>Qty</th><th>Fill / request</th><th>Price</th><th>Status</th>{expanded && <th>Created</th>}</tr></thead><tbody>{rows.map((r) => <tr key={r.order_id}><td className="mono">{r.instrument_identifier}</td><td><span className={`side ${r.side.toLowerCase()}`}>{r.side}</span></td><td>{r.requested_quantity}</td><td>{r.filled_quantity} / {r.requested_quantity}</td><td>{money(r.average_fill_price ?? r.reference_price)}</td><td><Status value={r.status} /></td>{expanded && <td>{dateTime(r.created_at)}</td>}</tr>)}</tbody></table></div> : <Empty title="No paper orders" detail="Orders are recorded after an explicit paper execution request." /> }
+function OrdersTable({ rows, broker = 'ANGEL_ONE', expanded = false }: { rows: Order[]; broker?: string; expanded?: boolean }) { return rows.length ? <div className="table-wrap"><table><thead><tr><th>Instrument</th><th>Broker</th><th>Side</th><th>Qty</th><th>Fill / request</th><th>Price</th><th>Status</th>{expanded && <th>Created</th>}</tr></thead><tbody>{rows.map((r) => <tr key={r.order_id}><td className="mono">{r.instrument_identifier}</td><td><span className="tag lime">{broker.replace('_', ' ')}</span></td><td><span className={`side ${r.side.toLowerCase()}`}>{r.side}</span></td><td>{r.requested_quantity}</td><td>{r.filled_quantity} / {r.requested_quantity}</td><td>{money(r.average_fill_price ?? r.reference_price)}</td><td><Status value={r.status} /></td>{expanded && <td>{dateTime(r.created_at)}</td>}</tr>)}</tbody></table></div> : <Empty title="No paper orders" detail="Orders are recorded after an explicit paper execution request." /> }
 function Empty({ title, detail }: { title: string; detail: string }) { return <div className="empty-state"><strong>{title}</strong><span>{detail}</span></div> }
 function Chart({ candles, patterns, large = false }: { candles: Candle[]; patterns: Array<{ event_id: string; lower_low_at: string; lower_low_price: string; lower_high_at: string; lower_high_price: string }>; large?: boolean }) {
   if (!candles.length) return <div className={`chart-empty ${large ? 'large' : ''}`}><span className="empty-chart-icon">⌁</span><strong>No candle data available</strong><span>Select a contract and import or explicitly start a market data source.</span></div>
