@@ -14,7 +14,65 @@ type Portfolio = { total_capital: string | null; available_capital: string | nul
 type Risk = { capital_allocation_pct: string | null; daily_max_loss: string | null; square_off_time: string; emergency_stop: boolean; stop_loss_pct: number; profit_target_pct: number }
 type LogEntry = { id: number; category: string; severity: 'INFO' | 'WARNING' | 'ERROR'; event: string; message: string; instrument_identifier: string | null; details: Record<string, unknown> | null; created_at: string }
 type LiveProviderStatus = { connected: boolean; provider: string | null; status: 'connected' | 'disconnected'; message: string }
-type AutomationStatus = { automation: string; setup_state: string; entry_mapping: string; entry_mapping_approved: boolean; volume_rule: { lookback_completed_candles: number; multiplier: string; comparison: string; approval: string }; live_data_connected: boolean; start_enabled: boolean; reason: string; execution_mode: string; live_order_execution: boolean }
+type ThreeCandleSetupSummary = {
+  setup_id: string
+  instrument_id: string
+  timeframe_minutes: number
+  state: string
+  status_message: string
+  candle_1: {
+    color: string
+    open: string
+    high: string
+    low: string
+    close: string
+    timestamp: string
+    volume: number
+  } | null
+  candle_2: {
+    color: string
+    open: string
+    high: string
+    low: string
+    close: string
+    timestamp: string
+    volume: number
+    c1_low_broken: boolean
+    c1_high_breached: boolean
+    validation_result: string
+  } | null
+  candle_3_entry: {
+    current_live_price: string | null
+    c2_high_breakout_level: string | null
+    breakout_status: string
+    entry_trigger_status: string
+  }
+  stop_loss_level: string | null
+  position: {
+    selected_contract: string | null
+    entry_fill_price: string | null
+    live_option_premium: string | null
+    current_pnl: string | null
+    exit_fill_price: string | null
+    exit_status: string
+  }
+}
+
+type AutomationStatus = {
+  automation: string
+  setup_state: string
+  status_message?: string
+  entry_mapping: string
+  entry_mapping_approved: boolean
+  strategy_name?: string
+  three_candle_setup?: ThreeCandleSetupSummary
+  volume_rule: { lookback_completed_candles: number; multiplier: string; comparison: string; approval: string }
+  live_data_connected: boolean
+  start_enabled: boolean
+  reason: string
+  execution_mode: string
+  live_order_execution: boolean
+}
 type BrokerStatus = { provider: string; connected: boolean; account_id_masked: string | null; execution_mode: 'PAPER' | 'LIVE'; live_trading_enabled: boolean; available_funds: string | null; used_margin: string | null; positions: unknown[] | null; holdings: unknown[] | null; orders: unknown[] | null; live_order_calls_enabled: boolean; blockers: string[]; message: string }
 type BrokerType = 'ANGEL_ONE' | 'ZERODHA' | 'MOTILAL_OSWAL'
 type BrokerConnection = { broker: BrokerType; display_name: string; connected: boolean; account_id_masked: string | null; token_expiry: string | null; execution_mode: string; live_trading_enabled: boolean; is_selected_for_execution: boolean; available_funds: string | null; used_margin: string | null; positions_count: number; orders_count: number; blockers: string[]; message: string }
@@ -673,7 +731,128 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
           </div>
         </section>}
         {page === 'risk' && <div className="settings-grid"><section className="panel full-panel"><span className="eyebrow">CAPITAL & COST ASSUMPTIONS</span><h2>Portfolio settings</h2><p className="subheading">Values are user supplied. No broker fee assumptions are prefilled.</p><form className="form-grid" onSubmit={saveCapital}><Field label="Total capital (₹)" value={capitalForm.total_capital} onChange={(v) => setCapitalForm({ ...capitalForm, total_capital: v })} type="number" required /><Field label="Brokerage per order (₹)" value={capitalForm.brokerage_per_order} onChange={(v) => setCapitalForm({ ...capitalForm, brokerage_per_order: v })} type="number" /><Field label="Transaction cost (%)" value={capitalForm.transaction_cost_pct} onChange={(v) => setCapitalForm({ ...capitalForm, transaction_cost_pct: v })} type="number" /><button className="primary-button" disabled={saving}>{saving ? 'Saving…' : 'Save portfolio settings'}</button></form><div className="notice-strip">Current capital: {money(portfolio?.total_capital ?? null)} · Cost estimates {portfolio?.cost_estimate_configured ? 'configured' : 'not configured'}.</div></section><section className="panel full-panel"><span className="eyebrow">ENTRY GUARDRAILS</span><h2>Risk management</h2><p className="subheading">Stop loss and target are fixed by the project rules.</p><form className="form-grid" onSubmit={saveRisk}><Field label="Capital allocation (%)" value={riskForm.capital_allocation_pct} onChange={(v) => setRiskForm({ ...riskForm, capital_allocation_pct: v })} type="number" /><Field label="Daily maximum loss (₹)" value={riskForm.daily_max_loss} onChange={(v) => setRiskForm({ ...riskForm, daily_max_loss: v })} type="number" /><label className="field"><span>Intraday square-off (IST)</span><input type="time" value={riskForm.square_off_time} onChange={(e) => setRiskForm({ ...riskForm, square_off_time: e.target.value })} /></label><button className="primary-button" disabled={saving}>{saving ? 'Saving…' : 'Save risk settings'}</button></form><div className="guardrail-list"><Guard label="Stop loss" value="10% of actual average fill" /><Guard label="Target" value="20% of actual average fill" /><Guard label="Open positions" value="Maximum 1 · sequential trades allowed" /><Guard label="Emergency stop" value={risk?.emergency_stop ? 'Active' : 'Inactive'} /></div><button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} disabled={saving} onClick={() => void runAction(() => request('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) }), risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.')}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Activate emergency stop'}</button></section></div>}
-        {page === 'strategy' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">CONFIRMED ENTRY RULE · NO INDICATORS</span><h2>LL-LH BUY CE automation</h2></div><span className="tag">{automationStatus?.setup_state ?? 'CHECKING'}</span></div><div className="strategy-warning"><strong>{automationStatus?.reason ?? 'Checking live market readiness.'}</strong><p>The entry mapping is finalized: confirmed first LL → confirmed LH → confirmed second LL strictly below the first → completed green 5-minute candle close strictly above the LH. Wick-only breaks and incomplete candles do not qualify.</p></div><div className="guardrail-list"><Guard label="Pattern sequence" value={automationStatus?.entry_mapping ?? 'Loading approved rules'} /><Guard label="Volume filter" value={`Breakout volume > ${automationStatus?.volume_rule.multiplier ?? '1.0'}× average of previous ${automationStatus?.volume_rule.lookback_completed_candles ?? 5} completed 5-minute candles`} /><Guard label="Volume validity" value="All six volumes must be present, valid, and greater than zero; equality fails" /><Guard label="Setup status" value={automationStatus?.setup_state ?? 'Checking'} /><Guard label="Live feed" value={automationStatus?.live_data_connected ? 'Connected' : 'LIVE DATA NOT CONNECTED'} /><Guard label="Execution" value="Paper only · live orders disabled" /></div><h3 className="section-title">Stored pattern events · {patterns.length}</h3>{patterns.length ? <div className="table-wrap"><table><thead><tr><th>Confirmed</th><th>Lower low</th><th>Lower high</th><th>Event</th></tr></thead><tbody>{patterns.map((p) => <tr key={p.event_id}><td>{dateTime(p.confirmed_at)}</td><td>{p.lower_low_price} · {dateTime(p.lower_low_at)}</td><td>{p.lower_high_price} · {dateTime(p.lower_high_at)}</td><td className="mono">{p.event_id.slice(0, 12)}</td></tr>)}</tbody></table></div> : <Empty title="No stored pattern events" detail="Stored structure history is separate from the live-only automation feed." />}</section>}
+        {page === 'strategy' && (() => {
+          const tc = automationStatus?.three_candle_setup
+          return (
+            <div className="settings-grid">
+              <section className="panel full-panel">
+                <div className="panel-head">
+                  <div>
+                    <span className="eyebrow">EXACT 3-CANDLE BREAKOUT STRATEGY · NO INDICATORS</span>
+                    <h2>NIFTY 5-Minute Breakout & High Invalidation Engine</h2>
+                  </div>
+                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                    <span className={`tag ${tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? 'lime' : tc?.state === 'INVALIDATED' ? 'red' : ''}`}>
+                      {tc?.state ?? automationStatus?.setup_state ?? 'IDLE'}
+                    </span>
+                    <button
+                      className="text-action"
+                      style={{ fontSize: '13px' }}
+                      onClick={() => void runAction(() => request('/api/v1/strategy/three-candle/reset', { method: 'POST' }), '3-Candle strategy reset to IDLE.')}
+                    >
+                      Reset Setup ↻
+                    </button>
+                  </div>
+                </div>
+
+                <div className="strategy-warning" style={{ background: tc?.state === 'INVALIDATED' ? 'rgba(239, 68, 68, 0.15)' : tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? 'rgba(163, 230, 53, 0.15)' : undefined, borderColor: tc?.state === 'INVALIDATED' ? '#ef4444' : tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? '#a3e635' : undefined }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <div>
+                      <strong style={{ fontSize: '15px' }}>
+                        {tc?.status_message ?? automationStatus?.status_message ?? 'Waiting for first red candle'}
+                      </strong>
+                      <p style={{ marginTop: '4px', fontSize: '13px' }}>
+                        Deterministic 5-minute candle structure: C1 must be red, C2 must break C1 low, close green, and strictly never exceed C1 high at any point. Breakout occurs intrabar when Candle 3 crosses above C2 high. Stop loss is strictly C2 low.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="cards-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '16px', marginTop: '16px' }}>
+                  {/* CARD 1: CANDLE 1 */}
+                  <div className="metric-card" style={{ border: '1px solid #1f2937', padding: '16px', borderRadius: '8px', background: '#0b0f17' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#ef4444', letterSpacing: '0.05em' }}>CANDLE 1 · BEARISH</span>
+                      <span className="tag" style={{ fontSize: '10px' }}>{tc?.candle_1 ? 'CONFIRMED' : 'WAITING'}</span>
+                    </div>
+                    <div style={{ fontSize: '20px', fontWeight: 700, marginBottom: '8px' }}>
+                      {tc?.candle_1 ? `O: ${money(tc.candle_1.open)} · C: ${money(tc.candle_1.close)}` : 'Awaiting Red 5m'}
+                    </div>
+                    <div className="guardrail-list" style={{ fontSize: '12px' }}>
+                      <Guard label="Reference High (C1_HIGH)" value={tc?.candle_1?.high ? money(tc.candle_1.high) : '—'} />
+                      <Guard label="Reference Low (C1_LOW)" value={tc?.candle_1?.low ? money(tc.candle_1.low) : '—'} />
+                      <Guard label="Volume" value={tc?.candle_1?.volume ? tc.candle_1.volume.toLocaleString('en-IN') : '—'} />
+                      <Guard label="Timestamp" value={tc?.candle_1?.timestamp ? dateTime(tc.candle_1.timestamp) : '—'} />
+                    </div>
+                  </div>
+
+                  {/* CARD 2: CANDLE 2 */}
+                  <div className="metric-card" style={{ border: `1px solid ${tc?.candle_2?.c1_high_breached ? '#ef4444' : tc?.candle_2?.validation_result === 'VALID' ? '#a3e635' : '#1f2937'}`, padding: '16px', borderRadius: '8px', background: '#0b0f17' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#38bdf8', letterSpacing: '0.05em' }}>CANDLE 2 · SETUP GREEN</span>
+                      <span className={`tag ${tc?.candle_2?.validation_result === 'VALID' ? 'lime' : tc?.candle_2?.c1_high_breached ? 'red' : ''}`} style={{ fontSize: '10px' }}>
+                        {tc?.candle_2?.validation_result ?? 'MONITORING'}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '20px', fontWeight: 700, marginBottom: '8px' }}>
+                      {tc?.candle_2 ? `H: ${money(tc.candle_2.high)} · L: ${money(tc.candle_2.low)}` : 'Forming / Awaiting'}
+                    </div>
+                    <div className="guardrail-list" style={{ fontSize: '12px' }}>
+                      <Guard label="Broke C1 Low?" value={tc?.candle_2?.c1_low_broken ? 'YES (Confirmed)' : 'NO'} />
+                      <Guard label="Never Breached C1 High?" value={tc?.candle_2?.c1_high_breached ? 'BREACHED (INVALID)' : 'VERIFIED (Clean)'} />
+                      <Guard label="Closed Green?" value={tc?.candle_2?.color === 'GREEN' ? 'YES (Green)' : tc?.candle_2 ? 'NO (Red/Doji)' : 'Pending'} />
+                      <Guard label="Setup Green Result" value={tc?.candle_2?.validation_result ?? 'AWAITING'} />
+                    </div>
+                  </div>
+
+                  {/* CARD 3: CANDLE 3 BREAKOUT */}
+                  <div className="metric-card" style={{ border: `1px solid ${tc?.candle_3_entry?.breakout_status === 'TRIGGERED' ? '#a3e635' : '#1f2937'}`, padding: '16px', borderRadius: '8px', background: '#0b0f17' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#a3e635', letterSpacing: '0.05em' }}>CANDLE 3 · INTRABAR ENTRY</span>
+                      <span className={`tag ${tc?.candle_3_entry?.breakout_status === 'TRIGGERED' ? 'lime' : ''}`} style={{ fontSize: '10px' }}>
+                        {tc?.candle_3_entry?.breakout_status ?? 'NOT_READY'}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '20px', fontWeight: 700, marginBottom: '8px', color: '#a3e635' }}>
+                      {tc?.candle_3_entry?.c2_high_breakout_level ? `Trigger: > ${money(tc.candle_3_entry.c2_high_breakout_level)}` : 'Trigger: > C2_HIGH'}
+                    </div>
+                    <div className="guardrail-list" style={{ fontSize: '12px' }}>
+                      <Guard label="Breakout Level (C2_HIGH)" value={tc?.candle_3_entry?.c2_high_breakout_level ? money(tc.candle_3_entry.c2_high_breakout_level) : 'Awaiting C2 High'} />
+                      <Guard label="Current Live Price" value={tc?.candle_3_entry?.current_live_price ? money(tc.candle_3_entry.current_live_price) : 'Awaiting tick'} />
+                      <Guard label="Trigger Condition" value="Live Tick strictly > C2_HIGH" />
+                      <Guard label="Expiration Rule" value="Expires if 5m ends without breakout" />
+                    </div>
+                  </div>
+
+                  {/* CARD 4: STOP LOSS & POSITION */}
+                  <div className="metric-card" style={{ border: '1px solid #1f2937', padding: '16px', borderRadius: '8px', background: '#0b0f17' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#f59e0b', letterSpacing: '0.05em' }}>STOP LOSS & EXECUTION</span>
+                      <span className="tag" style={{ fontSize: '10px' }}>{tc?.position?.exit_status ?? 'STANDBY'}</span>
+                    </div>
+                    <div style={{ fontSize: '20px', fontWeight: 700, marginBottom: '8px', color: '#ef4444' }}>
+                      {tc?.stop_loss_level ? `SL: < ${money(tc.stop_loss_level)}` : 'SL: < C2_LOW'}
+                    </div>
+                    <div className="guardrail-list" style={{ fontSize: '12px' }}>
+                      <Guard label="Underlying SL Level" value={tc?.stop_loss_level ? money(tc.stop_loss_level) : 'C2_LOW'} />
+                      <Guard label="Selected Option" value={tc?.position?.selected_contract ?? selected?.contract?.instrument_identifier ?? 'None selected'} />
+                      <Guard label="Option Fill / Premium" value={tc?.position?.entry_fill_price ? `${money(tc.position.entry_fill_price)} / ${tc?.position?.live_option_premium ? money(tc.position.live_option_premium) : '—'}` : 'No active trade'} />
+                      <Guard label="Exit Rule" value="Immediate market exit on SL breach" />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="guardrail-list" style={{ marginTop: '20px' }}>
+                  <Guard label="Timeframe" value="5-minute candles exclusively (IST exchange-aligned 09:15 - 15:30)" />
+                  <Guard label="Data Source" value="Angel One SmartAPI live feeds & live ticks" />
+                  <Guard label="High Invalidation Guardrail" value="If live tick exceeds C1_HIGH at any point during Candle 2 formation, setup is permanently invalidated" />
+                  <Guard label="Stop Loss Guardrail" value="Stop loss is strictly C2_LOW on the underlying index chart. No percentage SL, no indicators." />
+                  <Guard label="Fail-Closed Architecture" value="Feed disconnects, missing candles or emergency stop immediately invalidate setup." />
+                </div>
+              </section>
+            </div>
+          )
+        })()}
         {page === 'system' && <div className="settings-grid"><section className="panel full-panel"><span className="eyebrow">SYSTEM CONNECTIONS</span><h2>Service status</h2><div className="guardrail-list"><Guard label="API" value={health?.status === 'ok' ? 'Connected' : error ? 'Unavailable' : 'Checking'} /><Guard label="Database" value={health?.database ?? 'Checking'} /><Guard label="Execution mode" value={brokerStatus?.execution_mode ?? 'PAPER'} /><Guard label="Algorithm" value="Stopped" /><Guard label="Market data" value={liveProvider.connected ? 'Connected' : 'LIVE DATA NOT CONNECTED'} /></div><button className="secondary-button" onClick={() => void refresh()} disabled={loading}>{loading ? 'Checking…' : 'Refresh connections'}</button></section><section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">BROKER ACCOUNT</span><h2>Motilal Oswal</h2></div><span className="tag">{brokerStatus?.connected ? 'CONNECTED' : 'NOT CONNECTED'}</span></div><div className="strategy-warning"><strong>{brokerStatus?.message ?? 'Checking broker readiness'}</strong><p>The current official API documentation conflicts on authentication: its API reference describes legacy token login, while its FAQ requires OAuth. Live broker calls remain disabled until Motilal Oswal confirms the current OAuth flow and this app passes UAT.</p></div><div className="guardrail-list"><Guard label="Account ID" value={brokerStatus?.account_id_masked ?? 'Unavailable'} /><Guard label="Account funds" value={brokerStatus?.available_funds ?? 'Unavailable'} /><Guard label="Used margin" value={brokerStatus?.used_margin ?? 'Unavailable'} /><Guard label="Live positions / holdings / orders" value="Unavailable until authenticated" /><Guard label="Execution mode" value="PAPER · default" /></div><div className="broker-actions"><button className="secondary-button" disabled title={brokerStatus?.blockers.join(' ')}>Connect Motilal Oswal</button><button className="secondary-button" disabled title="Requires a supported OAuth session">Test Connection</button><button className="primary-button" disabled title="Requires successful UAT and separate explicit authorization">Enable Live Trading</button><button className="secondary-button" disabled={!brokerStatus?.live_trading_enabled} title="Live trading cannot be enabled in the current configuration">Disable Live Trading</button></div><div className="notice-strip"><strong>Outstanding setup</strong>{brokerStatus?.blockers.map((item) => <div key={item}>• {item}</div>)}</div></section><section className="panel full-panel"><span className="eyebrow">ORDER SAFETY</span><h2>Live execution safeguards</h2><div className="guardrail-list"><Guard label="Mode" value="PAPER only" /><Guard label="Live broker requests" value="Disabled" /><Guard label="Emergency stop" value={risk?.emergency_stop ? 'Active' : 'Inactive'} /></div><button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} disabled={saving} onClick={() => void runAction(() => request('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) }), risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.')}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Emergency Stop'}</button></section><section className="panel full-panel log-panel"><div className="panel-head"><div><span className="eyebrow">PERSISTED AUDIT EVENTS</span><h2>System logs</h2></div><button className="text-action" onClick={() => void request<LogEntry[]>('/api/v1/system/logs?limit=200').then(setLogs).catch((reason) => setError(reason instanceof Error ? reason.message : 'Could not load system logs'))}>Refresh logs ↻</button></div>{logs.length ? <div className="log-list">{logs.map((log) => <article className="log-entry" key={log.id}><span className={`log-level ${log.severity.toLowerCase()}`}>{log.severity}</span><div className="log-copy"><div><strong>{log.event.replaceAll('_', ' ')}</strong><span>{log.category}</span></div><p>{log.message}</p>{log.instrument_identifier && <small>{log.instrument_identifier}</small>}</div><time>{dateTime(log.created_at)}</time></article>)}</div> : <Empty title="No audit events recorded" detail="User settings, market data imports, contract selection, and paper execution activity will appear here." />}</section></div>}
         <footer className="page-footer"><span>Paper environment · live order execution disabled</span><span>{loading ? 'Updating…' : `Updated ${new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}`}</span></footer>
       </section>

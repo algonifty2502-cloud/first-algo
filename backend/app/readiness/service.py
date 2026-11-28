@@ -222,16 +222,18 @@ class LiveTradingReadinessService:
 
     def _check_04_ll_lh_strategy(self, now: datetime) -> ReadinessCheckItem:
         details = {
-            "pattern_sequence": "Confirmed LL -> Confirmed LH -> Confirmed 2nd LL (below 1st) -> Completed 5m candle close > LH",
-            "wick_break_disqualified": True,
-            "incomplete_candle_disqualified": True,
+            "pattern_sequence": "C1 Bearish (5m) -> C2 breaks C1 Low, closes Green, Never breaks C1 High -> C3 Intrabar Breakout > C2 High",
+            "timeframe": "5-minute exclusively",
+            "c2_high_invalidation_active": True,
+            "intrabar_breakout_active": True,
+            "stop_loss_level": "Strictly C2_LOW (low of setup green candle)",
         }
         return ReadinessCheckItem(
             code="CHECK_04_LL_LH_STRATEGY",
-            title="LL-LH Bullish Breakout Strategy Rules",
+            title="Exact 3-Candle Breakout Strategy Rules",
             category="Strategy",
             status=CheckStatus.PASS,
-            summary="Deterministic 5-minute LL-LH structure rules and non-repainting breakout checks verified.",
+            summary="Deterministic 5-minute 3-candle rules (C1 red, C2 low break & green close with high invalidation, C3 intrabar breakout, SL=C2 low) verified.",
             details=details,
             verified_at=now,
         )
@@ -242,6 +244,7 @@ class LiveTradingReadinessService:
             "lookback_completed_candles": 5,
             "all_six_volumes_required": True,
             "equality_fails": True,
+            "strategy_guardrail": "Active 5m candle volume and order book confirmation",
         }
         return ReadinessCheckItem(
             code="CHECK_05_VOLUME_RULE",

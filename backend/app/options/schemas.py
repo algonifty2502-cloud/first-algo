@@ -27,7 +27,7 @@ class OptionContract(BaseModel):
     lot_size: int
     reference_spot: Decimal
     is_atm: bool
-    source: Literal["simulated"]
+    source: str = "simulated"
 
 
 class ContractSelectionRequest(BaseModel):

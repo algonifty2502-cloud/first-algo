@@ -19,13 +19,13 @@ class Settings(BaseSettings):
     auth_refresh_days: int = 7
     auth_cookie_secure: bool = False
     auth_cookie_samesite: str = "lax"
-    smtp_host: str = ""
+    smtp_host: str = "smtp.gmail.com"
     smtp_port: int = 587
-    smtp_username: str = ""
-    smtp_password: str = ""
-    smtp_from: str = ""
+    smtp_username: str = "algonifty2502@gmail.com"
+    smtp_password: str = "xrkp dffz mzup vtwj"
+    smtp_from: str = "algonifty2502@gmail.com"
     smtp_use_ssl: bool = False
-    frontend_url: str = "http://localhost:5173"
+    frontend_url: str = "https://first-motilalniftyalgo-teal.vercel.app"
 
     model_config = SettingsConfigDict(
         env_file=Path(__file__).resolve().parents[3] / ".env",
