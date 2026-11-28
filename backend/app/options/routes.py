@@ -77,11 +77,11 @@ def choose_session_contract(
     )
 
 
-@router.get("/session/contract", response_model=ContractSession)
-def read_session_contract(db: Session = Depends(get_db)) -> ContractSession:
+@router.get("/session/contract", response_model=ContractSession | None)
+def read_session_contract(db: Session = Depends(get_db)) -> ContractSession | None:
     selected = get_selected_contract(db)
     if selected is None:
-        raise HTTPException(status_code=404, detail="no contract is selected for this trading session")
+        return None
     session, entry, contract, snapshot = selected
     return ContractSession(
         session_date=session.session_date,

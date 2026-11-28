@@ -121,11 +121,12 @@ def _cookies(response: Response, access: str, refresh: str, csrf: str) -> None:
     response.set_cookie("nifty_access", access, httponly=True, max_age=settings.auth_access_minutes * 60, **common)
     response.set_cookie("nifty_refresh", refresh, httponly=True, max_age=settings.auth_refresh_days * 86400, **common)
     response.set_cookie("nifty_csrf", csrf, httponly=False, max_age=settings.auth_refresh_days * 86400, **common)
+    response.set_cookie("nifty_logged_in", "1", httponly=False, max_age=settings.auth_refresh_days * 86400, **common)
 
 
 def _clear_cookies(response: Response) -> None:
-    for key in ("nifty_access", "nifty_refresh", "nifty_csrf"):
-        response.delete_cookie(key, path="/", secure=settings.auth_cookie_secure, httponly=key != "nifty_csrf", samesite=settings.auth_cookie_samesite)
+    for key in ("nifty_access", "nifty_refresh", "nifty_csrf", "nifty_logged_in"):
+        response.delete_cookie(key, path="/", secure=settings.auth_cookie_secure, httponly=key not in ("nifty_csrf", "nifty_logged_in"), samesite=settings.auth_cookie_samesite)
 
 
 def _send_email(to: str, subject: str, body: str, html_body: str | None = None) -> bool:
