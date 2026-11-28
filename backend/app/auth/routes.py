@@ -128,29 +128,38 @@ def _clear_cookies(response: Response) -> None:
         response.delete_cookie(key, path="/", secure=settings.auth_cookie_secure, httponly=key != "nifty_csrf", samesite=settings.auth_cookie_samesite)
 
 
-def _send_email(to: str, subject: str, body: str) -> bool:
+def _send_email(to: str, subject: str, body: str, html_body: str | None = None) -> bool:
     if not (settings.smtp_host and settings.smtp_from):
+        logger.info("Email delivery skipped: SMTP_HOST or SMTP_FROM is not configured")
         return False
     message = EmailMessage()
     message["From"] = settings.smtp_from
     message["To"] = to
     message["Subject"] = subject
     message.set_content(body)
+    if html_body:
+        message.add_alternative(html_body, subtype="html")
     try:
-        if settings.smtp_use_ssl:
-            with smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port, timeout=10) as server:
-                if settings.smtp_username:
+        port = int(settings.smtp_port or 587)
+        use_ssl = settings.smtp_use_ssl or port == 465
+        if use_ssl:
+            with smtplib.SMTP_SSL(settings.smtp_host, port, timeout=15) as server:
+                if settings.smtp_username and settings.smtp_password:
                     server.login(settings.smtp_username, settings.smtp_password)
                 server.send_message(message)
         else:
-            with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as server:
-                server.starttls()
-                if settings.smtp_username:
+            with smtplib.SMTP(settings.smtp_host, port, timeout=15) as server:
+                try:
+                    server.starttls()
+                except smtplib.SMTPNotSupportedError:
+                    pass
+                if settings.smtp_username and settings.smtp_password:
                     server.login(settings.smtp_username, settings.smtp_password)
                 server.send_message(message)
+        logger.info("Authentication email delivered successfully to %s", to)
         return True
-    except (OSError, smtplib.SMTPException):
-        logger.warning("Authentication email delivery failed")
+    except Exception as exc:
+        logger.error("Authentication email delivery failed to %s: %s", to, exc)
         return False
 
 
@@ -286,16 +295,53 @@ def me(user: UserRecord = Depends(require_authenticated_user)) -> dict:
 
 @router.post("/forgot-password")
 def forgot_password(body: EmailBody, request: Request, db: Session = Depends(get_db)) -> dict:
-    _rate_limit(db, "forgot-ip", request.client.host if request.client else "unknown", 10)
-    _rate_limit(db, "forgot-email", str(body.email), 5)
-    user = db.scalar(select(UserRecord).where(UserRecord.email == str(body.email).lower()))
-    if user and settings.smtp_host and settings.smtp_from:
-        raw = secrets.token_urlsafe(36)
-        db.add(PasswordResetRecord(user_id=user.id, hashed_reset_token=_digest(raw), expires_at=_now() + timedelta(minutes=15)))
-        db.commit()
-        link = f"{settings.frontend_url.rstrip('/')}/#reset={raw}"
-        _send_email(user.email, "Reset your NIFTY dashboard password", f"Open this link to reset your password: {link}\nThe link expires in 15 minutes and can be used once.")
-    return {"message": "If an account exists for that email, password reset instructions will be sent."}
+    _rate_limit(db, "forgot-ip", request.client.host if request.client else "unknown", 15)
+    _rate_limit(db, "forgot-email", str(body.email).strip().lower(), 10)
+    email_clean = str(body.email).strip().lower()
+    user = db.scalar(select(UserRecord).where(UserRecord.email == email_clean))
+    if not user:
+        return {"message": "If an account exists for that email, password reset instructions will be sent.", "email_sent": False}
+
+    raw = secrets.token_urlsafe(36)
+    db.add(PasswordResetRecord(user_id=user.id, hashed_reset_token=_digest(raw), expires_at=_now() + timedelta(minutes=15)))
+    db.commit()
+
+    link = f"{settings.frontend_url.rstrip('/')}/#reset={raw}"
+    text_body = (
+        f"Hello {user.full_name},\n\n"
+        f"We received a request to reset your password for the NIFTY System Desk.\n\n"
+        f"Open this link to reset your password:\n{link}\n\n"
+        f"The link expires in 15 minutes and can be used once.\n\n"
+        f"If you did not request this, you can safely ignore this email."
+    )
+    html_body = (
+        f"<div style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;max-width:540px;margin:0 auto;padding:24px;border:1px solid #1f2937;border-radius:10px;background:#0d1117;color:#e2e8f0;'>"
+        f"<h2 style='color:#a3e635;margin-top:0;'>Reset Your Password</h2>"
+        f"<p>Hello <strong>{user.full_name}</strong>,</p>"
+        f"<p>We received a request to reset your password for your <strong>NIFTY System Desk</strong> account.</p>"
+        f"<div style='margin:28px 0;text-align:center;'>"
+        f"<a href='{link}' style='background-color:#a3e635;color:#0f172a;font-weight:700;text-decoration:none;padding:12px 28px;border-radius:6px;display:inline-block;font-size:15px;'>Reset Password</a>"
+        f"</div>"
+        f"<p style='color:#94a3b8;font-size:13px;'>Or copy and paste this link in your browser:<br/><a href='{link}' style='color:#38bdf8;word-break:break-all;'>{link}</a></p>"
+        f"<p style='color:#64748b;font-size:12px;margin-top:24px;border-top:1px solid #1f2937;padding-top:12px;'>This link expires in 15 minutes and can be used only once. If you did not request a password reset, you can safely ignore this email.</p>"
+        f"</div>"
+    )
+
+    email_sent = _send_email(user.email, "Reset your NIFTY dashboard password", text_body, html_body)
+    logger.info("Password reset token generated for %s (email_sent=%s, link=%s)", user.email, email_sent, link)
+
+    if email_sent:
+        return {
+            "message": "Password reset instructions have been sent to your email. Please check your inbox and spam folder.",
+            "email_sent": True,
+        }
+
+    return {
+        "message": "Password reset link generated successfully.",
+        "email_sent": False,
+        "reset_url": link,
+        "notice": "Click the link below to set your new password directly.",
+    }
 
 
 @router.post("/reset-password")

@@ -159,6 +159,7 @@ function AuthScreen({ screen, setScreen, token, setToken, onSignedIn }: {
 }) {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [resetUrl, setResetUrl] = useState('')
   const [busy, setBusy] = useState(false)
   const [showPassword, setShowPassword] = useState(false)
   const [fields, setFields] = useState({ full_name: '', client_id: '', email: '', password: '', confirm: '' })
@@ -183,15 +184,20 @@ function AuthScreen({ screen, setScreen, token, setToken, onSignedIn }: {
         }
         onSignedIn(session.user)
       } else if (screen === 'forgot') {
-        const result = await request<{ message: string }>('/api/v1/auth/forgot-password', { method: 'POST', body: JSON.stringify({ email: fields.email }) })
+        const result = await request<{ message: string; reset_url?: string; email_sent?: boolean }>('/api/v1/auth/forgot-password', { method: 'POST', body: JSON.stringify({ email: fields.email }) })
         setNotice(result.message)
+        if (result.reset_url) {
+          setResetUrl(result.reset_url)
+        } else {
+          setResetUrl('')
+        }
       } else if (screen === 'reset') {
         if (fields.password !== fields.confirm) throw new Error('Passwords do not match')
         const result = await request<{ message: string }>('/api/v1/auth/reset-password', { method: 'POST', body: JSON.stringify({ token, password: fields.password }) })
-        setNotice(result.message); setToken(''); window.history.replaceState(null, '', window.location.pathname); setScreen('sign_in')
+        setNotice(result.message); setToken(''); setResetUrl(''); window.history.replaceState(null, '', window.location.pathname); setScreen('sign_in')
       } else {
         const result = await request<{ message: string }>('/api/v1/auth/verify-email', { method: 'POST', body: JSON.stringify({ token }) })
-        setNotice(result.message); setToken(''); window.history.replaceState(null, '', window.location.pathname); setScreen('sign_in')
+        setNotice(result.message); setToken(''); setResetUrl(''); window.history.replaceState(null, '', window.location.pathname); setScreen('sign_in')
       }
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Request failed') }
     finally { setBusy(false) }
@@ -207,10 +213,32 @@ function AuthScreen({ screen, setScreen, token, setToken, onSignedIn }: {
       {(screen === 'sign_in' || screen === 'sign_up' || screen === 'reset') && <label className="auth-field">{screen === 'reset' ? 'New password' : 'Password'}<span className="password-row"><input required minLength={screen === 'sign_in' ? 1 : 12} maxLength={256} type={showPassword ? 'text' : 'password'} autoComplete={screen === 'sign_in' ? 'current-password' : 'new-password'} value={fields.password} onChange={(e) => setFields({ ...fields, password: e.target.value })} /><button type="button" onClick={() => setShowPassword(!showPassword)}>{showPassword ? 'Hide' : 'Show'}</button></span></label>}
       {(screen === 'sign_up' || screen === 'reset') && <label className="auth-field">Confirm password<input required minLength={12} maxLength={256} type={showPassword ? 'text' : 'password'} autoComplete="new-password" value={fields.confirm} onChange={(e) => setFields({ ...fields, confirm: e.target.value })} /></label>}
       {screen === 'verify' && <p className="auth-copy">Confirm your email address to finish setting up your account.</p>}
-      {error && <p className="auth-error" role="alert">{error}</p>}{notice && <p className="auth-notice" role="status">{notice}</p>}
+      {error && <p className="auth-error" role="alert">{error}</p>}
+      {notice && <p className="auth-notice" role="status">{notice}</p>}
+      {screen === 'forgot' && resetUrl && (
+        <div style={{ marginTop: '0.75rem', marginBottom: '0.75rem', textAlign: 'center' }}>
+          <button
+            type="button"
+            className="primary-button"
+            style={{ width: '100%', padding: '0.75rem', fontWeight: 700, background: '#a3e635', color: '#0f172a' }}
+            onClick={() => {
+              const hash = resetUrl.split('#')[1] || ''
+              if (hash.startsWith('reset=')) {
+                setToken(decodeURIComponent(hash.slice(6)))
+                setScreen('reset')
+                setError('')
+                setNotice('')
+                setResetUrl('')
+              }
+            }}
+          >
+            Click here to set new password now →
+          </button>
+        </div>
+      )}
       <button className="primary-button auth-submit" disabled={busy}>{busy ? 'Please wait…' : screen === 'sign_in' ? 'Sign in' : screen === 'sign_up' ? 'Create account' : screen === 'forgot' ? 'Send reset link' : screen === 'reset' ? 'Save new password' : 'Verify email'}</button>
     </form>
-    <div className="auth-links">{screen === 'sign_in' && <><button onClick={() => setScreen('forgot')}>Forgot password?</button><button onClick={() => setScreen('sign_up')}>Create account</button></>}{screen !== 'sign_in' && <button onClick={() => { setScreen('sign_in'); setError(''); setNotice('') }}>Back to sign in</button>}</div>
+    <div className="auth-links">{screen === 'sign_in' && <><button onClick={() => { setScreen('forgot'); setError(''); setNotice(''); setResetUrl('') }}>Forgot password?</button><button onClick={() => { setScreen('sign_up'); setError(''); setNotice(''); setResetUrl('') }}>Create account</button></>}{screen !== 'sign_in' && <button onClick={() => { setScreen('sign_in'); setError(''); setNotice(''); setResetUrl('') }}>Back to sign in</button>}</div>
   </section></main>
 }
 

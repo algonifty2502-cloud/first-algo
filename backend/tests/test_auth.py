@@ -192,6 +192,37 @@ def test_expired_password_reset_is_rejected(database):
     assert expired.value.status_code == 400
 
 
+def test_forgot_password_generates_token_and_resets_password(database):
+    db, _ = database
+    signup(db, client_id="RESETTEST", email="reset-test@example.com")
+    res = auth_routes.forgot_password(auth_routes.EmailBody(email="reset-test@example.com"), make_request(), db)
+    assert res["email_sent"] is False
+    assert "reset_url" in res
+    assert "#reset=" in res["reset_url"]
+    raw_token = res["reset_url"].split("#reset=")[1]
+    
+    # Verify token exists in database and is not expired
+    row = db.scalar(select(PasswordResetRecord).where(PasswordResetRecord.hashed_reset_token == hashlib.sha256(raw_token.encode()).hexdigest()))
+    assert row is not None
+    assert row.used_at is None
+
+    # Now reset password using the generated token
+    reset_res = auth_routes.reset_password(auth_routes.ResetBody(token=raw_token, password="Brand-New-Secure-Password-999"), Response(), db)
+    assert "Password updated" in reset_res["message"]
+
+    # Verify old password fails
+    with pytest.raises(HTTPException) as bad_password:
+        auth_routes.login(auth_routes.LoginBody(client_id="RESETTEST", password="Long-Strong-Pass-123"), make_request(), Response(), db)
+    assert bad_password.value.status_code == 401
+
+    # Verify new password succeeds for login
+    login_res = Response()
+    auth_routes.login(auth_routes.LoginBody(client_id="RESETTEST", password="Brand-New-Secure-Password-999"), make_request(), login_res, db)
+    cookies = read_cookies(login_res)
+    user = get_coro_result(auth_routes.require_authenticated_user(make_request(cookies), db))
+    assert user.client_id == "RESETTEST"
+
+
 def test_user_scoped_orm_queries_isolate_candle_records(database):
     db, _ = database
     signup(db, "ALPHA", "alpha@example.com")
