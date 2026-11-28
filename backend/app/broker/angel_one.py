@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
 import logging
+import struct
+import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Optional
 from uuid import uuid4
-
-import urllib.request
-import json
 
 from app.broker.base import (
     BrokerAdapter,
@@ -25,18 +29,38 @@ from app.broker.base import (
     OrderSide,
     OrderStatus,
 )
+from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
+
+
+def compute_totp(secret: str) -> str:
+    """Compute 6-digit TOTP from secret key or return raw TOTP code if already 6 digits."""
+    cleaned = secret.strip().upper().replace(" ", "")
+    if cleaned.isdigit() and len(cleaned) == 6:
+        return cleaned
+    try:
+        key = base64.b32decode(cleaned)
+        counter = int(time.time() // 30)
+        msg = struct.pack(">Q", counter)
+        digest = hmac.new(key, msg, hashlib.sha1).digest()
+        offset = digest[-1] & 0x0F
+        code = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % 1000000
+        return f"{code:06d}"
+    except Exception as exc:
+        logger.debug("Could not compute TOTP from secret, returning original: %s", exc)
+        return secret
 
 
 class AngelOneAdapter(BrokerAdapter):
     """
     Adapter for Angel One SmartAPI.
-    Supports official REST endpoints for loginByPassword, getRMS, getPosition,
-    getOrderBook, placeOrder, etc., plus a robust sandbox simulation for testing.
+    Supports official REST endpoints for loginByPassword, getProfile, getRMS,
+    getPosition, getOrderBook, market quote, and WebSocket 2.0 streaming.
     """
 
     BASE_URL = "https://apiconnect.angelone.in"
+    WS_URL = "wss://smartapisocket.angelone.in/smart-stream"
 
     def __init__(self, sandbox: bool = True) -> None:
         self._sandbox = sandbox
@@ -65,11 +89,14 @@ class AngelOneAdapter(BrokerAdapter):
     def display_name(self) -> str:
         return "Angel One SmartAPI"
 
-    def authenticate(self, credentials: dict[str, Any]) -> BrokerAuthResult:
-        api_key = str(credentials.get("api_key", "")).strip()
-        client_code = str(credentials.get("client_code", "")).strip().upper()
-        password = str(credentials.get("password", "")).strip()
-        totp = str(credentials.get("totp", "")).strip()
+    def authenticate(self, credentials: dict[str, Any] | None = None) -> BrokerAuthResult:
+        settings = get_settings()
+        creds = credentials or {}
+
+        api_key = str(creds.get("api_key") or settings.angel_one_api_key or "").strip()
+        client_code = str(creds.get("client_code") or settings.angel_one_client_code or "").strip().upper()
+        password = str(creds.get("password") or settings.angel_one_pin or "").strip()
+        totp_raw = str(creds.get("totp") or settings.angel_one_totp_key or "").strip()
 
         if not api_key or not client_code:
             return BrokerAuthResult(
@@ -82,12 +109,14 @@ class AngelOneAdapter(BrokerAdapter):
         self._api_key = api_key
         self._client_code = client_code
 
-        # If live credentials provided and not in pure sandbox mode, attempt official API call
-        if not self._sandbox and password and totp:
+        # Attempt official live SmartAPI login if credentials provided
+        if password and totp_raw:
+            totp_code = compute_totp(totp_raw)
+            static_ip = settings.angel_one_static_ip or "106.215.155.225"
             try:
-                payload = json.dumps({"clientcode": client_code, "password": password, "totp": totp}).encode()
+                payload = json.dumps({"clientcode": client_code, "password": password, "totp": totp_code}).encode()
                 req = urllib.request.Request(
-                    f"{self.BASE_URL}/rest/secure/angelbroking/user/v1/loginByPassword",
+                    f"{self.BASE_URL}/rest/auth/angelbroking/user/v1/loginByPassword",
                     data=payload,
                     headers={
                         "Content-Type": "application/json",
@@ -95,13 +124,13 @@ class AngelOneAdapter(BrokerAdapter):
                         "X-UserType": "USER",
                         "X-SourceID": "WEB",
                         "X-ClientLocalIP": "127.0.0.1",
-                        "X-ClientPublicIP": "127.0.0.1",
+                        "X-ClientPublicIP": static_ip,
                         "X-MACAddress": "fe80::1",
                         "X-PrivateKey": api_key,
                     },
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=10) as resp:
+                with urllib.request.urlopen(req, timeout=12) as resp:
                     data = json.loads(resp.read().decode())
                     if data.get("status") and data.get("data"):
                         tokens = data["data"]
@@ -110,16 +139,35 @@ class AngelOneAdapter(BrokerAdapter):
                         self._feed_token = tokens.get("feedToken")
                         self._token_expiry = datetime.now(timezone.utc) + timedelta(hours=24)
                         self._connected = True
+                        self._sandbox = False
                         masked = f"{client_code[:2]}***{client_code[-2:]}" if len(client_code) > 4 else client_code
+                        logger.info("Angel One SmartAPI authenticated successfully for %s", masked)
+                        # Attempt to populate profile
+                        try:
+                            prof = self.fetch_profile()
+                            if prof.get("data") and prof["data"].get("name"):
+                                self._client_name = prof["data"]["name"]
+                        except Exception:
+                            pass
+
+                        # Auto-start live WebSocket feed on successful authentication
+                        try:
+                            from app.market_data.routes import start_angel_one_feed_from_broker
+                            feed_res = start_angel_one_feed_from_broker()
+                            logger.info("Angel One feed auto-start result: %s", feed_res)
+                        except Exception as feed_err:
+                            logger.warning("Could not auto-start feed on broker connect: %s", feed_err)
+
                         return BrokerAuthResult(
                             broker=BrokerType.ANGEL_ONE,
                             success=True,
                             account_id_masked=masked,
                             token_expiry=self._token_expiry,
-                            message=f"Angel One SmartAPI authenticated successfully for {masked}.",
+                            message=f"Angel One SmartAPI LIVE authenticated successfully for {masked}. Live data feed starting.",
                         )
                     else:
                         err_msg = data.get("message", "Authentication rejected by Angel One")
+                        logger.warning("Angel One authentication failed: %s", err_msg)
                         return BrokerAuthResult(
                             broker=BrokerType.ANGEL_ONE,
                             success=False,
@@ -127,21 +175,99 @@ class AngelOneAdapter(BrokerAdapter):
                             error="API_REJECTED",
                         )
             except Exception as exc:
-                logger.warning("Angel One live auth failed, falling back to simulated sandbox: %s", exc)
+                logger.warning("Angel One live auth request failed: %s", exc)
+                return BrokerAuthResult(
+                    broker=BrokerType.ANGEL_ONE,
+                    success=False,
+                    message=f"Angel One SmartAPI connection error: {exc}",
+                    error="CONNECTION_ERROR",
+                )
 
-        # Sandbox / test connection mode
-        self._jwt_token = f"ao_sim_jwt_{uuid4().hex[:12]}"
-        self._feed_token = f"ao_sim_feed_{uuid4().hex[:12]}"
-        self._token_expiry = datetime.now(timezone.utc) + timedelta(hours=24)
-        self._connected = True
-        masked = f"{client_code[:2]}***{client_code[-2:]}" if len(client_code) > 4 else client_code
+        # Fallback to simulated sandbox mode only if in pure sandbox mode without live password
+        if self._sandbox:
+            self._jwt_token = f"ao_sim_jwt_{uuid4().hex[:12]}"
+            self._feed_token = f"ao_sim_feed_{uuid4().hex[:12]}"
+            self._token_expiry = datetime.now(timezone.utc) + timedelta(hours=24)
+            self._connected = True
+            masked = f"{client_code[:2]}***{client_code[-2:]}" if len(client_code) > 4 else client_code
+            return BrokerAuthResult(
+                broker=BrokerType.ANGEL_ONE,
+                success=True,
+                account_id_masked=masked,
+                token_expiry=self._token_expiry,
+                message=f"Angel One SmartAPI connected (Mode: SANDBOX) for {masked}.",
+            )
+
         return BrokerAuthResult(
             broker=BrokerType.ANGEL_ONE,
-            success=True,
-            account_id_masked=masked,
-            token_expiry=self._token_expiry,
-            message=f"Angel One SmartAPI connected (Mode: {'SANDBOX' if self._sandbox else 'AUTHENTICATED'}) for {masked}.",
+            success=False,
+            message="PIN and TOTP are required for live Angel One SmartAPI authentication.",
+            error="CREDENTIALS_INCOMPLETE",
         )
+
+    def _smartapi_request(self, path: str, payload: dict | None = None, method: str = "GET") -> dict[str, Any]:
+        """Execute an authenticated request against official Angel One SmartAPI endpoints."""
+        if not self._connected or not self._jwt_token or not self._api_key:
+            raise PermissionError("Angel One SmartAPI is not authenticated")
+
+        settings = get_settings()
+        static_ip = settings.angel_one_static_ip or "106.215.155.225"
+        auth_header = self._jwt_token if self._jwt_token.startswith("Bearer ") else f"Bearer {self._jwt_token}"
+
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": auth_header,
+            "X-PrivateKey": self._api_key,
+            "X-UserType": "USER",
+            "X-SourceID": "WEB",
+            "X-ClientLocalIP": "127.0.0.1",
+            "X-ClientPublicIP": static_ip,
+            "X-MACAddress": "fe80::1",
+        }
+
+        data_bytes = json.dumps(payload).encode() if payload is not None else None
+        req = urllib.request.Request(
+            f"{self.BASE_URL}{path}",
+            data=data_bytes,
+            headers=headers,
+            method=method,
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode())
+
+    def fetch_profile(self) -> dict[str, Any]:
+        """Fetch actual user profile from Angel One."""
+        return self._smartapi_request("/rest/secure/angelbroking/user/v1/getProfile")
+
+    def fetch_rms(self) -> dict[str, Any]:
+        """Fetch actual RMS / funds from Angel One."""
+        return self._smartapi_request("/rest/secure/angelbroking/user/v1/getRMS")
+
+    def fetch_holdings(self) -> dict[str, Any]:
+        """Fetch user holdings."""
+        return self._smartapi_request("/rest/secure/angelbroking/portfolio/v1/getAllHolding")
+
+    def fetch_positions(self) -> dict[str, Any]:
+        """Fetch open & closed positions."""
+        return self._smartapi_request("/rest/secure/angelbroking/order/v1/getPosition")
+
+    def fetch_order_book(self) -> dict[str, Any]:
+        """Fetch order book from Angel One."""
+        return self._smartapi_request("/rest/secure/angelbroking/order/v1/getOrderBook")
+
+    def fetch_trade_book(self) -> dict[str, Any]:
+        """Fetch trade book from Angel One."""
+        return self._smartapi_request("/rest/secure/angelbroking/order/v1/getTradeBook")
+
+    def fetch_quote(self, mode: str = "LTP", exchange: str = "NSE", token: str = "26000") -> dict[str, Any]:
+        """
+        Fetch market quote for instrument token.
+        Token 26000 = NIFTY 50 Index.
+        Modes: LTP, OHLC, FULL.
+        """
+        payload = {"mode": mode, "exchangeTokens": {exchange: [token]}}
+        return self._smartapi_request("/rest/secure/angelbroking/market/v1/quote/", payload=payload, method="POST")
 
     def disconnect(self) -> bool:
         self._connected = False
@@ -206,7 +332,7 @@ class AngelOneAdapter(BrokerAdapter):
 
         order_id = f"AO_{uuid4().hex[:10].upper()}"
         fill_price = order.price or Decimal("125.50")
-        
+
         # In PAPER mode or sandbox, generate simulated execution
         response = BrokerOrderResponse(
             broker=BrokerType.ANGEL_ONE,
@@ -224,7 +350,6 @@ class AngelOneAdapter(BrokerAdapter):
         self._orders[order_id] = response
 
         if not is_live:
-            # Update paper positions and trade book
             trade_id = f"TR_{uuid4().hex[:8].upper()}"
             self._trades.append(
                 BrokerTrade(
@@ -237,7 +362,6 @@ class AngelOneAdapter(BrokerAdapter):
                     price=fill_price,
                 )
             )
-            # Update position
             existing = self._positions.get(order.trading_symbol)
             if order.side == OrderSide.BUY:
                 qty = (existing.quantity if existing else 0) + order.quantity
@@ -302,13 +426,13 @@ class AngelOneAdapter(BrokerAdapter):
             connected=self._connected,
             account_id_masked=masked,
             token_expiry=self._token_expiry.isoformat() if self._token_expiry else None,
-            execution_mode="PAPER",
-            live_trading_enabled=False,
+            execution_mode="LIVE" if not self._sandbox and self._connected else "PAPER",
+            live_trading_enabled=not self._sandbox and self._connected,
             is_selected_for_execution=is_selected,
             available_funds=str(self._funds.available_cash) if self._connected else None,
             used_margin=str(self._funds.used_margin) if self._connected else None,
             positions_count=len(self._positions),
             orders_count=len(self._orders),
             blockers=[] if self._connected else ["Angel One SmartAPI credentials (api_key, client_code, totp) not authenticated."],
-            message="CONNECTED (PAPER READY)" if self._connected else "NOT CONNECTED · LIVE TRADING DISABLED",
+            message="CONNECTED (LIVE AUTHENTICATED)" if self._connected and not self._sandbox else "CONNECTED (PAPER READY)" if self._connected else "NOT CONNECTED · LIVE TRADING DISABLED",
         )

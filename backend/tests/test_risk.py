@@ -5,6 +5,8 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+import app.audit.models  # noqa: F401
+import app.auth.models  # noqa: F401
 from app.db import Base
 from app.risk.engine import (
     RiskRejected,

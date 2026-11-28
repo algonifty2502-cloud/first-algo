@@ -59,3 +59,7 @@ def get_db(request: Request):
         yield session
     finally:
         session.close()
+
+
+# Ensure all TenantScoped models know about app_users
+import app.auth.models  # noqa: E402, F401

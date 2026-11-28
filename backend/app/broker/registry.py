@@ -123,7 +123,7 @@ class MultiBrokerRegistry:
             # Override execution mode in status
             st.execution_mode = self._execution_mode.value
             st.live_trading_enabled = self._live_trading_enabled
-            statuses.append(st.model_dump())
+            statuses.append(st.model_dump(mode="json"))
 
         return {
             "selected_broker": self._selected_broker.value,

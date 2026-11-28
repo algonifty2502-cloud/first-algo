@@ -13,8 +13,8 @@ class RiskSettingsRecord(TenantScopedMixin, Base):
         UniqueConstraint("user_id", name="uq_risk_settings_user"),
         CheckConstraint("capital_allocation_pct IS NULL OR (capital_allocation_pct > 0 AND capital_allocation_pct <= 100)", name="ck_risk_allocation_range"),
         CheckConstraint("daily_max_loss IS NULL OR daily_max_loss > 0", name="ck_risk_daily_loss_positive"),
-        CheckConstraint("stop_loss_pct = 10", name="ck_risk_stop_loss_fixed"),
-        CheckConstraint("profit_target_pct = 20", name="ck_risk_target_fixed"),
+        CheckConstraint("stop_loss_pct > 0 AND stop_loss_pct <= 100", name="ck_risk_stop_loss_range"),
+        CheckConstraint("profit_target_pct > 0 AND profit_target_pct <= 500", name="ck_risk_target_range"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

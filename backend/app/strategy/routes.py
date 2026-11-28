@@ -103,9 +103,22 @@ def reset_strategy_engine(db: Session = Depends(get_db)) -> dict:
 @router.get("/automation/status")
 def automation_status() -> dict:
     """Show automation status with full 3-Candle Breakout Strategy integration."""
+    from app.market_data.angel_one_feed import angel_one_feed
     dash = three_candle_engine.get_dashboard_summary()
+    live_connected = angel_one_feed.connected
+    nifty_ltp = angel_one_feed.last_ltp.get("26000")
+
+    if live_connected:
+        reason = "Live data connected. Strategy engine active."
+        start_enabled = True
+        automation_state = "active" if three_candle_engine.setup.data_feed_valid else "ready"
+    else:
+        reason = "LIVE DATA NOT CONNECTED. Connect Angel One broker and click 'Start Live Feed' before starting automation."
+        start_enabled = False
+        automation_state = "stopped"
+
     return {
-        "automation": "active" if three_candle_engine.setup.data_feed_valid else "stopped",
+        "automation": automation_state,
         "strategy_name": "EXACT_3_CANDLE_BREAKOUT_WITH_SECOND_CANDLE_HIGH_INVALIDATION",
         "setup_state": three_candle_engine.setup.state.value,
         "status_message": three_candle_engine.setup.status_message,
@@ -119,10 +132,11 @@ def automation_status() -> dict:
             "approval": "confirmed",
         },
         "data_source": "live",
-        "live_data_connected": False,
+        "live_data_connected": live_connected,
+        "nifty_ltp": str(nifty_ltp) if nifty_ltp else None,
         "selected_contract_locked": three_candle_engine.setup.selected_contract_id is not None,
-        "start_enabled": False,
-        "reason": "LIVE DATA NOT CONNECTED. Connect a supported live market data provider before starting automation.",
+        "start_enabled": start_enabled,
+        "reason": reason,
         "execution_mode": "paper_only",
         "live_order_execution": False,
     }

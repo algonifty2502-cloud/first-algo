@@ -1,14 +1,17 @@
 import logging
 from datetime import datetime
-from typing import Annotated, Literal
+from decimal import Decimal
+from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.audit.service import record_event
 from app.db import SessionLocal, get_db
 from app.market_data.provider import MarketDataProvider, simulated_provider
+from app.market_data.angel_one_feed import angel_one_feed, NIFTY_NSE_TOKEN, NIFTY_EXCHANGE_TYPE, MODE_LTP, LiveTick
 from app.market_data.schemas import (
     CandleBatchResult,
     Candle,
@@ -39,15 +42,183 @@ def get_market_data_provider() -> MarketDataProvider:
     return simulated_provider
 
 
+# ---------------------------------------------------------------------------
+# Angel One Live Feed — startup helper (called after broker auth succeeds)
+# ---------------------------------------------------------------------------
+
+def _strategy_tick_dispatcher(tick: LiveTick) -> None:
+    """Forward every live tick to the 3-candle strategy engine."""
+    try:
+        from app.strategy.three_candle_engine import three_candle_engine
+        three_candle_engine.process_tick(float(tick.last_traded_price), tick.exchange_timestamp)
+        three_candle_engine.setup.data_feed_valid = True
+    except Exception:
+        logger.exception("AngelOneFeed: strategy tick dispatch failed")
+
+
+def start_angel_one_feed_from_broker() -> dict:
+    """
+    Retrieve credentials from the connected Angel One broker adapter,
+    start the WebSocket feed, and wire ticks to the strategy engine.
+    Returns a status dict.
+    """
+    try:
+        from app.broker.registry import multi_broker_registry
+        from app.broker.base import BrokerType
+        adapter = multi_broker_registry.get_adapter(BrokerType.ANGEL_ONE)
+    except Exception as exc:
+        return {"success": False, "error": f"Could not access Angel One adapter: {exc}"}
+
+    if not adapter._connected:
+        return {"success": False, "error": "Angel One broker is not authenticated. Connect the broker first."}
+    if not adapter._feed_token or not adapter._jwt_token:
+        return {"success": False, "error": "Feed token or JWT token missing. Re-authenticate Angel One."}
+    if adapter._sandbox or adapter._feed_token.startswith("ao_sim_") or adapter._jwt_token.startswith("ao_sim_"):
+        return {
+            "success": False,
+            "error": "Angel One is currently in Paper/Sandbox mode. Live WebSocket feed requires real Angel One authentication with Trading PIN and TOTP Authenticator code.",
+        }
+
+    # Configure and start the feed
+    angel_one_feed.configure(
+        jwt_token=adapter._jwt_token,
+        feed_token=adapter._feed_token,
+        api_key=adapter._api_key or "",
+        client_code=adapter._client_code or "",
+    )
+    # Always subscribe NIFTY index
+    angel_one_feed.subscribe(NIFTY_NSE_TOKEN, exchange_type=NIFTY_EXCHANGE_TYPE, mode=MODE_LTP)
+
+    # Wire tick callback (idempotent)
+    angel_one_feed.add_tick_callback(_strategy_tick_dispatcher)
+
+    if angel_one_feed._running:
+        return {"success": True, "already_running": True, "message": "Angel One feed already running."}
+
+    started = angel_one_feed.start()
+    if not started:
+        return {"success": False, "error": angel_one_feed.last_error or "Failed to start feed."}
+
+    return {
+        "success": True,
+        "already_running": False,
+        "message": "Angel One WebSocket feed started. Subscribing to NIFTY live ticks.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Provider status (now reflects actual feed state)
+# ---------------------------------------------------------------------------
+
 @router.get("/provider/status", response_model=LiveDataProviderStatus)
 def live_data_provider_status() -> LiveDataProviderStatus:
-    """Fail closed until a documented, non-broker live data adapter is configured."""
+    """Returns actual Angel One feed connection status."""
+    if angel_one_feed.connected:
+        ticks = angel_one_feed.total_ticks_received
+        last_at = angel_one_feed.last_tick_at
+        nifty_ltp = angel_one_feed.last_ltp.get(NIFTY_NSE_TOKEN)
+        msg = (
+            f"Angel One WebSocket connected. "
+            f"Ticks received: {ticks}. "
+            f"NIFTY LTP: {nifty_ltp or 'pending'}. "
+            f"Last tick: {last_at.isoformat() if last_at else 'none'}."
+        )
+        return LiveDataProviderStatus(
+            connected=True,
+            provider="ANGEL_ONE",
+            status="connected",
+            message=msg,
+        )
+    if angel_one_feed._running:
+        return LiveDataProviderStatus(
+            connected=False,
+            provider="ANGEL_ONE",
+            status="disconnected",
+            message="Angel One WebSocket feed is starting or reconnecting...",
+        )
     return LiveDataProviderStatus(
         connected=False,
         provider=None,
         status="disconnected",
-        message="No live market data API is connected. Live expiry and contract selection are disabled.",
+        message="No live market data API is connected. Click 'Start Live Feed' after connecting Angel One broker.",
     )
+
+
+# ---------------------------------------------------------------------------
+# Angel One Feed control endpoints
+# ---------------------------------------------------------------------------
+
+class AngelOneFeedStartResponse(BaseModel):
+    success: bool
+    already_running: bool = False
+    message: Optional[str] = None
+    error: Optional[str] = None
+
+
+class AngelOneFeedStatus(BaseModel):
+    running: bool
+    connected: bool
+    total_ticks: int
+    last_tick_at: Optional[str] = None
+    subscriptions: int
+    nifty_ltp: Optional[str] = None
+    last_error: Optional[str] = None
+
+
+@router.post("/angel-one/start-feed", response_model=AngelOneFeedStartResponse)
+def start_angel_one_feed() -> AngelOneFeedStartResponse:
+    """Start the Angel One WebSocket live market data feed."""
+    result = start_angel_one_feed_from_broker()
+    return AngelOneFeedStartResponse(**result)
+
+
+@router.post("/angel-one/stop-feed")
+def stop_angel_one_feed() -> dict:
+    """Stop the Angel One WebSocket live market data feed."""
+    angel_one_feed.stop()
+    # Notify strategy engine feed is gone
+    try:
+        from app.strategy.three_candle_engine import three_candle_engine
+        three_candle_engine.setup.data_feed_valid = False
+    except Exception:
+        pass
+    return {"success": True, "message": "Angel One feed stopped."}
+
+
+@router.get("/angel-one/feed-status", response_model=AngelOneFeedStatus)
+def angel_one_feed_status() -> AngelOneFeedStatus:
+    """Return detailed Angel One feed status."""
+    nifty_ltp = angel_one_feed.last_ltp.get(NIFTY_NSE_TOKEN)
+    return AngelOneFeedStatus(
+        running=angel_one_feed._running,
+        connected=angel_one_feed.connected,
+        total_ticks=angel_one_feed.total_ticks_received,
+        last_tick_at=angel_one_feed.last_tick_at.isoformat() if angel_one_feed.last_tick_at else None,
+        subscriptions=len(angel_one_feed._subscriptions),
+        nifty_ltp=str(nifty_ltp) if nifty_ltp else None,
+        last_error=angel_one_feed.last_error,
+    )
+
+
+@router.post("/angel-one/subscribe-token")
+def subscribe_additional_token(token: str = Query(..., min_length=1), exchange_type: int = Query(default=2)) -> dict:
+    """Subscribe an additional token (e.g. options contract) to the live feed."""
+    if not angel_one_feed._running:
+        raise HTTPException(status_code=400, detail="Feed is not running. Start the feed first.")
+    angel_one_feed.subscribe(token, exchange_type=exchange_type, mode=MODE_LTP)
+    return {"success": True, "token": token, "exchange_type": exchange_type}
+
+
+@router.get("/angel-one/nifty-ltp")
+def get_nifty_ltp() -> dict:
+    """Get latest NIFTY LTP from the live feed."""
+    ltp = angel_one_feed.last_ltp.get(NIFTY_NSE_TOKEN)
+    return {
+        "token": NIFTY_NSE_TOKEN,
+        "ltp": str(ltp) if ltp else None,
+        "connected": angel_one_feed.connected,
+        "last_tick_at": angel_one_feed.last_tick_at.isoformat() if angel_one_feed.last_tick_at else None,
+    }
 
 
 @router.post("/candles/import", response_model=CandleBatchResult)

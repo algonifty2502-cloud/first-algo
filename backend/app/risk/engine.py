@@ -27,13 +27,17 @@ class SimulatedMarginValidator:
         return premium * lot_size * lots
 
 
-def calculate_fill_brackets(average_fill_price: Decimal) -> FillBrackets:
+def calculate_fill_brackets(
+    average_fill_price: Decimal,
+    stop_loss_pct: Decimal = STOP_LOSS_PERCENT,
+    profit_target_pct: Decimal = PROFIT_TARGET_PERCENT,
+) -> FillBrackets:
     if average_fill_price <= 0:
         raise RiskRejected("average fill price must be positive")
-    stop = (average_fill_price * (Decimal("1") - STOP_LOSS_PERCENT / 100)).quantize(
+    stop = (average_fill_price * (Decimal("1") - Decimal(str(stop_loss_pct)) / 100)).quantize(
         PRICE_QUANTUM, rounding=ROUND_HALF_UP
     )
-    target = (average_fill_price * (Decimal("1") + PROFIT_TARGET_PERCENT / 100)).quantize(
+    target = (average_fill_price * (Decimal("1") + Decimal(str(profit_target_pct)) / 100)).quantize(
         PRICE_QUANTUM, rounding=ROUND_HALF_UP
     )
     return FillBrackets(

@@ -1,0 +1,432 @@
+"""
+Angel One SmartAPI WebSocket 2.0 Live Market Data Feed.
+
+Provides real-time tick data for NIFTY and selected option instruments.
+Ticks are dispatched to registered callbacks (e.g. strategy engine).
+
+Protocol reference:
+  wss://smartapisocket.angelone.in/smart-stream
+  Auth via headers: Authorization, x-api-key, x-feed-token, x-client-code
+  Subscribe: {"action": 1, "params": {"mode": 1, "tokenList": [{"exchangeType": 1, "tokens": ["26000"]}]}}
+  Mode 1 = LTP only, Mode 3 = Full Snap Quote
+
+Exchange types:
+  1 = NSE (for NIFTY index token 26000, also NSE equity options)
+  2 = NFO (for NIFTY F&O derivative contracts)
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import ssl
+import threading
+import time
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Callable, Optional
+
+logger = logging.getLogger(__name__)
+
+# NIFTY 50 index token on NSE
+NIFTY_NSE_TOKEN = "26000"
+NIFTY_EXCHANGE_TYPE = 1  # NSE
+
+WS_URL = "wss://smartapisocket.angelone.in/smart-stream"
+
+# Action codes
+ACTION_SUBSCRIBE = 1
+ACTION_UNSUBSCRIBE = 0
+
+# Mode codes
+MODE_LTP = 1
+MODE_QUOTE = 2
+MODE_FULL = 3
+
+
+class LiveTick:
+    """Single live tick received from Angel One WebSocket feed."""
+
+    __slots__ = (
+        "token", "exchange_type", "last_traded_price",
+        "best_bid", "best_ask", "volume",
+        "exchange_timestamp", "received_at",
+    )
+
+    def __init__(
+        self,
+        token: str,
+        exchange_type: int,
+        last_traded_price: Decimal,
+        best_bid: Optional[Decimal] = None,
+        best_ask: Optional[Decimal] = None,
+        volume: int = 0,
+        exchange_timestamp: Optional[datetime] = None,
+    ) -> None:
+        self.token = token
+        self.exchange_type = exchange_type
+        self.last_traded_price = last_traded_price
+        self.best_bid = best_bid
+        self.best_ask = best_ask
+        self.volume = volume
+        self.exchange_timestamp = exchange_timestamp or datetime.now(timezone.utc)
+        self.received_at = datetime.now(timezone.utc)
+
+    def __repr__(self) -> str:
+        return (
+            f"<LiveTick token={self.token} ltp={self.last_traded_price} "
+            f"at={self.exchange_timestamp.isoformat()}>"
+        )
+
+
+TickCallback = Callable[[LiveTick], None]
+
+
+class AngelOneFeed:
+    """
+    Background thread that maintains a persistent Angel One WebSocket connection.
+
+    Usage:
+        feed = AngelOneFeed()
+        feed.configure(jwt_token, feed_token, api_key, client_code)
+        feed.subscribe("26000", exchange_type=1)
+        feed.add_tick_callback(my_handler)
+        feed.start()
+        ...
+        feed.stop()
+    """
+
+    def __init__(self) -> None:
+        self._jwt_token: Optional[str] = None
+        self._feed_token: Optional[str] = None
+        self._api_key: Optional[str] = None
+        self._client_code: Optional[str] = None
+
+        self._subscriptions: list[dict] = []
+        self._callbacks: list[TickCallback] = []
+
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+        # Feed state visible to callers
+        self.connected = False
+        self.last_error: Optional[str] = None
+        self.last_tick_at: Optional[datetime] = None
+        self.total_ticks_received = 0
+        self.last_ltp: dict[str, Decimal] = {}
+
+    # ------------------------------------------------------------------
+    # Configuration
+    # ------------------------------------------------------------------
+
+    def configure(
+        self,
+        jwt_token: str,
+        feed_token: str,
+        api_key: str,
+        client_code: str,
+    ) -> None:
+        """Set Angel One credentials required for WebSocket auth."""
+        self._jwt_token = jwt_token
+        self._feed_token = feed_token
+        self._api_key = api_key
+        self._client_code = client_code
+        logger.info("AngelOneFeed: credentials configured for client %s", client_code)
+
+    def subscribe(self, token: str, exchange_type: int = NIFTY_EXCHANGE_TYPE, mode: int = MODE_LTP) -> None:
+        """Add a token to the subscription list."""
+        entry = {"exchangeType": exchange_type, "tokens": [token], "mode": mode}
+        # Avoid duplicate subscriptions
+        for existing in self._subscriptions:
+            if existing["exchangeType"] == exchange_type and token in existing["tokens"]:
+                return
+        self._subscriptions.append(entry)
+        logger.info("AngelOneFeed: queued subscription token=%s exchange=%d mode=%d", token, exchange_type, mode)
+
+        # If already running, subscribe immediately
+        if self._running and self._loop:
+            asyncio.run_coroutine_threadsafe(self._send_subscribe([entry]), self._loop)
+
+    def add_tick_callback(self, callback: TickCallback) -> None:
+        """Register a callback that fires on every live tick."""
+        if callback not in self._callbacks:
+            self._callbacks.append(callback)
+
+    def remove_tick_callback(self, callback: TickCallback) -> None:
+        """Remove a previously registered callback."""
+        self._callbacks = [c for c in self._callbacks if c is not callback]
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def start(self) -> bool:
+        """Start the feed in a background thread. Returns False if already running."""
+        if self._running:
+            logger.warning("AngelOneFeed: already running")
+            return False
+        if not self._jwt_token or not self._feed_token:
+            logger.error("AngelOneFeed: cannot start — credentials not configured")
+            self.last_error = "Credentials not configured. Call configure() first."
+            return False
+        self._running = True
+        self._thread = threading.Thread(target=self._run_event_loop, name="angel-one-feed", daemon=True)
+        self._thread.start()
+        logger.info("AngelOneFeed: background thread started")
+        return True
+
+    def stop(self) -> None:
+        """Stop the feed gracefully."""
+        self._running = False
+        self.connected = False
+        if self._loop and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=5)
+        logger.info("AngelOneFeed: stopped")
+
+    def status_dict(self) -> dict:
+        """Return a JSON-serializable status snapshot."""
+        return {
+            "connected": self.connected,
+            "provider": "ANGEL_ONE",
+            "last_error": self.last_error,
+            "last_tick_at": self.last_tick_at.isoformat() if self.last_tick_at else None,
+            "total_ticks_received": self.total_ticks_received,
+            "subscriptions": len(self._subscriptions),
+            "last_ltp": {k: str(v) for k, v in self.last_ltp.items()},
+        }
+
+    # ------------------------------------------------------------------
+    # Internal async loop (runs in background thread)
+    # ------------------------------------------------------------------
+
+    def _run_event_loop(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._loop)
+        try:
+            self._loop.run_until_complete(self._connect_loop())
+        except Exception:
+            logger.exception("AngelOneFeed: event loop crashed")
+        finally:
+            self._loop.close()
+            self.connected = False
+
+    async def _connect_loop(self) -> None:
+        """Reconnect loop with exponential back-off."""
+        import websockets  # local import to avoid import error at module load
+        backoff = 2
+        max_backoff = 60
+
+        while self._running:
+            try:
+                await self._connect_once(websockets)
+                backoff = 2  # reset on clean disconnect
+            except Exception as exc:
+                self.connected = False
+                self.last_error = str(exc)
+                if not self._running:
+                    break
+                logger.warning("AngelOneFeed: connection error — %s. Retrying in %ds", exc, backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, max_backoff)
+
+    async def _connect_once(self, websockets) -> None:
+        raw_jwt = (self._jwt_token or "").strip()
+        # Angel One SmartWebSocketV2 SDK passes raw jwtToken in Authorization.
+        # However, some gateway revisions require "Bearer <jwtToken>".
+        # We attempt with raw token, or toggle if 401 is encountered.
+        if getattr(self, "_use_bearer_prefix", False):
+            auth_val = f"Bearer {raw_jwt}" if not raw_jwt.startswith("Bearer ") else raw_jwt
+        else:
+            auth_val = raw_jwt[7:] if raw_jwt.startswith("Bearer ") else raw_jwt
+
+        headers = {
+            "Authorization": auth_val,
+            "x-api-key": self._api_key or "",
+            "x-feed-token": self._feed_token or "",
+            "x-client-code": self._client_code or "",
+        }
+        ssl_context = ssl.create_default_context()
+        logger.info("AngelOneFeed: connecting to %s for client %s", WS_URL, self._client_code)
+        try:
+            async with websockets.connect(
+                WS_URL,
+                additional_headers=headers,
+                ssl=ssl_context,
+                ping_interval=30,
+                ping_timeout=10,
+            ) as ws:
+                self.connected = True
+                self.last_error = None
+                logger.info("AngelOneFeed: WebSocket connected successfully")
+
+                # Subscribe to all queued tokens
+                await self._send_subscribe(self._subscriptions, ws)
+
+                async for raw_message in ws:
+                    if not self._running:
+                        break
+                    self._handle_raw_message(raw_message)
+        except Exception as exc:
+            # If rejected with 401, toggle between raw token and Bearer for next attempt
+            if "401" in str(exc):
+                self._use_bearer_prefix = not getattr(self, "_use_bearer_prefix", False)
+                self.last_error = "Angel One rejected WebSocket (HTTP 401). Token may be simulated or expired. Please re-authenticate with valid PIN & TOTP."
+            raise
+
+        self.connected = False
+        logger.info("AngelOneFeed: WebSocket disconnected")
+
+    async def _send_subscribe(self, subscriptions: list[dict], ws=None) -> None:
+        if not subscriptions:
+            return
+        # Group by mode
+        by_mode: dict[int, list[dict]] = {}
+        for sub in subscriptions:
+            mode = sub.get("mode", MODE_LTP)
+            by_mode.setdefault(mode, [])
+            # Group tokens by exchangeType within mode
+            merged = False
+            for entry in by_mode[mode]:
+                if entry["exchangeType"] == sub["exchangeType"]:
+                    for t in sub["tokens"]:
+                        if t not in entry["tokens"]:
+                            entry["tokens"].append(t)
+                    merged = True
+                    break
+            if not merged:
+                by_mode[mode].append({"exchangeType": sub["exchangeType"], "tokens": list(sub["tokens"])})
+
+        for mode, token_list in by_mode.items():
+            msg = json.dumps({
+                "action": ACTION_SUBSCRIBE,
+                "params": {"mode": mode, "tokenList": token_list},
+            })
+            if ws:
+                await ws.send(msg)
+                logger.info("AngelOneFeed: subscribed mode=%d tokens=%s", mode, token_list)
+            else:
+                # Will be sent on next connect
+                logger.info("AngelOneFeed: subscription queued (not yet connected)")
+
+    def _handle_raw_message(self, raw: str | bytes) -> None:
+        """Parse incoming WebSocket message and dispatch ticks."""
+        try:
+            if isinstance(raw, bytes):
+                # Angel One WebSocket 2.0 may send binary or JSON
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    # Binary format: parse as per SmartAPI binary protocol
+                    data = self._parse_binary_tick(raw)
+                    if data is None:
+                        return
+            else:
+                data = json.loads(raw)
+
+            tick = self._parse_tick(data)
+            if tick is None:
+                return
+
+            self.last_tick_at = tick.received_at
+            self.total_ticks_received += 1
+            self.last_ltp[tick.token] = tick.last_traded_price
+
+            for cb in self._callbacks:
+                try:
+                    cb(tick)
+                except Exception:
+                    logger.exception("AngelOneFeed: tick callback raised exception")
+
+        except Exception:
+            logger.exception("AngelOneFeed: failed to handle message")
+
+    def _parse_tick(self, data: dict) -> Optional[LiveTick]:
+        """Parse a JSON tick message from Angel One WebSocket 2.0."""
+        # JSON format from Angel One SmartAPI WebSocket
+        # {"token":"26000","exchange_type":1,"last_traded_price":2456600,"exchange_timestamp":...}
+        if not isinstance(data, dict):
+            return None
+
+        token = str(data.get("token", data.get("tk", "")))
+        if not token:
+            return None
+
+        # LTP is in paise (multiply by 0.01 to get rupees) OR already in rupees
+        raw_ltp = data.get("last_traded_price", data.get("ltp", data.get("lp", 0)))
+        # Angel One sends LTP in paise for index (divide by 100)
+        ltp_rupees = Decimal(str(raw_ltp)) / Decimal("100")
+
+        exchange_type = int(data.get("exchange_type", data.get("exchange_feed_type", NIFTY_EXCHANGE_TYPE)))
+
+        # Optional fields
+        raw_bid = data.get("best_bid_price", data.get("bp1", None))
+        raw_ask = data.get("best_offer_price", data.get("sp1", None))
+        volume = int(data.get("volume_trade_for_the_day", data.get("v", 0)) or 0)
+
+        best_bid = Decimal(str(raw_bid)) / Decimal("100") if raw_bid else None
+        best_ask = Decimal(str(raw_ask)) / Decimal("100") if raw_ask else None
+
+        # Timestamp
+        raw_ts = data.get("exchange_timestamp", data.get("ft", None))
+        if raw_ts:
+            try:
+                if isinstance(raw_ts, (int, float)):
+                    ex_ts = datetime.fromtimestamp(raw_ts / 1000.0, tz=timezone.utc)
+                else:
+                    ex_ts = datetime.fromisoformat(str(raw_ts))
+            except Exception:
+                ex_ts = datetime.now(timezone.utc)
+        else:
+            ex_ts = datetime.now(timezone.utc)
+
+        return LiveTick(
+            token=token,
+            exchange_type=exchange_type,
+            last_traded_price=ltp_rupees,
+            best_bid=best_bid,
+            best_ask=best_ask,
+            volume=volume,
+            exchange_timestamp=ex_ts,
+        )
+
+    def _parse_binary_tick(self, raw: bytes) -> Optional[dict]:
+        """
+        Parse Angel One binary tick format.
+        Binary format (SmartAPI WebSocket 2.0):
+          Byte 0: subscription mode
+          Byte 1-2: exchange type + padding
+          Bytes 3-27: token (25 bytes, null-padded)
+          Bytes 27-35: sequence number (8 bytes)
+          Bytes 35-43: exchange timestamp (8 bytes, epoch ms)
+          Bytes 43-51: last traded price (8 bytes, in paise)
+          ... more fields for QUOTE / FULL mode
+        """
+        try:
+            if len(raw) < 51:
+                return None
+            mode = raw[0]
+            exchange_type = raw[1]
+            token = raw[3:28].split(b"\x00")[0].decode("utf-8", errors="ignore").strip()
+            # exchange_timestamp is 8-byte big-endian int at offset 35
+            import struct as _struct
+            ex_ts_ms = _struct.unpack(">q", raw[35:43])[0]
+            ltp_paise = _struct.unpack(">q", raw[43:51])[0]
+            return {
+                "token": token,
+                "exchange_type": exchange_type,
+                "last_traded_price": ltp_paise,
+                "exchange_timestamp": ex_ts_ms,
+            }
+        except Exception:
+            logger.debug("AngelOneFeed: failed to parse binary tick (len=%d)", len(raw))
+            return None
+
+
+# ---------------------------------------------------------------------------
+# Module-level singleton — shared across the application
+# ---------------------------------------------------------------------------
+
+angel_one_feed = AngelOneFeed()

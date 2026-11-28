@@ -26,6 +26,11 @@ class Settings(BaseSettings):
     smtp_from: str = "algonifty2502@gmail.com"
     smtp_use_ssl: bool = False
     frontend_url: str = "https://first-motilalniftyalgo-teal.vercel.app"
+    angel_one_api_key: str = ""
+    angel_one_client_code: str = ""
+    angel_one_pin: str = ""
+    angel_one_totp_key: str = ""
+    angel_one_static_ip: str = "106.215.155.225"
 
     model_config = SettingsConfigDict(
         env_file=Path(__file__).resolve().parents[3] / ".env",
