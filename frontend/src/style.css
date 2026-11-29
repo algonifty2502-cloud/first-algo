@@ -221,3 +221,122 @@
 .chk-blockers ul { margin: 4px 0 0 16px; padding: 0; }
 .chk-remediation { margin-top: 8px; font-size: 10px; color: #7f95ac; border-top: 1px dashed #24303e; padding-top: 6px; }
 .chk-remediation strong { color: #a6bbd1; }
+
+/* Overview 4-Panel Contract Selection Row: index, strike, rate, lot */
+.contract-control-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 14px;
+  margin-bottom: 14px;
+}
+.contract-control-card {
+  border: 1px solid #293441;
+  background: linear-gradient(145deg, #171f29, #141a23);
+  border-radius: 7px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 140px;
+}
+.contract-control-card:hover {
+  border-color: #3f4f62;
+}
+.contract-control-card .control-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+}
+.contract-control-card .control-header .eyebrow {
+  font-size: 10px;
+  font-weight: 700;
+  color: #a6c95f;
+  letter-spacing: 0.12em;
+}
+.contract-control-card select,
+.contract-control-card input {
+  height: 38px;
+  width: 100%;
+  border: 1px solid #364150;
+  border-radius: 5px;
+  background: #10161f;
+  color: #e8edf4;
+  padding: 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  outline: none;
+  transition: border-color 0.15s;
+}
+.contract-control-card select:focus,
+.contract-control-card input:focus {
+  border-color: #91ae56;
+}
+.contract-control-card .control-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 10px;
+  font-size: 11px;
+  color: #79879c;
+}
+.contract-control-card .control-footer strong {
+  color: #bed58b;
+  font-family: 'DM Mono', monospace;
+}
+@media (max-width: 1100px) {
+  .contract-control-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+@media (max-width: 760px) {
+  .contract-control-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Overview Desk Activity Tabs: Order, Position, Margin */
+.desk-tabs {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.desk-tab-btn {
+  background: #141c26;
+  border: 1px solid #2b3746;
+  color: #8b99ac;
+  border-radius: 5px;
+  padding: 6px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: all 0.15s ease;
+  cursor: pointer;
+}
+.desk-tab-btn:hover {
+  background: #1b2533;
+  color: #dbe4ef;
+  border-color: #3e4e62;
+}
+.desk-tab-btn.active {
+  background: #24321f;
+  border-color: #55792c;
+  color: #c9ee7a;
+  font-weight: 600;
+}
+.tab-pill {
+  background: #2c3848;
+  color: #a0b0c4;
+  border-radius: 10px;
+  padding: 1px 6px;
+  font: 9px 'DM Mono', monospace;
+}
+.tab-pill.lime {
+  background: #395222;
+  color: #c9ee7a;
+}
+
+

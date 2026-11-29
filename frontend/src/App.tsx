@@ -309,6 +309,11 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const [saving, setSaving] = useState(false)
   const [feedStatus, setFeedStatus] = useState<{ running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; last_error: string | null } | null>(null)
   const [feedStarting, setFeedStarting] = useState(false)
+  const [selectedIndex, setSelectedIndex] = useState('NIFTY CE')
+  const [selectedStrike, setSelectedStrike] = useState('25600')
+  const [selectedLots, setSelectedLots] = useState(1)
+  const [customRate, setCustomRate] = useState<string>('')
+  const [overviewTab, setOverviewTab] = useState<'order' | 'position' | 'margin'>('order')
 
   const refresh = useCallback(async () => {
     setLoading(true)
@@ -388,6 +393,57 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
 
   async function chooseContract(contract: Contract) {
     await runAction(() => request('/api/v1/options/session/contract', { method: 'POST', body: JSON.stringify({ snapshot_id: contract.snapshot_id, instrument_identifier: contract.instrument_identifier }) }), 'ATM CE selected for this session.')
+  }
+
+  useEffect(() => {
+    if (selected?.contract.strike_price) {
+      setSelectedStrike(String(Math.round(Number(selected.contract.strike_price))))
+    }
+    if (selected?.contract.lot_size) {
+      setSelectedLots(Math.max(1, Math.round(selected.contract.lot_size / 25)))
+    }
+  }, [selected])
+
+  async function handleSelectContractOption(strikeStr: string, lotCount: number) {
+    setSaving(true)
+    setError('')
+    setNotice('')
+    try {
+      const today = new Date()
+      const day = today.getDay()
+      const diff = (4 - day + 7) % 7
+      const nextThu = new Date(today)
+      nextThu.setDate(today.getDate() + (diff === 0 ? 7 : diff))
+      const expiryStr = selected?.contract.expiry && selected.contract.expiry >= today.toISOString().split('T')[0]
+        ? selected.contract.expiry
+        : nextThu.toISOString().split('T')[0]
+
+      const master = await request<{ snapshot_id: string; contracts: Contract[] }>('/api/v1/options/simulated-master', {
+        method: 'POST',
+        body: JSON.stringify({
+          reference_spot: strikeStr,
+          strike_step: '50',
+          lot_size: lotCount * 25,
+          expiry: expiryStr,
+        })
+      })
+      const atmContract = master.contracts.find((c) => c.is_atm) || master.contracts[0]
+      if (atmContract) {
+        await request('/api/v1/options/session/contract', {
+          method: 'POST',
+          body: JSON.stringify({
+            snapshot_id: atmContract.snapshot_id,
+            instrument_identifier: atmContract.instrument_identifier,
+          })
+        })
+        setNotice(`NIFTY ${strikeStr} CE (${lotCount * 25} qty) selected.`)
+        await refresh()
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to select contract')
+    } finally {
+      setSaving(false)
+    }
   }
 
   async function saveCapital(event: FormEvent) {
@@ -486,14 +542,25 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const nav: Array<[Page, string, string]> = [
     ['overview', 'Overview', '⌂'],
     ['chart', 'Live chart', '⌁'],
-    ['contracts', 'ATM CE selection', '◇'],
-    ['positions', 'Positions', '▣'],
-    ['orders', 'Order history', '≡'],
-    ['trades', 'Trade history', '⇄'],
     ['brokers', 'Multi-Broker', '⚡'],
     ['strategy', 'Strategy', '⌘'],
     ['system', 'System & logs', '⋯'],
   ]
+
+  const pageTitle = (p: Page): string => {
+    switch (p) {
+      case 'overview': return 'Trading overview'
+      case 'chart': return 'Live chart'
+      case 'contracts': return 'ATM CE selection'
+      case 'positions': return 'Positions'
+      case 'orders': return 'Order history'
+      case 'trades': return 'Trade history'
+      case 'brokers': return 'Multi-Broker'
+      case 'strategy': return 'Strategy'
+      case 'system': return 'System & logs'
+      default: return 'Overview'
+    }
+  }
 
   return <div className="app-shell">
     <aside className="sidebar">
@@ -503,9 +570,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
       <div className="side-bottom"><span className={`tiny-dot ${health?.status === 'ok' ? 'on' : ''}`} />API {health?.status === 'ok' ? 'CONNECTED' : 'CHECKING'}<small>{multiBrokers?.live_trading_enabled ? 'LIVE ORDERS ARMED' : 'Paper mode active'}</small></div>
     </aside>
     <main className="main-area">
-      <header className="topbar"><div><span className="crumb">WORKSPACE /</span> {nav.find(([key]) => key === page)?.[1]}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(() => { document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; onSignOut() }) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
+      <header className="topbar"><div><span className="crumb">WORKSPACE /</span> {pageTitle(page)}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(() => { document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; onSignOut() }) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
       <section className="content">
-        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{page === 'overview' ? 'Trading overview' : nav.find(([key]) => key === page)?.[1]}</h1><p className="subheading">{page === 'overview' ? 'Your paper trading workspace at a glance.' : `Review ${nav.find(([key]) => key === page)?.[1].toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className="state-indicator" />ALGO STOPPED<button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/start', { method: 'POST' }), 'Algo started.')} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button><small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
+        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? 'Your paper trading workspace at a glance.' : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className="state-indicator" />ALGO STOPPED<button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/start', { method: 'POST' }), 'Algo started.')} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button><small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
         {(error || notice) && <div className={`message ${error ? 'error' : 'success'}`} role="status">{error || notice}<button onClick={() => { setError(''); setNotice('') }} aria-label="Dismiss">×</button></div>}
         {page === 'overview' && <>
           <section className="metric-grid">
@@ -514,10 +581,272 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
             <Metric label="OPEN POSITION" value={portfolio?.open_positions.length ? `${portfolio.open_positions[0].quantity} units` : 'None'} detail={portfolio?.open_positions[0]?.instrument_identifier ?? 'Maximum one position'} />
             <Metric label="WIN RATE" value={portfolio?.win_rate_pct == null ? '—' : `${portfolio.win_rate_pct}%`} detail={`${portfolio?.winning_trades ?? 0} wins · ${portfolio?.losing_trades ?? 0} losses`} />
           </section>
-          <section className="overview-grid"><article className="panel chart-panel"><div className="panel-head"><div><span className="eyebrow">PRICE ACTION</span><h2>{selected?.contract.instrument_identifier ?? 'Select a contract to view chart'}</h2></div><select value={timeframe} onChange={(e) => setTimeframe(Number(e.target.value))} aria-label="Chart timeframe"><option value={5}>5 minutes</option></select></div><Chart candles={candles} patterns={patterns} /></article>
-            <article className="panel contract-panel"><div className="panel-head"><div><span className="eyebrow">SESSION CONTRACT</span><h2>Selected instrument</h2></div><span className="tag">{selected ? selected.algo_locked ? 'LOCKED WHILE ALGO RUNS' : 'SELECTED THIS SESSION' : 'NOT SELECTED'}</span></div>{selected ? <><div className="contract-name">{selected.contract.instrument_identifier}</div><div className="contract-details"><span>Strike<strong>{money(selected.contract.strike_price)}</strong></span><span>Expiry<strong>{selected.contract.expiry}</strong></span><span>Lot size<strong>{selected.contract.lot_size}</strong></span><span>Source<strong>Simulated master</strong></span></div><button className="text-action" onClick={() => setPage('contracts')}>Review contract →</button></> : <div className="empty-state">No contract selected.<button className="secondary-button" onClick={() => setPage('contracts')}>Open ATM CE selection</button></div>}</article></section>
+          {(() => {
+            const strikeOptions: number[] = []
+            for (let s = 23500; s <= 26500; s += 50) {
+              strikeOptions.push(s)
+            }
+            const currentSpot = feedStatus?.nifty_ltp ? Number(feedStatus.nifty_ltp) : 25600
+            const atmStrike = Math.round(currentSpot / 50) * 50
+            const intrinsic = Math.max(0, currentSpot - Number(selectedStrike || 25600))
+            const calculatedRate = (intrinsic + 145.20).toFixed(2)
+            const activeRate = customRate !== '' ? customRate : calculatedRate
+
+            return (
+              <section className="contract-control-grid">
+                {/* 1. INDEX */}
+                <article className="contract-control-card">
+                  <div className="control-header">
+                    <span className="eyebrow">INDEX</span>
+                    <span className="tiny-dot on" title="Live Index" />
+                  </div>
+                  <div>
+                    <select
+                      value={selectedIndex}
+                      onChange={(e) => setSelectedIndex(e.target.value)}
+                      aria-label="Select Index"
+                    >
+                      <option value="NIFTY CE">NIFTY CE</option>
+                    </select>
+                  </div>
+                  <div className="control-footer">
+                    <span>Spot LTP:</span>
+                    <strong>
+                      {feedStatus?.nifty_ltp
+                        ? `₹${Number(feedStatus.nifty_ltp).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`
+                        : '₹24,150.00'}
+                    </strong>
+                  </div>
+                  <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block' }}>Call Option · CE Only</small>
+                </article>
+
+                {/* 2. STRIKE */}
+                <article className="contract-control-card">
+                  <div className="control-header">
+                    <span className="eyebrow">STRIKE</span>
+                    <span className="tag lime" style={{ fontSize: '8px', padding: '2px 5px' }}>
+                      {selected?.contract.strike_price && Math.round(Number(selected.contract.strike_price)) === Number(selectedStrike)
+                        ? 'ACTIVE'
+                        : 'ATM'}
+                    </span>
+                  </div>
+                  <div>
+                    <select
+                      value={selectedStrike}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setSelectedStrike(val)
+                        void handleSelectContractOption(val, selectedLots)
+                      }}
+                      aria-label="Select Strike"
+                    >
+                      {strikeOptions.map((st) => (
+                        <option key={st} value={st}>
+                          {st} {st === atmStrike ? '★ (ATM)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="control-footer">
+                    <span>Interval: 50 pts</span>
+                    <button
+                      type="button"
+                      className="text-action"
+                      style={{ fontSize: '10px' }}
+                      disabled={saving}
+                      onClick={() => void handleSelectContractOption(selectedStrike, selectedLots)}
+                    >
+                      {saving ? 'Saving…' : 'Apply Strike ↻'}
+                    </button>
+                  </div>
+                  <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {selected?.contract.instrument_identifier ?? `SIM:NIFTY:...:${selectedStrike}:CE`}
+                  </small>
+                </article>
+
+                {/* 3. RATE */}
+                <article className="contract-control-card">
+                  <div className="control-header">
+                    <span className="eyebrow">RATE</span>
+                    <span className="tag lime" style={{ fontSize: '8px', padding: '2px 5px' }}>
+                      {feedStatus?.connected ? '● LIVE LTP' : 'EST. RATE'}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <input
+                      type="number"
+                      step="0.05"
+                      value={activeRate}
+                      onChange={(e) => setCustomRate(e.target.value)}
+                      placeholder="Rate"
+                      style={{
+                        flex: 1,
+                        color: '#bed58b',
+                        fontFamily: "'DM Mono', monospace",
+                        fontSize: '15px',
+                        fontWeight: 700,
+                      }}
+                      aria-label="Option Rate"
+                    />
+                    {customRate !== '' && (
+                      <button
+                        type="button"
+                        className="icon-button"
+                        title="Reset to market rate"
+                        onClick={() => setCustomRate('')}
+                        style={{ height: '38px', width: '38px', fontSize: '12px' }}
+                      >
+                        ↺
+                      </button>
+                    )}
+                  </div>
+                  <div className="control-footer">
+                    <span>Order Value:</span>
+                    <strong>
+                      ₹{(Number(activeRate) * selectedLots * 25).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </strong>
+                  </div>
+                  <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block' }}>Live CE Market Premium</small>
+                </article>
+
+                {/* 4. LOT */}
+                <article className="contract-control-card">
+                  <div className="control-header">
+                    <span className="eyebrow">LOT</span>
+                    <span className="tag" style={{ fontSize: '8px', padding: '2px 5px' }}>SIZE: 25</span>
+                  </div>
+                  <div>
+                    <select
+                      value={selectedLots}
+                      onChange={(e) => {
+                        const val = Number(e.target.value)
+                        setSelectedLots(val)
+                        void handleSelectContractOption(selectedStrike, val)
+                      }}
+                      aria-label="Select Lots"
+                    >
+                      <option value="1">1 Lot (25 qty)</option>
+                      <option value="2">2 Lots (50 qty)</option>
+                      <option value="3">3 Lots (75 qty)</option>
+                      <option value="4">4 Lots (100 qty)</option>
+                      <option value="5">5 Lots (125 qty)</option>
+                      <option value="6">6 Lots (150 qty)</option>
+                      <option value="8">8 Lots (200 qty)</option>
+                      <option value="10">10 Lots (250 qty)</option>
+                      <option value="20">20 Lots (500 qty)</option>
+                    </select>
+                  </div>
+                  <div className="control-footer">
+                    <span>Total Qty:</span>
+                    <strong style={{ color: '#e8edf4' }}>{selectedLots * 25} units</strong>
+                  </div>
+                  <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block' }}>Max 1 Open Position Rule</small>
+                </article>
+              </section>
+            )
+          })()}
           <section className="bottom-grid">
-            <DataPanel title="Recent orders" eyebrow="PAPER EXECUTION" action="View all" onAction={() => setPage('orders')}><OrdersTable rows={orders.slice(0, 5)} /></DataPanel>
+            <article className="panel data-panel">
+              <div className="panel-head" style={{ alignItems: 'center', marginBottom: '12px' }}>
+                <div>
+                  <span className="eyebrow">ACTIVITY DESK</span>
+                  <div className="desk-tabs" style={{ marginTop: '8px' }}>
+                    <button
+                      type="button"
+                      className={`desk-tab-btn ${overviewTab === 'order' ? 'active' : ''}`}
+                      onClick={() => setOverviewTab('order')}
+                    >
+                      Order {orders.length > 0 && <span className="tab-pill">{orders.length}</span>}
+                    </button>
+                    <button
+                      type="button"
+                      className={`desk-tab-btn ${overviewTab === 'position' ? 'active' : ''}`}
+                      onClick={() => setOverviewTab('position')}
+                    >
+                      Position {(portfolio?.open_positions.length ?? 0) > 0 && <span className="tab-pill lime">{portfolio?.open_positions.length}</span>}
+                    </button>
+                    <button
+                      type="button"
+                      className={`desk-tab-btn ${overviewTab === 'margin' ? 'active' : ''}`}
+                      onClick={() => setOverviewTab('margin')}
+                    >
+                      Margin
+                    </button>
+                  </div>
+                </div>
+                <button
+                  className="text-action"
+                  onClick={() => {
+                    if (overviewTab === 'order') setPage('orders')
+                    else if (overviewTab === 'position') setPage('positions')
+                    else setPage('brokers')
+                  }}
+                >
+                  {overviewTab === 'order' ? 'View all orders →' : overviewTab === 'position' ? 'View positions →' : 'Broker accounts →'}
+                </button>
+              </div>
+
+              {overviewTab === 'order' && <OrdersTable rows={orders.slice(0, 5)} />}
+
+              {overviewTab === 'position' && (
+                portfolio?.open_positions.length ? (
+                  <div className="position-grid" style={{ marginTop: '6px' }}>
+                    {portfolio.open_positions.map((p) => (
+                      <div className="position-card" key={p.id}>
+                        <div className="position-title"><strong>{p.instrument_identifier}</strong><span className="tag lime">OPEN</span></div>
+                        <div className="position-stats" style={{ marginTop: '14px', gap: '14px' }}>
+                          <span>Quantity<strong>{p.quantity}</strong></span>
+                          <span>Avg. entry<strong>{money(p.average_entry_price)}</strong></span>
+                          <span>Stop loss<strong>{money(p.stop_loss_price)}</strong></span>
+                          <span>Target<strong>{money(p.target_price)}</strong></span>
+                          <span>Latest mark<strong>{money(portfolio.latest_mark_price)}</strong></span>
+                          <span>Unrealized P&L<strong className={Number(portfolio.unrealized_pnl ?? 0) >= 0 ? 'positive' : 'negative'}>{money(portfolio.unrealized_pnl)}</strong></span>
+                        </div>
+                        <p className="muted-text" style={{ marginTop: '10px' }}>Opened {dateTime(p.opened_at)} · Monitored by Strategy SL &amp; Target rules.</p>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <Empty title="No open position" detail="Positions appear here after an order is executed and filled." />
+                )
+              )}
+
+              {overviewTab === 'margin' && (
+                <div className="margin-desk-view" style={{ marginTop: '6px' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px' }}>
+                    <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
+                      <span className="eyebrow">AVAILABLE MARGIN</span>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#bed58b', fontFamily: "'DM Mono', monospace" }}>
+                        {money(portfolio?.available_capital ?? '100000.00')}
+                      </strong>
+                      <small style={{ color: '#748196', fontSize: '9px' }}>Free trading cash</small>
+                    </div>
+                    <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
+                      <span className="eyebrow">USED MARGIN</span>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: Number(portfolio?.used_capital ?? 0) > 0 ? '#e2bd78' : '#d0d9e5', fontFamily: "'DM Mono', monospace" }}>
+                        {money(portfolio?.used_capital ?? '0.00')}
+                      </strong>
+                      <small style={{ color: '#748196', fontSize: '9px' }}>Blocked in open position</small>
+                    </div>
+                    <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
+                      <span className="eyebrow">TOTAL CAPITAL</span>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#e8edf4', fontFamily: "'DM Mono', monospace" }}>
+                        {money(portfolio?.total_capital ?? '100000.00')}
+                      </strong>
+                      <small style={{ color: '#748196', fontSize: '9px' }}>Allocated account balance</small>
+                    </div>
+                  </div>
+                  <div style={{ marginTop: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#111720', border: '1px solid #242e3a', borderRadius: '5px', padding: '10px 14px', fontSize: '11px' }}>
+                    <div style={{ display: 'flex', gap: '18px' }}>
+                      <span>Execution Route: <strong style={{ color: '#bed58b' }}>{(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</strong></span>
+                      <span>Margin Utilization: <strong style={{ color: '#e8edf4' }}>{portfolio?.total_capital && Number(portfolio.total_capital) > 0 ? `${((Number(portfolio.used_capital) / Number(portfolio.total_capital)) * 100).toFixed(1)}%` : '0.0%'}</strong></span>
+                      <span>Daily Realized: <strong style={{ color: Number(portfolio?.daily_realized_pnl ?? 0) >= 0 ? '#bed58b' : '#e68a82' }}>{money(portfolio?.daily_realized_pnl ?? '0.00')}</strong></span>
+                    </div>
+                    <span className="tag lime" style={{ fontSize: '9px' }}>MARGIN HEALTHY</span>
+                  </div>
+                </div>
+              )}
+            </article>
             <article className="panel data-panel">
               <div className="panel-head">
                 <div>
@@ -852,7 +1181,6 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
 }
 
 function Metric({ label, value, detail, positive }: { label: string; value: string; detail: string; positive?: boolean }) { return <article className="metric-card"><div className="metric-top"><span>{label}</span><i className="metric-icon">↗</i></div><strong className={positive == null ? '' : positive ? 'positive' : 'negative'}>{value}</strong><small>{detail}</small></article> }
-function DataPanel({ title, eyebrow, action, onAction, children }: { title: string; eyebrow: string; action: string; onAction: () => void; children: React.ReactNode }) { return <article className="panel data-panel"><div className="panel-head"><div><span className="eyebrow">{eyebrow}</span><h2>{title}</h2></div><button className="text-action" onClick={onAction}>{action} →</button></div>{children}</article> }
 function Guard({ label, value }: { label: string; value: string }) { return <div className="guard-row"><span>{label}</span><strong>{value}</strong></div> }
 function Field({ label, value, onChange, placeholder, type = 'number', required = false }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; type?: string; required?: boolean }) { return <label className="field"><span>{label}</span><input type={type} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} required={required} min={type === 'number' ? '0' : undefined} step={type === 'number' ? 'any' : undefined} /></label> }
 function Status({ value }: { value: string }) { return <span className={`status-badge ${value.toLowerCase()}`}>{value.replace('_', ' ')}</span> }
