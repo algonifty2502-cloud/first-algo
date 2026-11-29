@@ -8,6 +8,7 @@ from app.db import get_db
 from app.options.schemas import (
     ContractSelectionRequest,
     ContractSession,
+    ExpiryOption,
     OptionContract,
     SimulatedMasterRequest,
     SimulatedMasterResult,
@@ -17,6 +18,7 @@ from app.options.service import (
     ContractSelectionError,
     build_simulated_master,
     contract_to_schema,
+    get_nifty_market_expiries,
     get_selected_contract,
     list_contracts,
     select_contract,
@@ -91,3 +93,12 @@ def read_session_contract(db: Session = Depends(get_db)) -> ContractSession | No
         selected_at=session.selected_at,
         locked_at=session.locked_at,
     )
+
+
+@router.get("/expiries", response_model=list[ExpiryOption])
+def read_market_expiries(
+    underlying: str = "NIFTY",
+    count: int = Query(default=10, ge=1, le=24),
+) -> list[dict]:
+    """Fetch live market option expiries (NSE weekly and monthly Thursdays)."""
+    return get_nifty_market_expiries(underlying=underlying, count=count)

@@ -255,8 +255,9 @@ class AngelOneFeed:
                 WS_URL,
                 additional_headers=headers,
                 ssl=ssl_context,
-                ping_interval=30,
-                ping_timeout=10,
+                ping_interval=None,
+                ping_timeout=None,
+                close_timeout=10,
             ) as ws:
                 self.connected = True
                 self.last_error = None
@@ -356,8 +357,13 @@ class AngelOneFeed:
 
         # LTP is in paise (multiply by 0.01 to get rupees) OR already in rupees
         raw_ltp = data.get("last_traded_price", data.get("ltp", data.get("lp", 0)))
-        # Angel One sends LTP in paise for index (divide by 100)
-        ltp_rupees = Decimal(str(raw_ltp)) / Decimal("100")
+        raw_dec = Decimal(str(raw_ltp or 0))
+        if raw_dec > Decimal("100000") and token == "26000":
+            ltp_rupees = raw_dec / Decimal("100")
+        elif raw_dec > Decimal("5000") and token != "26000":
+            ltp_rupees = raw_dec / Decimal("100")
+        else:
+            ltp_rupees = raw_dec
 
         exchange_type = int(data.get("exchange_type", data.get("exchange_feed_type", NIFTY_EXCHANGE_TYPE)))
 
@@ -394,26 +400,63 @@ class AngelOneFeed:
 
     def _parse_binary_tick(self, raw: bytes) -> Optional[dict]:
         """
-        Parse Angel One binary tick format.
-        Binary format (SmartAPI WebSocket 2.0):
-          Byte 0: subscription mode
-          Byte 1-2: exchange type + padding
-          Bytes 3-27: token (25 bytes, null-padded)
-          Bytes 27-35: sequence number (8 bytes)
-          Bytes 35-43: exchange timestamp (8 bytes, epoch ms)
-          Bytes 43-51: last traded price (8 bytes, in paise)
-          ... more fields for QUOTE / FULL mode
+        Parse Angel One SmartStream WebSocket 2.0 binary packet.
+        Supports both official SmartStream format and custom framed binary streams.
         """
         try:
-            if len(raw) < 51:
+            if len(raw) < 39:
                 return None
-            mode = raw[0]
-            exchange_type = raw[1]
-            token = raw[3:28].split(b"\x00")[0].decode("utf-8", errors="ignore").strip()
-            # exchange_timestamp is 8-byte big-endian int at offset 35
             import struct as _struct
-            ex_ts_ms = _struct.unpack(">q", raw[35:43])[0]
-            ltp_paise = _struct.unpack(">q", raw[43:51])[0]
+
+            token = ""
+            exchange_type = 1
+            ltp_paise = 0
+            ex_ts_ms = 0
+
+            # 1. Try SmartStream V2 official format: [0: exchange, 1..26: token, 26: mode, 27..35: timestamp, 35..43: ltp]
+            cand_token = raw[1:26].split(b"\x00")[0].decode("utf-8", errors="ignore").strip()
+            if cand_token.isalnum():
+                token = cand_token
+                exchange_type = raw[0]
+                for endian in ("<", ">"):
+                    ts = _struct.unpack(f"{endian}q", raw[27:35])[0]
+                    if len(raw) >= 43:
+                        ltp = _struct.unpack(f"{endian}q", raw[35:43])[0]
+                    else:
+                        ltp = _struct.unpack(f"{endian}I", raw[35:39])[0]
+                    if 0 < ltp < 100_000_000_000:
+                        ex_ts_ms = ts
+                        ltp_paise = ltp
+                        break
+
+            # 2. Try framed / header-padded binary packets (e.g. 51-byte packet with seq + ts + ltp)
+            if not token or ltp_paise == 0:
+                for t_start in (2, 3, 0):
+                    cand = raw[t_start:t_start + 25].split(b"\x00")[0].decode("utf-8", errors="ignore").strip()
+                    if cand.isalnum():
+                        token = cand
+                        exchange_type = raw[1] if t_start > 0 else 1
+                        rem = raw[t_start + 25:]
+                        if len(rem) >= 24:  # 3x 8-byte ints (seq, ts, ltp)
+                            for endian in (">", "<"):
+                                ltp = _struct.unpack(f"{endian}q", rem[16:24])[0]
+                                if 0 < ltp < 100_000_000_000:
+                                    ex_ts_ms = _struct.unpack(f"{endian}q", rem[8:16])[0]
+                                    ltp_paise = ltp
+                                    break
+                        elif len(rem) >= 16:  # 2x 8-byte ints (ts, ltp)
+                            for endian in (">", "<"):
+                                ltp = _struct.unpack(f"{endian}q", rem[8:16])[0]
+                                if 0 < ltp < 100_000_000_000:
+                                    ex_ts_ms = _struct.unpack(f"{endian}q", rem[0:8])[0]
+                                    ltp_paise = ltp
+                                    break
+                        if token and ltp_paise > 0:
+                            break
+
+            if not token or ltp_paise == 0:
+                return None
+
             return {
                 "token": token,
                 "exchange_type": exchange_type,

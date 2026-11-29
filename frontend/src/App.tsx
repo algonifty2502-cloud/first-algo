@@ -8,9 +8,9 @@ type Contract = { snapshot_id: string; instrument_identifier: string; underlying
 type Selected = { contract: Contract; algo_locked: boolean; session_date: string }
 type Candle = { timestamp: string; open: string; high: string; low: string; close: string; volume: number; instrument_id: string; timeframe_minutes: number; source: string }
 type Position = { id: number; instrument_identifier: string; quantity: number; average_entry_price: string; stop_loss_price: string; target_price: string; opened_at: string }
-type Order = { order_id: string; instrument_identifier: string; side: string; requested_quantity: number; filled_quantity: number; average_fill_price: string | null; reference_price: string; status: string; created_at: string }
-type Trade = { id: number; instrument_identifier: string; entry_quantity: number; exit_quantity: number; average_entry_price: string; average_exit_price: string | null; gross_realized_pnl: string; transaction_costs: string; net_realized_pnl: string; status: string; opened_at: string; closed_at: string | null }
-type Portfolio = { total_capital: string | null; available_capital: string | null; used_capital: string; open_positions: Position[]; closed_positions: number; realized_gross_pnl: string; realized_pnl: string; unrealized_pnl: string | null; daily_realized_pnl: string; daily_unrealized_pnl: string | null; daily_pnl: string; winning_trades: number; losing_trades: number; break_even_trades: number; win_rate_pct: string | null; brokerage_and_cost_estimate: string; cost_estimate_configured: boolean; latest_mark_price: string | null; latest_mark_at: string | null }
+type Order = { order_id: string; instrument_identifier: string; side: string; requested_quantity: number; filled_quantity: number; average_fill_price: string | null; reference_price: string; status: string; order_type?: string; trigger_price?: string | null; charges?: string; exit_reason?: string | null; created_at: string }
+type Trade = { id: number; instrument_identifier: string; entry_quantity: number; exit_quantity: number; average_entry_price: string; average_exit_price: string | null; gross_realized_pnl: string; brokerage?: string; stt?: string; exchange_txn_charges?: string; gst?: string; stamp_duty?: string; sebi_charges?: string; transaction_costs: string; net_realized_pnl: string; exit_reason?: string | null; status: string; opened_at: string; closed_at: string | null }
+type Portfolio = { total_capital: string | null; available_capital: string | null; used_capital: string; reserved_funds?: string; current_equity?: string; total_charges?: string; open_positions: Position[]; closed_positions: number; realized_gross_pnl: string; realized_pnl: string; unrealized_pnl: string | null; daily_realized_pnl: string; daily_unrealized_pnl: string | null; daily_pnl: string; winning_trades: number; losing_trades: number; break_even_trades: number; win_rate_pct: string | null; brokerage_and_cost_estimate: string; cost_estimate_configured: boolean; latest_mark_price: string | null; latest_mark_at: string | null }
 type Risk = { capital_allocation_pct: string | null; daily_max_loss: string | null; square_off_time: string; emergency_stop: boolean; stop_loss_pct: number; profit_target_pct: number }
 type LogEntry = { id: number; category: string; severity: 'INFO' | 'WARNING' | 'ERROR'; event: string; message: string; instrument_identifier: string | null; details: Record<string, unknown> | null; created_at: string }
 type LiveProviderStatus = { connected: boolean; provider: string | null; status: 'connected' | 'disconnected'; message: string }
@@ -41,7 +41,13 @@ type ThreeCandleSetupSummary = {
     c1_high_breached: boolean
     validation_result: string
   } | null
-  candle_3_entry: {
+  candle_3_entry?: {
+    current_live_price: string | null
+    c2_high_breakout_level: string | null
+    breakout_status: string
+    entry_trigger_status: string
+  }
+  candle_3?: {
     current_live_price: string | null
     c2_high_breakout_level: string | null
     breakout_status: string
@@ -49,12 +55,28 @@ type ThreeCandleSetupSummary = {
   }
   stop_loss_level: string | null
   position: {
-    selected_contract: string | null
-    entry_fill_price: string | null
+    selected_contract?: string | null
+    selected_ce_contract?: string | null
+    entry_fill_price?: string | null
+    actual_entry_avg_fill?: string | null
     live_option_premium: string | null
     current_pnl: string | null
-    exit_fill_price: string | null
+    exit_fill_price?: string | null
     exit_status: string
+    strategy_stop_loss_level?: string | null
+    strategy_target_level?: string | null
+    strategy_target_points?: string | null
+    target_formula?: string | null
+  }
+  levels?: {
+    c1_high: string | null
+    c1_low: string | null
+    c2_high_trigger: string | null
+    c2_low_sl: string | null
+    c2_range?: string | null
+    target_points?: string | null
+    target_level?: string | null
+    target_formula?: string | null
   }
 }
 
@@ -77,6 +99,46 @@ type BrokerType = 'ANGEL_ONE' | 'ZERODHA' | 'MOTILAL_OSWAL'
 type BrokerConnection = { broker: BrokerType; display_name: string; connected: boolean; account_id_masked: string | null; token_expiry: string | null; execution_mode: string; live_trading_enabled: boolean; is_selected_for_execution: boolean; available_funds: string | null; used_margin: string | null; positions_count: number; orders_count: number; blockers: string[]; message: string }
 type MultiBrokerSummary = { selected_broker: BrokerType; execution_mode: string; live_trading_enabled: boolean; brokers: BrokerConnection[] }
 type Page = 'overview' | 'chart' | 'contracts' | 'positions' | 'orders' | 'trades' | 'brokers' | 'risk' | 'strategy' | 'system'
+
+type ExpiryOption = {
+  date: string
+  display: string
+  label: string
+  type: 'WEEKLY' | 'MONTHLY'
+  days_to_expiry: number
+  is_current: boolean
+  underlying: string
+}
+
+function getClientMarketExpiries(): ExpiryOption[] {
+  const list: ExpiryOption[] = []
+  const today = new Date()
+  const day = today.getDay()
+  const diff = (4 - day + 7) % 7
+  const firstThu = new Date(today)
+  firstThu.setDate(today.getDate() + (diff === 0 ? 0 : diff))
+
+  for (let i = 0; i < 10; i++) {
+    const d = new Date(firstThu)
+    d.setDate(firstThu.getDate() + i * 7)
+    const iso = d.toISOString().split('T')[0]
+    const nextWeek = new Date(d)
+    nextWeek.setDate(d.getDate() + 7)
+    const isMonthly = nextWeek.getMonth() !== d.getMonth()
+    const daysLeft = Math.ceil((d.getTime() - today.getTime()) / (1000 * 60 * 60 * 24))
+    const display = d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+    list.push({
+      date: iso,
+      display,
+      label: `${display} (${isMonthly ? 'Monthly' : 'Weekly'})`,
+      type: isMonthly ? 'MONTHLY' : 'WEEKLY',
+      days_to_expiry: Math.max(0, daysLeft),
+      is_current: i === 0,
+      underlying: 'NIFTY',
+    })
+  }
+  return list
+}
 
 class ApiError extends Error {
   constructor(message: string, readonly statusCode: number) { super(message) }
@@ -314,17 +376,20 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const [selectedLots, setSelectedLots] = useState(1)
   const [customRate, setCustomRate] = useState<string>('')
   const [overviewTab, setOverviewTab] = useState<'order' | 'position' | 'margin'>('order')
+  const [expiries, setExpiries] = useState<ExpiryOption[]>(() => getClientMarketExpiries())
+  const [selectedExpiry, setSelectedExpiry] = useState<string>('')
 
   const refresh = useCallback(async () => {
     setLoading(true)
     setError('')
-    const [h, p, a, r, s, o, t, provider, automation, mb, feedSt] = await Promise.allSettled([
+    const [h, p, a, r, s, o, t, provider, automation, mb, feedSt, expRes] = await Promise.allSettled([
       request<Health>('/api/v1/health'), request<Portfolio>('/api/v1/portfolio/summary'), request<{ total_capital: string | null; brokerage_per_order: string | null; transaction_cost_pct: string | null }>('/api/v1/portfolio/account'), request<Risk>('/api/v1/risk/settings'),
       request<Selected>('/api/v1/options/session/contract'), request<Order[]>('/api/v1/paper/orders?limit=100'), request<Trade[]>('/api/v1/paper/trades?limit=100'),
       request<LiveProviderStatus>('/api/v1/market-data/provider/status'),
       request<AutomationStatus>('/api/v1/strategy/automation/status'),
       request<MultiBrokerSummary>('/api/v1/brokers/summary'),
       request<{ running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; last_error: string | null }>('/api/v1/market-data/angel-one/feed-status'),
+      request<ExpiryOption[]>('/api/v1/options/expiries'),
     ])
     if (h.status === 'fulfilled') setHealth(h.value); else { setHealth(null); setError(h.reason instanceof Error ? h.reason.message : 'API unavailable') }
     setLiveProvider(provider.status === 'fulfilled' ? provider.value : { connected: false, provider: null, status: 'disconnected', message: 'Live market data is not connected.' })
@@ -344,7 +409,17 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
         profit_target_pct: String(r.value.profit_target_pct ?? '20'),
       })
     }
-    setSelected(s.status === 'fulfilled' ? s.value : null)
+    if (s.status === 'fulfilled' && s.value) {
+      setSelected(s.value)
+      if (s.value.contract.expiry) {
+        setSelectedExpiry(s.value.contract.expiry)
+      }
+    } else {
+      setSelected(null)
+    }
+    if (expRes.status === 'fulfilled' && Array.isArray(expRes.value) && expRes.value.length > 0) {
+      setExpiries(expRes.value)
+    }
     if (o.status === 'fulfilled') setOrders(o.value)
     if (t.status === 'fulfilled') setTrades(t.value)
     if (feedSt.status === 'fulfilled') setFeedStatus(feedSt.value)
@@ -400,31 +475,34 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
       setSelectedStrike(String(Math.round(Number(selected.contract.strike_price))))
     }
     if (selected?.contract.lot_size) {
-      setSelectedLots(Math.max(1, Math.round(selected.contract.lot_size / 25)))
+      setSelectedLots(Math.max(1, Math.round(selected.contract.lot_size / 65)))
+    }
+    if (selected?.contract.expiry) {
+      setSelectedExpiry(selected.contract.expiry)
     }
   }, [selected])
 
-  async function handleSelectContractOption(strikeStr: string, lotCount: number) {
+  async function handleSelectContractOption(strikeStr: string, lotCount: number, expiryOverride?: string) {
     setSaving(true)
     setError('')
     setNotice('')
     try {
-      const today = new Date()
-      const day = today.getDay()
-      const diff = (4 - day + 7) % 7
-      const nextThu = new Date(today)
-      nextThu.setDate(today.getDate() + (diff === 0 ? 7 : diff))
-      const expiryStr = selected?.contract.expiry && selected.contract.expiry >= today.toISOString().split('T')[0]
-        ? selected.contract.expiry
-        : nextThu.toISOString().split('T')[0]
+      const activeExpiry = expiryOverride || selectedExpiry || (expiries[0]?.date) || (() => {
+        const today = new Date()
+        const day = today.getDay()
+        const diff = (4 - day + 7) % 7
+        const nextThu = new Date(today)
+        nextThu.setDate(today.getDate() + (diff === 0 ? 7 : diff))
+        return nextThu.toISOString().split('T')[0]
+      })()
 
       const master = await request<{ snapshot_id: string; contracts: Contract[] }>('/api/v1/options/simulated-master', {
         method: 'POST',
         body: JSON.stringify({
           reference_spot: strikeStr,
           strike_step: '50',
-          lot_size: lotCount * 25,
-          expiry: expiryStr,
+          lot_size: lotCount * 65,
+          expiry: activeExpiry,
         })
       })
       const atmContract = master.contracts.find((c) => c.is_atm) || master.contracts[0]
@@ -436,7 +514,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
             instrument_identifier: atmContract.instrument_identifier,
           })
         })
-        setNotice(`NIFTY ${strikeStr} CE (${lotCount * 25} qty) selected.`)
+        setNotice(`NIFTY ${strikeStr} (${activeExpiry}) selected.`)
         await refresh()
       }
     } catch (err) {
@@ -572,13 +650,59 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     <main className="main-area">
       <header className="topbar"><div><span className="crumb">WORKSPACE /</span> {pageTitle(page)}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(() => { document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; onSignOut() }) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
       <section className="content">
-        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? 'Your paper trading workspace at a glance.' : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className="state-indicator" />ALGO STOPPED<button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/start', { method: 'POST' }), 'Algo started.')} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button><small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
+        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? 'Your paper trading workspace at a glance.' : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#a3e635' : '#f59e0b' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<button className="secondary-button" style={{ padding: '6px 14px', fontSize: '11px', borderRadius: '4px' }} disabled={saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.')} title="Pause automated strategy execution">Pause Algo</button>) : (<button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/start', { method: 'POST' }), 'Algo started with live data feed.')} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
         {(error || notice) && <div className={`message ${error ? 'error' : 'success'}`} role="status">{error || notice}<button onClick={() => { setError(''); setNotice('') }} aria-label="Dismiss">×</button></div>}
         {page === 'overview' && <>
           <section className="metric-grid">
             <Metric label="DAILY P&L" value={money(portfolio?.daily_pnl ?? null)} detail={portfolio?.cost_estimate_configured ? 'Net of estimated costs' : 'Cost rates not configured'} positive={Number(portfolio?.daily_pnl ?? 0) >= 0} />
             <Metric label="AVAILABLE CAPITAL" value={money(portfolio?.available_capital ?? null)} detail={portfolio?.total_capital ? `₹${Number(portfolio.used_capital).toLocaleString('en-IN')} currently used` : 'Default ₹1,00,000'} />
-            <Metric label="OPEN POSITION" value={portfolio?.open_positions.length ? `${portfolio.open_positions[0].quantity} units` : 'None'} detail={portfolio?.open_positions[0]?.instrument_identifier ?? 'Maximum one position'} />
+            {(() => {
+              const activeExpObj = expiries.find((e) => e.date === selectedExpiry) || expiries[0]
+              return (
+                <article className="metric-card expiry-metric-card" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+                  <div className="metric-top">
+                    <span>NIFTY EXPIRY</span>
+                    <span className="tag lime" style={{ fontSize: '9px', padding: '1px 6px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                      {activeExpObj?.type ?? 'LIVE'}
+                    </span>
+                  </div>
+                  <div style={{ marginTop: '2px', marginBottom: '2px' }}>
+                    <select
+                      value={selectedExpiry || activeExpObj?.date || ''}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setSelectedExpiry(val)
+                        void handleSelectContractOption(selectedStrike, selectedLots, val)
+                      }}
+                      aria-label="Select NIFTY Expiry Date"
+                      style={{
+                        width: '100%',
+                        background: '#121927',
+                        border: '1px solid #2a374a',
+                        borderRadius: '6px',
+                        color: '#bed58b',
+                        fontFamily: "'DM Sans', sans-serif",
+                        fontSize: '15px',
+                        fontWeight: 700,
+                        padding: '6px 8px',
+                        cursor: 'pointer',
+                        outline: 'none',
+                      }}
+                    >
+                      {expiries.map((exp) => (
+                        <option key={exp.date} value={exp.date} style={{ background: '#0b0f17', color: '#e8edf4' }}>
+                          {exp.display} {exp.is_current ? '★ (Next Expiry)' : ''} · {exp.type}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <small style={{ color: '#8899aa', fontSize: '11px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '2px' }}>
+                    <span>{activeExpObj ? `${activeExpObj.days_to_expiry} days to expiry` : 'Live market expiry'}</span>
+                    <strong style={{ color: '#38bdf8', fontWeight: 600 }}>NSE F&O</strong>
+                  </small>
+                </article>
+              )
+            })()}
             <Metric label="WIN RATE" value={portfolio?.win_rate_pct == null ? '—' : `${portfolio.win_rate_pct}%`} detail={`${portfolio?.winning_trades ?? 0} wins · ${portfolio?.losing_trades ?? 0} losses`} />
           </section>
           {(() => {
@@ -588,7 +712,10 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
             }
             const currentSpot = feedStatus?.nifty_ltp ? Number(feedStatus.nifty_ltp) : 25600
             const atmStrike = Math.round(currentSpot / 50) * 50
-            const intrinsic = Math.max(0, currentSpot - Number(selectedStrike || 25600))
+            const isPE = selectedIndex.includes('PE')
+            const intrinsic = isPE
+              ? Math.max(0, Number(selectedStrike || 25600) - currentSpot)
+              : Math.max(0, currentSpot - Number(selectedStrike || 25600))
             const calculatedRate = (intrinsic + 145.20).toFixed(2)
             const activeRate = customRate !== '' ? customRate : calculatedRate
 
@@ -607,6 +734,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                       aria-label="Select Index"
                     >
                       <option value="NIFTY CE">NIFTY CE</option>
+                      <option value="NIFTY PE">NIFTY PE</option>
                     </select>
                   </div>
                   <div className="control-footer">
@@ -617,7 +745,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                         : '₹24,150.00'}
                     </strong>
                   </div>
-                  <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block' }}>Call Option · CE Only</small>
+                  <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block' }}>
+                    {isPE ? 'Put Option · PE' : 'Call Option · CE'}
+                  </small>
                 </article>
 
                 {/* 2. STRIKE */}
@@ -660,7 +790,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                     </button>
                   </div>
                   <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {selected?.contract.instrument_identifier ?? `SIM:NIFTY:...:${selectedStrike}:CE`}
+                    {selected?.contract.instrument_identifier ?? `SIM:NIFTY:${(selectedExpiry || expiries[0]?.date || '').replaceAll('-', '')}:${selectedStrike}:${isPE ? 'PE' : 'CE'}`}
                   </small>
                 </article>
 
@@ -703,7 +833,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                   <div className="control-footer">
                     <span>Order Value:</span>
                     <strong>
-                      ₹{(Number(activeRate) * selectedLots * 25).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      ₹{(Number(activeRate) * selectedLots * 65).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </strong>
                   </div>
                   <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block' }}>Live CE Market Premium</small>
@@ -713,34 +843,71 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                 <article className="contract-control-card">
                   <div className="control-header">
                     <span className="eyebrow">LOT</span>
-                    <span className="tag" style={{ fontSize: '8px', padding: '2px 5px' }}>SIZE: 25</span>
+                    <span className="tag" style={{ fontSize: '8px', padding: '2px 5px' }}>SIZE: 65</span>
                   </div>
-                  <div>
-                    <select
-                      value={selectedLots}
-                      onChange={(e) => {
-                        const val = Number(e.target.value)
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      title="Decrease 1 lot"
+                      disabled={selectedLots <= 1}
+                      onClick={() => {
+                        const val = Math.max(1, selectedLots - 1)
                         setSelectedLots(val)
                         void handleSelectContractOption(selectedStrike, val)
                       }}
-                      aria-label="Select Lots"
+                      style={{ height: '38px', width: '38px', fontSize: '16px' }}
                     >
-                      <option value="1">1 Lot (25 qty)</option>
-                      <option value="2">2 Lots (50 qty)</option>
-                      <option value="3">3 Lots (75 qty)</option>
-                      <option value="4">4 Lots (100 qty)</option>
-                      <option value="5">5 Lots (125 qty)</option>
-                      <option value="6">6 Lots (150 qty)</option>
-                      <option value="8">8 Lots (200 qty)</option>
-                      <option value="10">10 Lots (250 qty)</option>
-                      <option value="20">20 Lots (500 qty)</option>
-                    </select>
+                      −
+                    </button>
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      value={selectedLots}
+                      onChange={(e) => {
+                        const val = Math.max(1, parseInt(e.target.value) || 1)
+                        setSelectedLots(val)
+                      }}
+                      onBlur={() => {
+                        void handleSelectContractOption(selectedStrike, selectedLots)
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          void handleSelectContractOption(selectedStrike, selectedLots)
+                        }
+                      }}
+                      placeholder="Enter lots"
+                      style={{
+                        flex: 1,
+                        color: '#bed58b',
+                        fontFamily: "'DM Mono', monospace",
+                        fontSize: '15px',
+                        fontWeight: 700,
+                        textAlign: 'center',
+                      }}
+                      aria-label="Manual Lot Count"
+                    />
+                    <button
+                      type="button"
+                      className="icon-button"
+                      title="Increase 1 lot"
+                      onClick={() => {
+                        const val = selectedLots + 1
+                        setSelectedLots(val)
+                        void handleSelectContractOption(selectedStrike, val)
+                      }}
+                      style={{ height: '38px', width: '38px', fontSize: '16px' }}
+                    >
+                      +
+                    </button>
                   </div>
                   <div className="control-footer">
                     <span>Total Qty:</span>
-                    <strong style={{ color: '#e8edf4' }}>{selectedLots * 25} units</strong>
+                    <strong style={{ color: '#e8edf4' }}>{selectedLots * 65} units</strong>
                   </div>
-                  <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block' }}>Max 1 Open Position Rule</small>
+                  <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block' }}>1 Lot = 65 units · Manually editable</small>
                 </article>
               </section>
             )
@@ -793,7 +960,29 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                   <div className="position-grid" style={{ marginTop: '6px' }}>
                     {portfolio.open_positions.map((p) => (
                       <div className="position-card" key={p.id}>
-                        <div className="position-title"><strong>{p.instrument_identifier}</strong><span className="tag lime">OPEN</span></div>
+                        <div className="position-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <strong>{p.instrument_identifier}</strong>
+                            <span className="tag lime">OPEN</span>
+                            <span className="tag" style={{ fontSize: '9px', background: 'rgba(56, 189, 248, 0.1)', color: '#38bdf8' }}>VIRTUAL</span>
+                          </div>
+                          <button
+                            type="button"
+                            className="danger-button"
+                            style={{ padding: '4px 10px', fontSize: '10px', borderRadius: '4px' }}
+                            disabled={saving}
+                            onClick={() => {
+                              if (window.confirm(`Are you sure you want to close position ${p.instrument_identifier} at market price?`)) {
+                                void runAction(async () => {
+                                  await request('/api/v1/paper/positions/exit', { method: 'POST' })
+                                  await refresh()
+                                }, 'Paper position closed successfully at market price.')
+                              }
+                            }}
+                          >
+                            Square Off Position
+                          </button>
+                        </div>
                         <div className="position-stats" style={{ marginTop: '14px', gap: '14px' }}>
                           <span>Quantity<strong>{p.quantity}</strong></span>
                           <span>Avg. entry<strong>{money(p.average_entry_price)}</strong></span>
@@ -829,20 +1018,60 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                       <small style={{ color: '#748196', fontSize: '9px' }}>Blocked in open position</small>
                     </div>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
-                      <span className="eyebrow">TOTAL CAPITAL</span>
+                      <span className="eyebrow">CURRENT EQUITY</span>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#38bdf8', fontFamily: "'DM Mono', monospace" }}>
+                        {money(portfolio?.current_equity ?? portfolio?.total_capital ?? '100000.00')}
+                      </strong>
+                      <small style={{ color: '#748196', fontSize: '9px' }}>Balance + Net P&amp;L</small>
+                    </div>
+                    <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
+                      <span className="eyebrow">STARTING CAPITAL</span>
                       <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#e8edf4', fontFamily: "'DM Mono', monospace" }}>
                         {money(portfolio?.total_capital ?? '100000.00')}
                       </strong>
-                      <small style={{ color: '#748196', fontSize: '9px' }}>Allocated account balance</small>
+                      <small style={{ color: '#748196', fontSize: '9px' }}>Allocated virtual fund</small>
+                    </div>
+                    <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
+                      <span className="eyebrow">TOTAL CHARGES</span>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#e68a82', fontFamily: "'DM Mono', monospace" }}>
+                        {money(portfolio?.total_charges ?? portfolio?.brokerage_and_cost_estimate ?? '0.00')}
+                      </strong>
+                      <small style={{ color: '#748196', fontSize: '9px' }}>Statutory F&amp;O taxes + fees</small>
+                    </div>
+                    <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
+                      <span className="eyebrow">REALIZED P&amp;L</span>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: Number(portfolio?.realized_pnl ?? 0) >= 0 ? '#bed58b' : '#e68a82', fontFamily: "'DM Mono', monospace" }}>
+                        {money(portfolio?.realized_pnl ?? '0.00')}
+                      </strong>
+                      <small style={{ color: '#748196', fontSize: '9px' }}>Net of brokerage &amp; taxes</small>
                     </div>
                   </div>
                   <div style={{ marginTop: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#111720', border: '1px solid #242e3a', borderRadius: '5px', padding: '10px 14px', fontSize: '11px' }}>
                     <div style={{ display: 'flex', gap: '18px' }}>
+                      <span>Mode: <strong style={{ color: '#38bdf8' }}>PAPER TRADING (Virtual Funds)</strong></span>
                       <span>Execution Route: <strong style={{ color: '#bed58b' }}>{(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</strong></span>
                       <span>Margin Utilization: <strong style={{ color: '#e8edf4' }}>{portfolio?.total_capital && Number(portfolio.total_capital) > 0 ? `${((Number(portfolio.used_capital) / Number(portfolio.total_capital)) * 100).toFixed(1)}%` : '0.0%'}</strong></span>
-                      <span>Daily Realized: <strong style={{ color: Number(portfolio?.daily_realized_pnl ?? 0) >= 0 ? '#bed58b' : '#e68a82' }}>{money(portfolio?.daily_realized_pnl ?? '0.00')}</strong></span>
+                      <span>Win Rate: <strong style={{ color: '#bed58b' }}>{portfolio?.win_rate_pct ? `${portfolio.win_rate_pct}%` : '—'}</strong></span>
                     </div>
-                    <span className="tag lime" style={{ fontSize: '9px' }}>MARGIN HEALTHY</span>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      style={{ padding: '4px 10px', fontSize: '10px', borderRadius: '4px', border: '1px solid #475569' }}
+                      disabled={saving}
+                      onClick={() => {
+                        if (window.confirm('Are you sure you want to reset paper trading capital to ₹1,00,000? All active paper positions and orders will be cleared.')) {
+                          void runAction(async () => {
+                            await request('/api/v1/portfolio/reset-virtual-capital', {
+                              method: 'POST',
+                              body: JSON.stringify({ confirm: true, starting_capital: 100000.00 }),
+                            })
+                            await refresh()
+                          }, 'Paper trading virtual capital reset to ₹1,00,000.')
+                        }
+                      }}
+                    >
+                      Reset Capital (₹1,00,000)
+                    </button>
                   </div>
                 </div>
               )}
@@ -853,15 +1082,56 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                   <span className="eyebrow">RISK & SAFETY CONTROLS</span>
                   <h2>Risk guardrails</h2>
                 </div>
-                <span className="tag lime">LIVE GUARDRAILS</span>
+                <span className="tag lime">STRATEGY DYNAMIC</span>
               </div>
               <form onSubmit={saveRisk} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginTop: '10px' }}>
-                <Field label="Stop loss (%)" value={riskForm.stop_loss_pct} onChange={(v) => setRiskForm({ ...riskForm, stop_loss_pct: v })} type="number" required />
-                <Field label="Profit target (%)" value={riskForm.profit_target_pct} onChange={(v) => setRiskForm({ ...riskForm, profit_target_pct: v })} type="number" required />
-                <Field label="Daily max loss (₹)" value={riskForm.daily_max_loss} onChange={(v) => setRiskForm({ ...riskForm, daily_max_loss: v })} type="number" placeholder="e.g. 5000" />
+                <div className="field">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span>Stop loss</span>
+                    <span style={{ fontSize: '10px', color: '#10b981', fontWeight: 600 }}>C2 LOW</span>
+                  </div>
+                  <input
+                    value={
+                      automationStatus?.three_candle_setup?.levels?.c2_low_sl
+                        ? `₹${automationStatus.three_candle_setup.levels.c2_low_sl} (C2 Low)`
+                        : 'C2 Low (Green Setup Candle Low)'
+                    }
+                    readOnly
+                    disabled
+                    style={{ background: 'rgba(255,255,255,0.03)', color: '#38bdf8', fontWeight: 600, cursor: 'default' }}
+                  />
+                </div>
+                <div className="field">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span>Profit target</span>
+                    <span style={{ fontSize: '10px', color: '#10b981', fontWeight: 600 }}>80% C2 RANGE</span>
+                  </div>
+                  <input
+                    value={
+                      automationStatus?.three_candle_setup?.levels?.target_level
+                        ? `₹${automationStatus.three_candle_setup.levels.target_level} (+${automationStatus.three_candle_setup.levels.target_points} pts)`
+                        : '(C2 High − C2 Low) × 80%'
+                    }
+                    readOnly
+                    disabled
+                    style={{ background: 'rgba(255,255,255,0.03)', color: '#10b981', fontWeight: 600, cursor: 'default' }}
+                  />
+                </div>
+                <Field
+                  label="Daily max loss (₹)"
+                  value={riskForm.daily_max_loss}
+                  onChange={(v) => setRiskForm({ ...riskForm, daily_max_loss: v })}
+                  type="number"
+                  placeholder="e.g. 5000"
+                />
                 <label className="field">
                   <span>Intraday square-off (IST)</span>
-                  <input type="time" value={riskForm.square_off_time} onChange={(e) => setRiskForm({ ...riskForm, square_off_time: e.target.value })} required />
+                  <input
+                    type="time"
+                    value={riskForm.square_off_time}
+                    onChange={(e) => setRiskForm({ ...riskForm, square_off_time: e.target.value })}
+                    required
+                  />
                 </label>
                 <button className="primary-button" style={{ gridColumn: 'span 1', height: '36px', padding: '0 10px', fontSize: '12px' }} disabled={saving}>
                   {saving ? 'Saving…' : 'Save Risk Rules'}
@@ -877,11 +1147,34 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                 </button>
               </form>
               <div className="guardrail-list" style={{ marginTop: '12px' }}>
-                <Guard label="Active Stop loss" value={`${risk?.stop_loss_pct ?? riskForm.stop_loss_pct}% of fill`} />
-                <Guard label="Active Target" value={`${risk?.profit_target_pct ?? riskForm.profit_target_pct}% of fill`} />
-                <Guard label="Daily max loss" value={risk?.daily_max_loss ? money(risk.daily_max_loss) : (riskForm.daily_max_loss ? `₹${riskForm.daily_max_loss}` : 'Not set')} />
-                <Guard label="Square off" value={`${(risk?.square_off_time ?? riskForm.square_off_time).slice(0, 5)} IST`} />
-                <Guard label="Emergency stop" value={risk?.emergency_stop ? 'ACTIVE (TRADING HALTED)' : 'Inactive'} />
+                <Guard
+                  label="Active Stop loss"
+                  value={
+                    automationStatus?.three_candle_setup?.levels?.c2_low_sl
+                      ? `₹${automationStatus.three_candle_setup.levels.c2_low_sl} (C2 Low · Setup Green Candle)`
+                      : 'C2 Low (Dynamic · Green Setup Candle Low)'
+                  }
+                />
+                <Guard
+                  label="Active Target"
+                  value={
+                    automationStatus?.three_candle_setup?.levels?.target_level
+                      ? `₹${automationStatus.three_candle_setup.levels.target_level} (+${automationStatus.three_candle_setup.levels.target_points} pts · 80% C2 Range)`
+                      : '(C2 High − C2 Low) × 80% (Dynamic C2 Range)'
+                  }
+                />
+                <Guard
+                  label="Daily max loss"
+                  value={risk?.daily_max_loss ? money(risk.daily_max_loss) : (riskForm.daily_max_loss ? `₹${riskForm.daily_max_loss}` : 'Not set')}
+                />
+                <Guard
+                  label="Square off"
+                  value={`${(risk?.square_off_time ?? riskForm.square_off_time).slice(0, 5)} IST`}
+                />
+                <Guard
+                  label="Emergency stop"
+                  value={risk?.emergency_stop ? 'ACTIVE (TRADING HALTED)' : 'Inactive'}
+                />
               </div>
             </article>
           </section>
@@ -1144,20 +1437,25 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                     </div>
                   </div>
 
-                  {/* CARD 4: STOP LOSS & POSITION */}
+                  {/* CARD 4: STOP LOSS, TARGET & EXECUTION */}
                   <div className="metric-card" style={{ border: '1px solid #1f2937', padding: '16px', borderRadius: '8px', background: '#0b0f17' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#f59e0b', letterSpacing: '0.05em' }}>STOP LOSS & EXECUTION</span>
+                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#f59e0b', letterSpacing: '0.05em' }}>SL & PROFIT TARGET</span>
                       <span className="tag" style={{ fontSize: '10px' }}>{tc?.position?.exit_status ?? 'STANDBY'}</span>
                     </div>
-                    <div style={{ fontSize: '20px', fontWeight: 700, marginBottom: '8px', color: '#ef4444' }}>
-                      {tc?.stop_loss_level ? `SL: < ${money(tc.stop_loss_level)}` : 'SL: < C2_LOW'}
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '8px' }}>
+                      <div style={{ fontSize: '16px', fontWeight: 700, color: '#ef4444' }}>
+                        {tc?.levels?.c2_low_sl ?? tc?.stop_loss_level ? `SL: < ${money(tc?.levels?.c2_low_sl ?? tc?.stop_loss_level)}` : 'SL: < C2_LOW'}
+                      </div>
+                      <div style={{ fontSize: '16px', fontWeight: 700, color: '#10b981' }}>
+                        {tc?.levels?.target_level ? `Target: ≥ ${money(tc.levels.target_level)}` : 'Target: +80% Range'}
+                      </div>
                     </div>
                     <div className="guardrail-list" style={{ fontSize: '12px' }}>
-                      <Guard label="Underlying SL Level" value={tc?.stop_loss_level ? money(tc.stop_loss_level) : 'C2_LOW'} />
-                      <Guard label="Selected Option" value={tc?.position?.selected_contract ?? selected?.contract?.instrument_identifier ?? 'None selected'} />
-                      <Guard label="Option Fill / Premium" value={tc?.position?.entry_fill_price ? `${money(tc.position.entry_fill_price)} / ${tc?.position?.live_option_premium ? money(tc.position.live_option_premium) : '—'}` : 'No active trade'} />
-                      <Guard label="Exit Rule" value="Immediate market exit on SL breach" />
+                      <Guard label="Underlying SL (C2_LOW)" value={tc?.levels?.c2_low_sl ?? tc?.stop_loss_level ? money(tc?.levels?.c2_low_sl ?? tc?.stop_loss_level) : 'C2_LOW (Setup Green Low)'} />
+                      <Guard label="Profit Target (80% Range)" value={tc?.levels?.target_level ? `${money(tc.levels.target_level)} (+${tc?.levels?.target_points ?? '—'} pts)` : '(C2_High − C2_Low) × 80%'} />
+                      <Guard label="Selected Option" value={tc?.position?.selected_ce_contract ?? tc?.position?.selected_contract ?? selected?.contract?.instrument_identifier ?? 'None selected'} />
+                      <Guard label="Option Fill / Premium" value={tc?.position?.actual_entry_avg_fill ?? tc?.position?.entry_fill_price ? `${money(tc?.position?.actual_entry_avg_fill ?? tc?.position?.entry_fill_price)} / ${tc?.position?.live_option_premium ? money(tc.position.live_option_premium) : '—'}` : 'No active trade'} />
                     </div>
                   </div>
                 </div>
@@ -1167,6 +1465,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                   <Guard label="Data Source" value="Angel One SmartAPI live feeds & live ticks" />
                   <Guard label="High Invalidation Guardrail" value="If live tick exceeds C1_HIGH at any point during Candle 2 formation, setup is permanently invalidated" />
                   <Guard label="Stop Loss Guardrail" value="Stop loss is strictly C2_LOW on the underlying index chart. No percentage SL, no indicators." />
+                  <Guard label="Profit Target Guardrail" value="Profit target is strictly (C2_HIGH - C2_LOW) * 80% on the underlying index chart (dynamic for every setup)." />
                   <Guard label="Fail-Closed Architecture" value="Feed disconnects, missing candles or emergency stop immediately invalidate setup." />
                 </div>
               </section>
@@ -1184,7 +1483,48 @@ function Metric({ label, value, detail, positive }: { label: string; value: stri
 function Guard({ label, value }: { label: string; value: string }) { return <div className="guard-row"><span>{label}</span><strong>{value}</strong></div> }
 function Field({ label, value, onChange, placeholder, type = 'number', required = false }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; type?: string; required?: boolean }) { return <label className="field"><span>{label}</span><input type={type} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} required={required} min={type === 'number' ? '0' : undefined} step={type === 'number' ? 'any' : undefined} /></label> }
 function Status({ value }: { value: string }) { return <span className={`status-badge ${value.toLowerCase()}`}>{value.replace('_', ' ')}</span> }
-function OrdersTable({ rows, broker = 'ANGEL_ONE', expanded = false }: { rows: Order[]; broker?: string; expanded?: boolean }) { return rows.length ? <div className="table-wrap"><table><thead><tr><th>Instrument</th><th>Broker</th><th>Side</th><th>Qty</th><th>Fill / request</th><th>Price</th><th>Status</th>{expanded && <th>Created</th>}</tr></thead><tbody>{rows.map((r) => <tr key={r.order_id}><td className="mono">{r.instrument_identifier}</td><td><span className="tag lime">{broker.replace('_', ' ')}</span></td><td><span className={`side ${r.side.toLowerCase()}`}>{r.side}</span></td><td>{r.requested_quantity}</td><td>{r.filled_quantity} / {r.requested_quantity}</td><td>{money(r.average_fill_price ?? r.reference_price)}</td><td><Status value={r.status} /></td>{expanded && <td>{dateTime(r.created_at)}</td>}</tr>)}</tbody></table></div> : <Empty title="No paper orders" detail="Orders are recorded after an explicit paper execution request." /> }
+function OrdersTable({ rows, broker = 'ANGEL_ONE', expanded = false }: { rows: Order[]; broker?: string; expanded?: boolean }) {
+  return rows.length ? (
+    <div className="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Order ID</th>
+            <th>Instrument</th>
+            <th>Route</th>
+            <th>Type</th>
+            <th>Side</th>
+            <th>Qty</th>
+            <th>Fill Price</th>
+            <th>Status</th>
+            {expanded && <th>Trigger NIFTY</th>}
+            {expanded && <th>Charges</th>}
+            <th>Created</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.order_id}>
+              <td className="mono" style={{ fontSize: '10px', color: '#748196' }}>{r.order_id.length > 20 ? `${r.order_id.slice(0, 16)}...` : r.order_id}</td>
+              <td className="mono" style={{ fontWeight: 600 }}>{r.instrument_identifier}</td>
+              <td><span className="tag lime" style={{ fontSize: '9px' }}>{broker.replace('_', ' ')}</span></td>
+              <td><span className="tag" style={{ fontSize: '9px' }}>{r.order_type ?? 'MARKET'}</span></td>
+              <td><span className={`side ${r.side.toLowerCase()}`}>{r.side}</span></td>
+              <td>{r.filled_quantity > 0 ? `${r.filled_quantity} / ${r.requested_quantity}` : r.requested_quantity}</td>
+              <td style={{ fontWeight: 600, color: '#bed58b' }}>{money(r.average_fill_price ?? r.reference_price)}</td>
+              <td><Status value={r.status} /></td>
+              {expanded && <td>{r.trigger_price ? `₹${r.trigger_price}` : '—'}</td>}
+              {expanded && <td>{money(r.charges ?? '0.00')}</td>}
+              <td style={{ fontSize: '10px', color: '#748196' }}>{dateTime(r.created_at)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  ) : (
+    <Empty title="No paper orders" detail="Orders are recorded after an explicit paper execution request." />
+  )
+}
 function Empty({ title, detail }: { title: string; detail: string }) { return <div className="empty-state"><strong>{title}</strong><span>{detail}</span></div> }
 function Chart({ candles, patterns, large = false }: { candles: Candle[]; patterns: Array<{ event_id: string; lower_low_at: string; lower_low_price: string; lower_high_at: string; lower_high_price: string }>; large?: boolean }) {
   if (!candles.length) return <div className={`chart-empty ${large ? 'large' : ''}`}><span className="empty-chart-icon">⌁</span><strong>No candle data available</strong><span>Select a contract and import or explicitly start a market data source.</span></div>

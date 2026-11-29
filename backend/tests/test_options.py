@@ -119,3 +119,16 @@ def test_selection_rejects_non_atm_and_unknown_contracts() -> None:
                 select_contract(session, snapshot_id, "NOT-IN-MASTER")
     finally:
         engine.dispose()
+
+
+def test_get_nifty_market_expiries() -> None:
+    from app.options.service import get_nifty_market_expiries
+    expiries = get_nifty_market_expiries(underlying="NIFTY", count=8)
+    assert len(expiries) == 8
+    # All must be Thursdays (weekday() == 3)
+    for exp in expiries:
+        assert exp["date"].weekday() == 3
+        assert exp["underlying"] == "NIFTY"
+        assert exp["type"] in ("WEEKLY", "MONTHLY")
+        assert exp["days_to_expiry"] >= 0
+    assert expiries[0]["is_current"] is True

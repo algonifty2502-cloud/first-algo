@@ -63,6 +63,9 @@ def persist_strategy_setup(db: Session, setup: ThreeCandleSetup) -> StrategySetu
     # C3 / Levels
     record.entry_trigger_level = setup.entry_trigger_level
     record.stop_loss_level = setup.stop_loss_level
+    record.c2_range = setup.c2_range
+    record.target_points = setup.target_points
+    record.target_level = setup.target_level
     record.c3_timestamp = setup.c3_timestamp
     record.c3_breakout_triggered = setup.c3_breakout_triggered
 
@@ -140,6 +143,9 @@ def recover_active_strategy_engine(db: Session, instrument_id: str = "NIFTY") ->
             c2_high_breached=record.c2_high_breached,
             entry_trigger_level=record.entry_trigger_level,
             stop_loss_level=record.stop_loss_level,
+            c2_range=record.c2_range,
+            target_points=record.target_points,
+            target_level=record.target_level,
             c3_timestamp=record.c3_timestamp,
             c3_breakout_triggered=record.c3_breakout_triggered,
             selected_contract_id=record.selected_contract_id,

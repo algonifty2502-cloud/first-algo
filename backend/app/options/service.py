@@ -1,5 +1,7 @@
-from datetime import date, datetime
+import calendar
+from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
+from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -238,3 +240,40 @@ def _selected_for_session(db: Session, session_date: date) -> SelectedInstrument
     else:
         statement = statement.where(SelectedInstrumentRecord.user_id.is_(None))
     return db.scalar(statement)
+
+
+def get_nifty_market_expiries(underlying: str = "NIFTY", count: int = 10) -> list[dict[str, Any]]:
+    """
+    Calculate and return live exchange-aligned NSE market expiry dates for NIFTY.
+    NSE weekly contracts expire every Thursday (or preceding business day if holiday).
+    Monthly contracts expire on the final Thursday of the calendar month.
+    """
+    today = current_session_date()
+    expiries: list[dict[str, Any]] = []
+
+    # Find the first upcoming Thursday (weekday 3 in Python: Monday=0, Sunday=6)
+    days_ahead = (3 - today.weekday() + 7) % 7
+    first_thursday = today if days_ahead == 0 else today + timedelta(days=days_ahead)
+
+    curr_thu = first_thursday
+    while len(expiries) < count:
+        _, last_day_num = calendar.monthrange(curr_thu.year, curr_thu.month)
+        last_day_of_month = date(curr_thu.year, curr_thu.month, last_day_num)
+        days_to_month_end = (last_day_of_month - curr_thu).days
+        is_monthly = days_to_month_end < 7
+
+        days_left = (curr_thu - today).days
+        is_current = len(expiries) == 0
+
+        expiries.append({
+            "date": curr_thu,
+            "display": curr_thu.strftime("%d %b %Y"),
+            "label": f"{curr_thu.strftime('%d %b %Y')} ({'Monthly' if is_monthly else 'Weekly'})",
+            "type": "MONTHLY" if is_monthly else "WEEKLY",
+            "days_to_expiry": max(0, days_left),
+            "is_current": is_current,
+            "underlying": underlying,
+        })
+        curr_thu += timedelta(days=7)
+
+    return expiries

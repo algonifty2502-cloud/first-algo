@@ -11,6 +11,11 @@ class PaperOrderRequest(BaseModel):
     side: Literal["BUY", "SELL"]
     quantity: int = Field(gt=0)
     reference_price: Decimal = Field(gt=0, max_digits=14, decimal_places=4)
+    order_type: str = "MARKET"
+    trigger_price: Decimal | None = None
+    strategy_id: str | None = "THREE_CANDLE"
+    broker_reference: str | None = "PAPER_MODE"
+    exit_reason: str | None = None
 
 
 class PaperFillRequest(BaseModel):
@@ -32,6 +37,12 @@ class PaperOrder(BaseModel):
     reference_price: Decimal
     status: Literal["PENDING", "PARTIALLY_FILLED", "FILLED", "CANCELLED", "REJECTED"]
     rejection_reason: str | None
+    order_type: str = "MARKET"
+    trigger_price: Decimal | None = None
+    strategy_id: str | None = "THREE_CANDLE"
+    broker_reference: str | None = "PAPER_MODE"
+    charges: Decimal = Decimal("0")
+    exit_reason: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -60,8 +71,15 @@ class PaperTrade(BaseModel):
     average_entry_price: Decimal
     average_exit_price: Decimal | None
     gross_realized_pnl: Decimal
+    brokerage: Decimal = Decimal("0")
+    stt: Decimal = Decimal("0")
+    exchange_txn_charges: Decimal = Decimal("0")
+    gst: Decimal = Decimal("0")
+    stamp_duty: Decimal = Decimal("0")
+    sebi_charges: Decimal = Decimal("0")
     transaction_costs: Decimal
     net_realized_pnl: Decimal
+    exit_reason: str | None = None
     status: Literal["OPEN", "CLOSED"]
     opened_at: datetime
     closed_at: datetime | None

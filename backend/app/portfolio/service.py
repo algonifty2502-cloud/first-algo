@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import datetime, time, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
@@ -13,6 +14,67 @@ from app.portfolio.schemas import PortfolioAccount, PortfolioAccountUpdate, Port
 
 MARKET_TZ = ZoneInfo("Asia/Kolkata")
 CENT = Decimal("0.01")
+
+
+@dataclass
+class FnoChargesBreakdown:
+    brokerage: Decimal
+    stt: Decimal
+    exchange_txn: Decimal
+    sebi_charges: Decimal
+    stamp_duty: Decimal
+    gst: Decimal
+    total_charges: Decimal
+
+
+def calculate_fno_charges(
+    side: str,
+    quantity: int,
+    price: Decimal,
+    brokerage_flat: Decimal = Decimal("20.00"),
+    custom_cost_pct: Decimal | None = None,
+) -> FnoChargesBreakdown:
+    """
+    Calculate statutory Indian F&O (Options) charges for NIFTY CE/PE orders.
+    Charges include:
+      1. Brokerage: ₹20 flat per executed order
+      2. STT (Securities Transaction Tax): 0.1% on SELL turnover
+      3. Exchange Txn Charges (NSE): 0.05% on turnover
+      4. SEBI Turnover Charges: ₹10/crore (0.0001%)
+      5. Stamp Duty: 0.003% on BUY turnover
+      6. GST: 18% on (Brokerage + Txn Charges + SEBI)
+    """
+    turnover = price * quantity
+    if custom_cost_pct is not None:
+        turnover_cost = (turnover * (custom_cost_pct / Decimal("100"))).quantize(CENT, rounding=ROUND_HALF_UP)
+        return FnoChargesBreakdown(
+            brokerage=brokerage_flat,
+            stt=Decimal("0.00"),
+            exchange_txn=turnover_cost,
+            sebi_charges=Decimal("0.00"),
+            stamp_duty=Decimal("0.00"),
+            gst=Decimal("0.00"),
+            total_charges=(brokerage_flat + turnover_cost).quantize(CENT, rounding=ROUND_HALF_UP),
+        )
+
+    # Standard Statutory Indian Options Rates
+    brokerage = brokerage_flat
+    stt = (turnover * Decimal("0.001")).quantize(CENT, rounding=ROUND_HALF_UP) if side.upper() == "SELL" else Decimal("0.00")
+    exchange_txn = (turnover * Decimal("0.0005")).quantize(CENT, rounding=ROUND_HALF_UP)
+    sebi_charges = (turnover * Decimal("0.000001")).quantize(CENT, rounding=ROUND_HALF_UP)
+    stamp_duty = (turnover * Decimal("0.00003")).quantize(CENT, rounding=ROUND_HALF_UP) if side.upper() == "BUY" else Decimal("0.00")
+    gst = ((brokerage + exchange_txn + sebi_charges) * Decimal("0.18")).quantize(CENT, rounding=ROUND_HALF_UP)
+
+    total = (brokerage + stt + exchange_txn + sebi_charges + stamp_duty + gst).quantize(CENT, rounding=ROUND_HALF_UP)
+    return FnoChargesBreakdown(
+        brokerage=brokerage,
+        stt=stt,
+        exchange_txn=exchange_txn,
+        sebi_charges=sebi_charges,
+        stamp_duty=stamp_duty,
+        gst=gst,
+        total_charges=total,
+    )
 
 
 def get_portfolio_account(db: Session) -> PortfolioAccount:
@@ -47,14 +109,78 @@ def update_portfolio_account(db: Session, settings: PortfolioAccountUpdate) -> P
 
 def estimate_fill_cost(db: Session, order: PaperOrderRecord, quantity: int, price: Decimal) -> Decimal:
     account = _account_record(db)
-    if account is None:
-        return Decimal("0")
-    fixed_brokerage = account.brokerage_per_order or Decimal("0")
+    fixed_brokerage = Decimal("20.00")
+    cost_pct = None
+    if account is not None:
+        if account.brokerage_per_order is not None:
+            fixed_brokerage = account.brokerage_per_order
+        cost_pct = account.transaction_cost_pct
+    
     if order.filled_quantity > 0:
-        fixed_brokerage = Decimal("0")
-    rate = account.transaction_cost_pct or Decimal("0")
-    turnover_cost = price * quantity * rate / 100
-    return (fixed_brokerage + turnover_cost).quantize(CENT, rounding=ROUND_HALF_UP)
+        fixed_brokerage = Decimal("0.00")
+
+    breakdown = calculate_fno_charges(order.side, quantity, price, brokerage_flat=fixed_brokerage, custom_cost_pct=cost_pct)
+    return breakdown.total_charges
+
+
+def reset_virtual_capital(db: Session, starting_capital: Decimal = Decimal("100000.00")) -> PortfolioSummary:
+    """
+    Cancel pending paper orders, close open positions and trades,
+    and reset portfolio starting capital to specified amount.
+    Requires explicit user confirmation.
+    """
+    # 1. Cancel pending paper orders
+    pending = list(db.scalars(
+        select(PaperOrderRecord).where(PaperOrderRecord.status.in_(("PENDING", "PARTIALLY_FILLED")))
+    ))
+    for o in pending:
+        o.status = "CANCELLED"
+        o.rejection_reason = "Cancelled due to virtual capital reset"
+
+    # 2. Close open positions
+    now = datetime.now(timezone.utc)
+    open_positions = list(db.scalars(
+        select(PaperPositionRecord).where(PaperPositionRecord.status == "OPEN")
+    ))
+    for pos in open_positions:
+        pos.status = "CLOSED"
+        pos.closed_at = now
+
+    # 3. Close open trades
+    open_trades = list(db.scalars(
+        select(PaperTradeRecord).where(PaperTradeRecord.status == "OPEN")
+    ))
+    for tr in open_trades:
+        tr.status = "CLOSED"
+        tr.closed_at = now
+
+    # 4. Update portfolio account record
+    record = _account_record(db)
+    if record is None:
+        record = PortfolioAccountRecord(total_capital=starting_capital)
+        db.add(record)
+    else:
+        record.total_capital = starting_capital
+
+    # 5. Reset strategy active state
+    try:
+        from app.strategy.three_candle_engine import three_candle_engine, ThreeCandleState
+        if three_candle_engine.setup.has_active_position:
+            three_candle_engine.setup.has_active_position = False
+            three_candle_engine.setup.state = ThreeCandleState.IDLE
+            three_candle_engine.setup.status_message = "Strategy reset due to virtual capital reset"
+    except Exception:
+        pass
+
+    record_event(
+        db,
+        category="portfolio",
+        event="virtual_capital_reset",
+        message=f"Paper trading virtual capital reset to ₹{starting_capital:,.2f}",
+        details={"starting_capital": str(starting_capital)},
+    )
+    db.commit()
+    return portfolio_summary(db)
 
 
 def _account_record(db: Session) -> PortfolioAccountRecord | None:
@@ -74,15 +200,18 @@ def portfolio_summary(db: Session) -> PortfolioSummary:
         PaperOrderRecord.side == "BUY",
         PaperOrderRecord.status.in_(("PENDING", "PARTIALLY_FILLED")),
     )))
-    used_capital = sum(
-        (position.average_entry_price * position.quantity for position in positions),
-        Decimal("0"),
-    ) + sum(
+    reserved_funds = sum(
         ((order.requested_quantity - order.filled_quantity) * order.reference_price for order in pending_buy_orders),
         Decimal("0"),
-    )
+    ).quantize(CENT, rounding=ROUND_HALF_UP)
+    position_funds = sum(
+        (position.average_entry_price * position.quantity for position in positions),
+        Decimal("0"),
+    ).quantize(CENT, rounding=ROUND_HALF_UP)
+    used_capital = (position_funds + reserved_funds).quantize(CENT, rounding=ROUND_HALF_UP)
+
     available_capital = (
-        max(Decimal("0"), account.total_capital - used_capital)
+        max(Decimal("0"), account.total_capital - used_capital).quantize(CENT, rounding=ROUND_HALF_UP)
         if account.total_capital is not None else None
     )
 
@@ -121,11 +250,16 @@ def portfolio_summary(db: Session) -> PortfolioSummary:
             unrealized = (mark_price - position.average_entry_price) * position.quantity
             daily_unrealized = unrealized
     daily_pnl = daily_realized + (daily_unrealized or Decimal("0"))
+    current_equity = (
+        ((account.total_capital or Decimal("0")) + total_net + (unrealized or Decimal("0"))).quantize(CENT, rounding=ROUND_HALF_UP)
+    )
 
     return PortfolioSummary(
         total_capital=account.total_capital,
         available_capital=available_capital,
-        used_capital=used_capital.quantize(CENT, rounding=ROUND_HALF_UP),
+        used_capital=used_capital,
+        reserved_funds=reserved_funds,
+        current_equity=current_equity,
         open_positions=positions,
         closed_positions=closed_positions,
         realized_gross_pnl=total_gross,
@@ -139,6 +273,7 @@ def portfolio_summary(db: Session) -> PortfolioSummary:
         break_even_trades=break_even,
         win_rate_pct=win_rate,
         brokerage_and_cost_estimate=total_costs,
+        total_charges=total_costs,
         cost_estimate_configured=account.cost_estimate_configured,
         latest_mark_price=mark_price,
         latest_mark_at=mark_at,

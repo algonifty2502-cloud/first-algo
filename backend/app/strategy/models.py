@@ -88,6 +88,9 @@ class StrategySetupRecord(TenantScopedMixin, Base):
     # Candle 3 / Strategy Levels
     entry_trigger_level: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)  # C2_HIGH
     stop_loss_level: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)      # C2_LOW
+    c2_range: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)             # C2_HIGH - C2_LOW
+    target_points: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)        # (C2_HIGH - C2_LOW) * 80%
+    target_level: Mapped[Decimal | None] = mapped_column(Numeric(14, 4), nullable=True)         # C2_HIGH + target_points
     c3_timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     c3_breakout_triggered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 

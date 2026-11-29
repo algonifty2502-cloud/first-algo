@@ -23,6 +23,10 @@ Rules:
    - STOP_LOSS_LEVEL = C2_LOW (low of setup green candle).
    - Monitored intrabar using live ticks: LIVE_PRICE < C2_LOW.
    - Immediate market exit on trigger.
+6. Profit Target:
+   - TARGET = (C2_HIGH - C2_LOW) * 80% above breakout level.
+   - Monitored intrabar using live ticks: LIVE_PRICE >= TARGET_LEVEL.
+   - Dynamic per setup: strictly calculated from Candle 2's range.
 """
 from __future__ import annotations
 
@@ -49,6 +53,7 @@ class ThreeCandleState(StrEnum):
     ORDER_PENDING = "ORDER_PENDING"
     POSITION_OPEN = "POSITION_OPEN"
     STOP_LOSS_TRIGGERED = "STOP_LOSS_TRIGGERED"
+    TARGET_TRIGGERED = "TARGET_TRIGGERED"
     OTHER_EXIT = "OTHER_EXIT"
     EXIT_ORDER_PENDING = "EXIT_ORDER_PENDING"
     POSITION_CLOSED = "POSITION_CLOSED"
@@ -67,7 +72,8 @@ STATUS_MESSAGES = {
     ThreeCandleState.ENTRY_TRIGGERED: "Breakout detected",
     ThreeCandleState.ORDER_PENDING: "Entry order pending",
     ThreeCandleState.POSITION_OPEN: "Position open",
-    ThreeCandleState.STOP_LOSS_TRIGGERED: "Stop loss triggered",
+    ThreeCandleState.STOP_LOSS_TRIGGERED: "Stop loss triggered (C2 Low breached)",
+    ThreeCandleState.TARGET_TRIGGERED: "Profit target reached ((C2_HIGH - C2_LOW) * 80%)",
     ThreeCandleState.OTHER_EXIT: "Exit pending",
     ThreeCandleState.EXIT_ORDER_PENDING: "Exit pending",
     ThreeCandleState.POSITION_CLOSED: "Position closed",
@@ -116,6 +122,9 @@ class ThreeCandleSetup:
     c3_timestamp: Optional[datetime] = None
     entry_trigger_level: Optional[Decimal] = None  # C2_HIGH
     stop_loss_level: Optional[Decimal] = None      # C2_LOW
+    c2_range: Optional[Decimal] = None             # C2_HIGH - C2_LOW
+    target_points: Optional[Decimal] = None        # (C2_HIGH - C2_LOW) * 0.80
+    target_level: Optional[Decimal] = None         # C2_HIGH + target_points
     c3_breakout_triggered: bool = False
 
     # Options & Execution
@@ -223,10 +232,14 @@ class ThreeCandleStrategyEngine:
             s.c2_low_broken = True
             s.entry_trigger_level = candle.high
             s.stop_loss_level = candle.low
+            s.c2_range = candle.high - candle.low
+            s.target_points = (s.c2_range * Decimal("0.80")).quantize(Decimal("0.05"))
+            s.target_level = (candle.high + s.target_points).quantize(Decimal("0.05"))
             s.c3_timestamp = candle.timestamp + timedelta(minutes=5)
             s.state = ThreeCandleState.WAITING_FOR_THIRD_CANDLE_BREAKOUT
             s.status_message = STATUS_MESSAGES[ThreeCandleState.SECOND_GREEN_CANDLE_CLOSE_CONFIRMED]
-            logger.info("Candle 2 confirmed valid green setup. Trigger level: %s, SL: %s", s.entry_trigger_level, s.stop_loss_level)
+            logger.info("Candle 2 confirmed valid green setup. Trigger level: %s, SL (C2_LOW): %s, Target (+80%%): %s (%s)",
+                        s.entry_trigger_level, s.stop_loss_level, s.target_points, s.target_level)
             return s
 
         # State: WAITING_FOR_THIRD_CANDLE_BREAKOUT -> Candle 3 completed
@@ -293,15 +306,19 @@ class ThreeCandleStrategyEngine:
                         logger.info("Breakout detected! Live price %s > C2_HIGH %s", price, s.entry_trigger_level)
 
         # -------------------------------------------------------------
-        # Tick processing during OPEN POSITION (STOP LOSS MONITORING)
+        # Tick processing during OPEN POSITION (STOP LOSS & TARGET MONITORING)
         # -------------------------------------------------------------
         elif s.state == ThreeCandleState.POSITION_OPEN:
-            if s.stop_loss_level is not None:
+            if s.stop_loss_level is not None and price < s.stop_loss_level:
                 # Rule: Strictly falls below C2_LOW -> Immediate Stop Loss Exit
-                if price < s.stop_loss_level:
-                    s.state = ThreeCandleState.STOP_LOSS_TRIGGERED
-                    s.status_message = STATUS_MESSAGES[ThreeCandleState.STOP_LOSS_TRIGGERED]
-                    logger.warning("Stop loss triggered! Underlying price %s < C2_LOW %s", price, s.stop_loss_level)
+                s.state = ThreeCandleState.STOP_LOSS_TRIGGERED
+                s.status_message = STATUS_MESSAGES[ThreeCandleState.STOP_LOSS_TRIGGERED]
+                logger.warning("Stop loss triggered! Underlying price %s < C2_LOW %s", price, s.stop_loss_level)
+            elif s.target_level is not None and price >= s.target_level:
+                # Rule: Reaches or exceeds Profit Target ((C2_HIGH - C2_LOW) * 80%) -> Immediate Target Exit
+                s.state = ThreeCandleState.TARGET_TRIGGERED
+                s.status_message = STATUS_MESSAGES[ThreeCandleState.TARGET_TRIGGERED]
+                logger.info("Profit target triggered! Underlying price %s >= Target %s (+%s pts)", price, s.target_level, s.target_points)
 
         return s
 
@@ -315,8 +332,8 @@ class ThreeCandleStrategyEngine:
         self.setup.has_active_position = True
         self.setup.state = ThreeCandleState.POSITION_OPEN
         self.setup.status_message = STATUS_MESSAGES[ThreeCandleState.POSITION_OPEN]
-        logger.info("Position opened for %s. Option fill price: %s, Qty: %s, SL: %s",
-                    self.setup.selected_contract_id, fill_price, quantity, self.setup.stop_loss_level)
+        logger.info("Position opened for %s. Option fill price: %s, Qty: %s, SL: %s, Target: %s",
+                    self.setup.selected_contract_id, fill_price, quantity, self.setup.stop_loss_level, self.setup.target_level)
 
     def record_exit_order_submitted(self, exit_order_id: str) -> None:
         self.setup.exit_order_id = exit_order_id
@@ -405,9 +422,12 @@ class ThreeCandleStrategyEngine:
             "selected_ce_contract": s.selected_contract_id,
             "actual_entry_avg_fill": str(s.option_entry_avg_price) if s.option_entry_avg_price else None,
             "strategy_stop_loss_level": str(s.stop_loss_level) if s.stop_loss_level else None,
+            "strategy_target_level": str(s.target_level) if s.target_level else None,
+            "strategy_target_points": str(s.target_points) if s.target_points else None,
+            "target_formula": "(C2_HIGH - C2_LOW) * 80%",
             "live_option_premium": str(s.option_live_premium) if s.option_live_premium else None,
             "current_pnl": pnl,
-            "exit_status": s.status_message if s.state in (ThreeCandleState.STOP_LOSS_TRIGGERED, ThreeCandleState.EXIT_ORDER_PENDING, ThreeCandleState.POSITION_CLOSED) else None,
+            "exit_status": s.status_message if s.state in (ThreeCandleState.STOP_LOSS_TRIGGERED, ThreeCandleState.TARGET_TRIGGERED, ThreeCandleState.EXIT_ORDER_PENDING, ThreeCandleState.POSITION_CLOSED) else None,
         }
 
         return {
@@ -424,5 +444,13 @@ class ThreeCandleStrategyEngine:
                 "c1_low": str(s.c1.low) if s.c1 else None,
                 "c2_high_trigger": str(s.entry_trigger_level) if s.entry_trigger_level else None,
                 "c2_low_sl": str(s.stop_loss_level) if s.stop_loss_level else None,
+                "c2_range": str(s.c2_range) if s.c2_range else None,
+                "target_points": str(s.target_points) if s.target_points else None,
+                "target_level": str(s.target_level) if s.target_level else None,
+                "target_formula": "(C2_HIGH - C2_LOW) * 80%",
             },
         }
+
+
+# Global singleton engine instance shared across strategy, market data, and execution
+three_candle_engine = ThreeCandleStrategyEngine(instrument_id="NIFTY")

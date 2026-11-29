@@ -12,6 +12,11 @@ class PortfolioAccountUpdate(BaseModel):
     transaction_cost_pct: Decimal | None = Field(default=None, ge=0, max_digits=6, decimal_places=4)
 
 
+class ResetCapitalRequest(BaseModel):
+    confirm: bool = Field(..., description="Must be true to confirm reset")
+    starting_capital: Decimal = Field(default=Decimal("100000.00"), gt=0, max_digits=16, decimal_places=2)
+
+
 class PortfolioAccount(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -25,6 +30,8 @@ class PortfolioSummary(BaseModel):
     total_capital: Decimal | None
     available_capital: Decimal | None
     used_capital: Decimal
+    reserved_funds: Decimal = Decimal("0")
+    current_equity: Decimal = Decimal("0")
     open_positions: list[PaperPosition]
     closed_positions: int
     realized_gross_pnl: Decimal
@@ -38,6 +45,7 @@ class PortfolioSummary(BaseModel):
     break_even_trades: int
     win_rate_pct: Decimal | None
     brokerage_and_cost_estimate: Decimal
+    total_charges: Decimal = Decimal("0")
     cost_estimate_configured: bool
     latest_mark_price: Decimal | None
     latest_mark_at: datetime | None

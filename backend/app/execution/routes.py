@@ -20,6 +20,7 @@ from app.execution.service import (
     PaperExecutionError,
     apply_paper_fill,
     cancel_paper_order,
+    exit_paper_position,
     monitor_position,
     place_paper_order,
     reject_paper_order,
@@ -92,6 +93,17 @@ def current_position(db: Session = Depends(get_db)) -> PaperPositionRecord:
     if position is None:
         raise HTTPException(status_code=404, detail="no open paper position")
     return position
+
+
+@router.post("/positions/exit", response_model=PaperOrder)
+def exit_active_position(
+    exit_reason: str = "MANUAL_EXIT",
+    db: Session = Depends(get_db),
+) -> PaperOrderRecord:
+    try:
+        return exit_paper_position(db, exit_reason=exit_reason)
+    except PaperExecutionError as exc:
+        raise _execution_http_error(exc) from exc
 
 
 @router.post("/positions/{instrument_identifier}/monitor", response_model=PositionMonitorResult)

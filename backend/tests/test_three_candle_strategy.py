@@ -311,3 +311,44 @@ def test_11_backend_restart_recovery(db_session: Session):
     assert recovered_engine.setup.c1.high == Decimal("24520")
     assert recovered_engine.setup.c2.low == Decimal("24430")
     assert recovered_engine.setup.selected_contract_id == "NIFTY26DEC24500CE"
+    assert recovered_engine.setup.c2_range == Decimal("80")  # 24510 - 24430
+    assert recovered_engine.setup.target_points == Decimal("64.00")  # 80 * 0.80
+    assert recovered_engine.setup.target_level == Decimal("24574.00")  # 24510 + 64
+
+
+def test_12_dynamic_target_and_sl_calculation():
+    """TEST 12: SL is strictly C2 Low, Target is dynamically (C2_HIGH - C2_LOW) * 80%."""
+    engine = ThreeCandleStrategyEngine(instrument_id="NIFTY")
+    t0 = datetime(2026, 11, 28, 9, 15, tzinfo=timezone.utc)
+
+    # C1: Bearish candle (H: 25000, L: 24900, O: 24980, C: 24920)
+    c1 = CandleData(open=Decimal("24980"), high=Decimal("25000"), low=Decimal("24900"), close=Decimal("24920"), timestamp=t0)
+    engine.process_candle(c1)
+
+    t1 = t0 + timedelta(minutes=5)
+    # C2: Breaks C1 Low (24880 < 24900), Never breaks C1 High (24960 <= 25000), Closes green (24950 > 24890)
+    # C2 High: 24960, C2 Low: 24880 => Range = 80 pts
+    # Target points: 80 * 0.80 = 64 pts
+    # Target level: 24960 + 64 = 25024
+    c2 = CandleData(open=Decimal("24890"), high=Decimal("24960"), low=Decimal("24880"), close=Decimal("24950"), timestamp=t1)
+    engine.process_candle(c2)
+
+    assert engine.setup.state == ThreeCandleState.WAITING_FOR_THIRD_CANDLE_BREAKOUT
+    assert engine.setup.stop_loss_level == Decimal("24880")  # C2 Low
+    assert engine.setup.c2_range == Decimal("80")
+    assert engine.setup.target_points == Decimal("64.00")
+    assert engine.setup.target_level == Decimal("25024.00")
+
+    # Intrabar breakout above C2 High (24960)
+    t2 = t1 + timedelta(minutes=5)
+    engine.process_tick(Decimal("24960.50"), t2 + timedelta(seconds=10))
+    assert engine.setup.state == ThreeCandleState.ENTRY_TRIGGERED
+
+    # Entry filled -> Position Open
+    engine.record_entry_fill(fill_price=Decimal("150.00"), quantity=25)
+    assert engine.setup.state == ThreeCandleState.POSITION_OPEN
+
+    # Live tick reaches target level (25024)
+    engine.process_tick(Decimal("25024.50"), t2 + timedelta(minutes=2))
+    assert engine.setup.state == ThreeCandleState.TARGET_TRIGGERED
+    assert "80%" in engine.setup.status_message

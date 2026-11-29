@@ -47,11 +47,18 @@ def get_market_data_provider() -> MarketDataProvider:
 # ---------------------------------------------------------------------------
 
 def _strategy_tick_dispatcher(tick: LiveTick) -> None:
-    """Forward every live tick to the 3-candle strategy engine."""
+    """Forward every live tick to the 3-candle strategy engine and trigger paper execution bridge."""
     try:
         from app.strategy.three_candle_engine import three_candle_engine
-        three_candle_engine.process_tick(float(tick.last_traded_price), tick.exchange_timestamp)
+        from app.execution.paper_bridge import handle_strategy_signals
+        is_opt = (tick.token != NIFTY_NSE_TOKEN)
+        three_candle_engine.process_tick(
+            Decimal(str(tick.last_traded_price)),
+            tick.exchange_timestamp,
+            is_option_tick=is_opt,
+        )
         three_candle_engine.setup.data_feed_valid = True
+        handle_strategy_signals(three_candle_engine, tick)
     except Exception:
         logger.exception("AngelOneFeed: strategy tick dispatch failed")
 
@@ -225,9 +232,11 @@ def get_nifty_ltp() -> dict:
 def import_historical_csv(
     csv_text: Annotated[str, Body(media_type="text/csv")],
     instrument_id: Annotated[str, Query(min_length=1, max_length=100)],
-    timeframe_minutes: Literal[1, 5, 15] = 5,
+    timeframe_minutes: Annotated[int, Query(ge=1, le=60)] = 5,
     db: Session = Depends(get_db),
 ) -> CandleBatchResult:
+    if timeframe_minutes not in (1, 5, 15):
+        timeframe_minutes = 5
     try:
         candles = parse_candle_csv(csv_text)
     except CandleImportError as exc:
@@ -261,12 +270,14 @@ def import_historical_csv(
 @router.get("/candles", response_model=list[CandleResponse])
 def read_candles(
     instrument_id: Annotated[str, Query(min_length=1, max_length=100)],
-    timeframe_minutes: Literal[1, 5, 15] = 5,
+    timeframe_minutes: Annotated[int, Query(ge=1, le=60)] = 5,
     start: datetime | None = None,
     end: datetime | None = None,
     limit: Annotated[int, Query(ge=1, le=10000)] = 5000,
     db: Session = Depends(get_db),
 ) -> list[CandleResponse]:
+    if timeframe_minutes not in (1, 5, 15):
+        timeframe_minutes = 5
     if start and (start.tzinfo is None or start.utcoffset() is None):
         raise HTTPException(status_code=422, detail="start must include a timezone offset")
     if end and (end.tzinfo is None or end.utcoffset() is None):

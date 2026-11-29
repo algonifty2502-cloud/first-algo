@@ -63,6 +63,9 @@ class MultiBrokerRegistry:
     def live_trading_enabled(self) -> bool:
         return self._live_trading_enabled
 
+    def is_live_trading_enabled(self) -> bool:
+        return self._live_trading_enabled
+
     def get_adapter(self, broker_type: BrokerType) -> BrokerAdapter:
         adapter = self._adapters.get(broker_type)
         if not adapter:

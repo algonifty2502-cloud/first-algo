@@ -14,8 +14,9 @@ from app.execution.models import (
     PaperTradeRecord,
 )
 from app.execution.schemas import PaperFillRequest, PaperOrderRequest, PositionMonitorResult
+from app.market_data.models import CandleRecord
 from app.options.service import get_selected_contract
-from app.portfolio.service import estimate_fill_cost
+from app.portfolio.service import calculate_fno_charges, estimate_fill_cost
 from app.risk.engine import calculate_fill_brackets, daily_loss_limit_hit, exit_reason, square_off_due
 from app.risk.service import read_risk_settings
 
@@ -50,12 +51,17 @@ def place_paper_order(db: Session, request: PaperOrderRequest) -> PaperOrderReco
         return existing
 
     order = PaperOrderRecord(
-        order_id=str(uuid4()),
+        order_id=f"PAPER-ORD-{uuid4().hex[:16].upper()}",
         client_order_id=request.client_order_id,
         instrument_identifier=request.instrument_identifier,
         side=request.side,
         requested_quantity=request.quantity,
         reference_price=request.reference_price,
+        order_type=request.order_type or "MARKET",
+        trigger_price=request.trigger_price,
+        strategy_id=request.strategy_id or "THREE_CANDLE",
+        broker_reference=request.broker_reference or "PAPER_MODE",
+        exit_reason=request.exit_reason,
         status="PENDING",
     )
     db.add(order)
@@ -148,8 +154,19 @@ def apply_paper_fill(db: Session, order_id: str, fill: PaperFillRequest) -> Pape
     else:
         trade = _apply_sell_fill(db, order, fill)
     estimated_cost = estimate_fill_cost(db, order, fill.quantity, fill.price)
+    charges_breakdown = calculate_fno_charges(order.side, fill.quantity, fill.price)
+    trade.brokerage += charges_breakdown.brokerage
+    trade.stt += charges_breakdown.stt
+    trade.exchange_txn_charges += charges_breakdown.exchange_txn
+    trade.gst += charges_breakdown.gst
+    trade.stamp_duty += charges_breakdown.stamp_duty
+    trade.sebi_charges += charges_breakdown.sebi_charges
     trade.transaction_costs += estimated_cost
     trade.net_realized_pnl = trade.gross_realized_pnl - trade.transaction_costs
+    if order.exit_reason and not trade.exit_reason:
+        trade.exit_reason = order.exit_reason
+
+    order.charges = (order.charges + estimated_cost).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
 
     previous_filled = order.filled_quantity
     next_filled = previous_filled + fill.quantity
@@ -360,3 +377,74 @@ def monitor_position(
         pending_exit_order=order,
         status="exit_pending",
     )
+
+
+def exit_paper_position(
+    db: Session,
+    exit_reason: str = "MANUAL_EXIT",
+    custom_exit_price: Decimal | None = None,
+) -> PaperOrderRecord:
+    """
+    Immediately close the active paper position with a simulated paper SELL market order.
+    Strictly isolated: NEVER calls real broker endpoints.
+    """
+    position = db.scalar(
+        select(PaperPositionRecord)
+        .where(PaperPositionRecord.status == "OPEN")
+        .with_for_update()
+    )
+    if position is None:
+        raise PaperExecutionError("No active paper position to close")
+
+    exit_price = custom_exit_price
+    if exit_price is None:
+        try:
+            from app.strategy.three_candle_engine import three_candle_engine
+            if three_candle_engine.setup.option_live_premium and three_candle_engine.setup.option_live_premium > 0:
+                exit_price = Decimal(str(three_candle_engine.setup.option_live_premium))
+        except Exception:
+            pass
+
+    if exit_price is None:
+        mark = db.scalar(
+            select(CandleRecord)
+            .where(
+                CandleRecord.instrument_id == position.instrument_identifier,
+                CandleRecord.timeframe_minutes == 1,
+            )
+            .order_by(CandleRecord.timestamp.desc())
+            .limit(1)
+        )
+        if mark:
+            exit_price = Decimal(mark.close)
+        else:
+            exit_price = position.average_entry_price
+
+    client_order_id = f"MANUAL-EXIT-{position.id}-{int(datetime.now().timestamp())}"
+    order_req = PaperOrderRequest(
+        client_order_id=client_order_id,
+        instrument_identifier=position.instrument_identifier,
+        side="SELL",
+        quantity=position.quantity,
+        reference_price=exit_price,
+        order_type="MARKET",
+        exit_reason=exit_reason,
+    )
+    sell_order = place_paper_order(db, order_req)
+    if sell_order.status in PENDING_STATUSES:
+        fill_req = PaperFillRequest(
+            client_fill_id=f"FILL-{sell_order.order_id}",
+            quantity=position.quantity,
+            price=exit_price,
+        )
+        sell_order = apply_paper_fill(db, sell_order.order_id, fill_req)
+
+    try:
+        from app.strategy.three_candle_engine import three_candle_engine
+        if three_candle_engine.setup.has_active_position:
+            three_candle_engine.record_exit_order_submitted(sell_order.order_id)
+            three_candle_engine.record_exit_fill(exit_price)
+    except Exception:
+        pass
+
+    return sell_order

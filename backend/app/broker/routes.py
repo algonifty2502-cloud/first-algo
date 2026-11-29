@@ -100,6 +100,13 @@ def connect_broker(broker_type: BrokerType, body: BrokerConnectRequest) -> dict[
         result = adapter.authenticate(credentials)
         if not result.success:
             raise HTTPException(status_code=400, detail=result.message)
+        if broker_type == BrokerType.ANGEL_ONE and result.success:
+            try:
+                from app.market_data.routes import start_angel_one_feed_from_broker
+                feed_res = start_angel_one_feed_from_broker()
+                logger.info("Auto-started Angel One feed on connect: %s", feed_res)
+            except Exception as exc:
+                logger.warning("Could not auto-start Angel One feed: %s", exc)
         return result.model_dump()
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Unsupported broker: {broker_type}")

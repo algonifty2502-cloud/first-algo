@@ -49,3 +49,15 @@ class SimulatedMasterResult(BaseModel):
     snapshot_id: str
     contracts: list[OptionContract]
     selected_instrument_identifier: None = None
+
+
+class ExpiryOption(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    date: date
+    display: str
+    label: str
+    type: Literal["WEEKLY", "MONTHLY"]
+    days_to_expiry: int
+    is_current: bool
+    underlying: str = "NIFTY"
