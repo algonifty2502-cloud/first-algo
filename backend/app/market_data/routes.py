@@ -269,13 +269,15 @@ def import_historical_csv(
 
 @router.get("/candles", response_model=list[CandleResponse])
 def read_candles(
-    instrument_id: Annotated[str, Query(min_length=1, max_length=100)],
+    instrument_id: Annotated[str, Query(max_length=160)] = "",
     timeframe_minutes: Annotated[int, Query(ge=1, le=60)] = 5,
     start: datetime | None = None,
     end: datetime | None = None,
     limit: Annotated[int, Query(ge=1, le=10000)] = 5000,
     db: Session = Depends(get_db),
 ) -> list[CandleResponse]:
+    if not instrument_id:
+        return []
     if timeframe_minutes not in (1, 5, 15):
         timeframe_minutes = 5
     if start and (start.tzinfo is None or start.utcoffset() is None):

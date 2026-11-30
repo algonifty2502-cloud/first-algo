@@ -12,6 +12,7 @@ class SimulatedMasterRequest(BaseModel):
     strike_step: Decimal = Field(gt=0, max_digits=8, decimal_places=2)
     lot_size: int = Field(gt=0, le=100000)
     expiry: date
+    option_type: Literal["CE", "PE"] = "CE"
 
 
 class OptionContract(BaseModel):
@@ -21,7 +22,7 @@ class OptionContract(BaseModel):
     instrument_identifier: str
     underlying: Literal["NIFTY"]
     segment: Literal["OPTIONS"]
-    option_type: Literal["CE"]
+    option_type: Literal["CE", "PE"]
     strike_price: Decimal
     expiry: date
     lot_size: int

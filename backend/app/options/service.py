@@ -68,16 +68,17 @@ def build_simulated_master(
     db.flush()
     contract_rows: list[dict] = []
     entry_rows: list[dict] = []
+    opt_type = request.option_type if getattr(request, "option_type", None) in ("CE", "PE") else "CE"
     for offset in (-2, -1, 0, 1, 2):
         strike = atm_strike + request.strike_step * offset
         if strike <= 0:
             continue
-        identifier = f"SIM:NIFTY:{request.expiry:%Y%m%d}:{format(strike.normalize(), 'f')}:CE"
+        identifier = f"SIM:NIFTY:{request.expiry:%Y%m%d}:{format(strike.normalize(), 'f')}:{opt_type}"
         contract_rows.append({
             "instrument_identifier": identifier,
             "underlying": "NIFTY",
             "segment": "OPTIONS",
-            "option_type": "CE",
+            "option_type": opt_type,
             "strike_price": strike,
             "expiry": request.expiry,
             "source": "simulated",

@@ -132,3 +132,26 @@ def test_get_nifty_market_expiries() -> None:
         assert exp["type"] in ("WEEKLY", "MONTHLY")
         assert exp["days_to_expiry"] >= 0
     assert expiries[0]["is_current"] is True
+
+
+def test_simulated_master_generates_pe_contracts() -> None:
+    engine = create_engine("sqlite+pysqlite://")
+    Base.metadata.create_all(engine)
+    try:
+        with Session(engine) as session:
+            snapshot_id, contracts, snapshot, entries = build_simulated_master(
+                session,
+                SimulatedMasterRequest(
+                    reference_spot=Decimal("24500"),
+                    strike_step=Decimal("50"),
+                    lot_size=65,
+                    expiry=date(2099, 1, 29),
+                    option_type="PE",
+                ),
+            )
+            assert len(contracts) == 5
+            assert all(c.option_type == "PE" for c in contracts)
+            assert all(c.instrument_identifier.endswith(":PE") for c in contracts)
+    finally:
+        engine.dispose()
+

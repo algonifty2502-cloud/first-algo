@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from typing import Annotated
 from uuid import uuid4
+import time
 
 import jwt
 from argon2 import PasswordHasher, Type
@@ -190,6 +191,9 @@ def _session_pair(db: Session, user: UserRecord) -> tuple[str, str]:
     return access, refresh
 
 
+_AUTH_USER_CACHE: dict[str, tuple[float, UserRecord]] = {}
+
+
 async def require_authenticated_user(request: Request, db: Session = Depends(get_db)) -> UserRecord:
     token = request.cookies.get("nifty_access")
     if not token:
@@ -198,10 +202,21 @@ async def require_authenticated_user(request: Request, db: Session = Depends(get
     if not token:
         raise HTTPException(status_code=401, detail="Authentication required")
     claims = _decode(token, "access")
+    cache_key = f"{claims.get('sid')}:{claims.get('sub')}"
+    now_ts = time.time()
+    cached = _AUTH_USER_CACHE.get(cache_key)
+    if cached and (now_ts - cached[0]) < 30.0:
+        user = cached[1]
+        request.state.user_id = user.id
+        db.info["user_id"] = user.id
+        return user
+
     session_row = db.get(AuthSessionRecord, claims["sid"])
     user = db.get(UserRecord, claims["sub"])
     if not session_row or session_row.revoked_at or _expired(session_row.expires_at) or not user or not user.is_active:
+        _AUTH_USER_CACHE.pop(cache_key, None)
         raise HTTPException(status_code=401, detail="Authentication required")
+    _AUTH_USER_CACHE[cache_key] = (now_ts, user)
     request.state.user_id = user.id
     db.info["user_id"] = user.id
     return user

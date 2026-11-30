@@ -98,7 +98,66 @@ type AutomationStatus = {
 type BrokerType = 'ANGEL_ONE' | 'ZERODHA' | 'MOTILAL_OSWAL'
 type BrokerConnection = { broker: BrokerType; display_name: string; connected: boolean; account_id_masked: string | null; token_expiry: string | null; execution_mode: string; live_trading_enabled: boolean; is_selected_for_execution: boolean; available_funds: string | null; used_margin: string | null; positions_count: number; orders_count: number; blockers: string[]; message: string }
 type MultiBrokerSummary = { selected_broker: BrokerType; execution_mode: string; live_trading_enabled: boolean; brokers: BrokerConnection[] }
-type Page = 'overview' | 'chart' | 'contracts' | 'positions' | 'orders' | 'trades' | 'brokers' | 'risk' | 'strategy' | 'system'
+type Page = 'overview' | 'chart' | 'contracts' | 'positions' | 'orders' | 'trades' | 'brokers' | 'risk' | 'strategy' | 'system' | 'daily_scanner'
+
+type DailyScannerSignalItem = {
+  id: number
+  signal_id: string
+  symbol: string
+  trading_symbol: string
+  company_name: string
+  instrument_token: string
+  segment_category: string
+  strategy_version: string
+  signal_timestamp: string
+  d1_date: string
+  d2_date: string
+  d3_date: string
+  d1_high: string
+  d1_low: string
+  d2_high: string
+  d2_low: string
+  entry_trigger_price: string
+  stop_loss_reference: string
+  current_price: string | null
+  distance_from_trigger_pct: string | null
+  status: string
+  status_reason: string
+  data_source: string
+  last_verified_at: string
+}
+
+type DailyScannerSummaryData = {
+  total_eligible_stocks: number
+  total_equity_stocks: number
+  total_fno_stocks: number
+  scanned_stocks: number
+  pending_stocks: number
+  failed_stocks: number
+  valid_setups_count: number
+  buy_signals_count: number
+  active_signals_count: number
+  sl_triggered_count: number
+  expired_setups_count: number
+  last_completed_scan_time: string | null
+  live_feed_connected: boolean
+  strategy_version: string
+  execution_capability: string
+}
+
+type DailyScannerInstrumentItem = {
+  id: number
+  symbol: string
+  trading_symbol: string
+  company_name: string
+  instrument_token: string
+  exchange: string
+  segment_category: string
+  lot_size: number
+  is_fno_eligible: boolean
+  is_active: boolean
+  last_synced_at: string
+}
 
 type ExpiryOption = {
   date: string
@@ -153,7 +212,26 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
   const csrf = document.cookie.split('; ').find((item) => item.startsWith('nifty_csrf='))?.split('=').slice(1).join('=')
   if (csrf && !['GET', 'HEAD', 'OPTIONS'].includes((init?.method ?? 'GET').toUpperCase())) headers.set('X-CSRF-Token', decodeURIComponent(csrf))
-  let response = await fetch(`${apiBase}${path}`, { ...init, headers, credentials: 'include' })
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 12000)
+  let response: Response
+  try {
+    response = await fetch(`${apiBase}${path}`, {
+      ...init,
+      headers,
+      credentials: 'include',
+      signal: init?.signal || controller.signal,
+    })
+  } catch (err: unknown) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new ApiError('Request timed out. Please check your connection.', 408)
+    }
+    throw err
+  } finally {
+    clearTimeout(timer)
+  }
+
   if (response.status === 401 && !path.startsWith('/api/v1/auth/')) {
     try { await refreshSession() }
     catch (reason) {
@@ -162,7 +240,19 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     const newCsrf = document.cookie.split('; ').find((item) => item.startsWith('nifty_csrf='))?.split('=').slice(1).join('=')
     if (newCsrf && !['GET', 'HEAD', 'OPTIONS'].includes((init?.method ?? 'GET').toUpperCase())) headers.set('X-CSRF-Token', decodeURIComponent(newCsrf))
-    response = await fetch(`${apiBase}${path}`, { ...init, headers, credentials: 'include' })
+    
+    const retryController = new AbortController()
+    const retryTimer = setTimeout(() => retryController.abort(), 12000)
+    try {
+      response = await fetch(`${apiBase}${path}`, {
+        ...init,
+        headers,
+        credentials: 'include',
+        signal: init?.signal || retryController.signal,
+      })
+    } finally {
+      clearTimeout(retryTimer)
+    }
     if (response.status === 401) window.dispatchEvent(new Event('nifty-auth-expired'))
   }
   if (!response.ok) {
@@ -179,10 +269,17 @@ async function refreshSession(): Promise<void> {
     const headers = new Headers({ 'Content-Type': 'application/json' })
     const csrf = document.cookie.split('; ').find((item) => item.startsWith('nifty_csrf='))?.split('=').slice(1).join('=')
     if (csrf) headers.set('X-CSRF-Token', decodeURIComponent(csrf))
-    refreshPromise = fetch(`${apiBase}/api/v1/auth/refresh`, { method: 'POST', headers, credentials: 'include' }).then((response) => {
-      if (response.status === 401) throw new SessionExpiredError()
-      if (!response.ok) throw new ApiError(response.status === 403 ? 'Session check was blocked. Check CSRF and cookie settings.' : 'Could not verify your session right now.', response.status)
-    }).finally(() => { refreshPromise = null })
+    const ctrl = new AbortController()
+    const t = setTimeout(() => ctrl.abort(), 8000)
+    refreshPromise = fetch(`${apiBase}/api/v1/auth/refresh`, { method: 'POST', headers, credentials: 'include', signal: ctrl.signal })
+      .then((response) => {
+        if (response.status === 401) throw new SessionExpiredError()
+        if (!response.ok) throw new ApiError(response.status === 403 ? 'Session check was blocked. Check CSRF and cookie settings.' : 'Could not verify your session right now.', response.status)
+      })
+      .finally(() => {
+        clearTimeout(t)
+        refreshPromise = null
+      })
   }
   return refreshPromise
 }
@@ -226,21 +323,18 @@ export default function App() {
         const result = await request<{ user: AppUser }>('/api/v1/auth/me')
         if (active) setAuth({ status: 'AUTHENTICATED', user: result.user })
       } catch (error) {
-        if (!(error instanceof ApiError) || error.statusCode !== 401) {
-          if (active) setAuth({ status: 'UNAVAILABLE' })
-          return
-        }
-        try {
-          await refreshSession()
-          const result = await request<{ user: AppUser }>('/api/v1/auth/me')
-          if (active) setAuth({ status: 'AUTHENTICATED', user: result.user })
-        } catch (refreshError) {
-          if (!active) return
-          if (refreshError instanceof SessionExpiredError || (refreshError instanceof ApiError && refreshError.statusCode === 401)) {
-            setAuth({ status: 'UNAUTHENTICATED' })
-          } else {
-            setAuth({ status: 'UNAVAILABLE' })
+        if (!active) return
+        if (error instanceof ApiError && error.statusCode === 401) {
+          try {
+            await refreshSession()
+            const result = await request<{ user: AppUser }>('/api/v1/auth/me')
+            if (active) setAuth({ status: 'AUTHENTICATED', user: result.user })
+          } catch {
+            if (active) setAuth({ status: 'UNAUTHENTICATED' })
           }
+        } else {
+          // If server error or timeout, show retry screen with direct option to sign in
+          if (active) setAuth({ status: 'UNAVAILABLE' })
         }
       }
     }
@@ -379,6 +473,68 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const [expiries, setExpiries] = useState<ExpiryOption[]>(() => getClientMarketExpiries())
   const [selectedExpiry, setSelectedExpiry] = useState<string>('')
 
+  // Daily Chart Pattern Scanner States
+  const [scannerSummary, setScannerSummary] = useState<DailyScannerSummaryData | null>(null)
+  const [scannerSignals, setScannerSignals] = useState<DailyScannerSignalItem[]>([])
+  const [scannerInstruments, setScannerInstruments] = useState<DailyScannerInstrumentItem[]>([])
+  const [scannerSearch, setScannerSearch] = useState('')
+  const [scannerSegment, setScannerSegment] = useState<'ALL' | 'NSE_EQ' | 'NSE_FNO' | 'BOTH'>('ALL')
+  const [scannerStatusFilter, setScannerStatusFilter] = useState<string>('ALL')
+  const [scannerActiveTab, setScannerActiveTab] = useState<'signals' | 'universe'>('signals')
+  const [isScanning, setIsScanning] = useState(false)
+  const [isSyncingUniverse, setIsSyncingUniverse] = useState(false)
+
+  const refreshScanner = useCallback(async () => {
+    try {
+      const [sumRes, sigRes, instRes] = await Promise.allSettled([
+        request<DailyScannerSummaryData>('/api/v1/daily-scanner/summary'),
+        request<DailyScannerSignalItem[]>(`/api/v1/daily-scanner/signals?status_filter=${scannerStatusFilter}&segment=${scannerSegment}&search=${encodeURIComponent(scannerSearch)}&limit=100`),
+        request<DailyScannerInstrumentItem[]>(`/api/v1/daily-scanner/instruments?segment=${scannerSegment}&search=${encodeURIComponent(scannerSearch)}&limit=100`),
+      ])
+      if (sumRes.status === 'fulfilled') setScannerSummary(sumRes.value)
+      if (sigRes.status === 'fulfilled') setScannerSignals(sigRes.value)
+      if (instRes.status === 'fulfilled') setScannerInstruments(instRes.value)
+    } catch {
+      // Safe fallback
+    }
+  }, [scannerStatusFilter, scannerSegment, scannerSearch])
+
+  useEffect(() => {
+    if (page === 'daily_scanner') {
+      void refreshScanner()
+      const iv = setInterval(() => { void refreshScanner() }, 10000)
+      return () => clearInterval(iv)
+    }
+  }, [page, refreshScanner])
+
+  async function handleSyncUniverse() {
+    setIsSyncingUniverse(true)
+    setError('')
+    try {
+      const res = await request<{ total_unique_stocks: number; total_equity_stocks: number; total_fno_stocks: number }>('/api/v1/daily-scanner/sync-universe', { method: 'POST' })
+      setNotice(`Universe synchronized! ${res.total_unique_stocks} unique stocks discovered (EQ: ${res.total_equity_stocks}, F&O: ${res.total_fno_stocks}).`)
+      await refreshScanner()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to synchronize universe.')
+    } finally {
+      setIsSyncingUniverse(false)
+    }
+  }
+
+  async function handleRunDailyScan() {
+    setIsScanning(true)
+    setError('')
+    try {
+      const res = await request<{ scanned_stocks: number; setups_found: number; signals_generated: number }>('/api/v1/daily-scanner/scan', { method: 'POST' })
+      setNotice(`Scan completed: ${res.scanned_stocks} stocks scanned, ${res.setups_found} valid setups, ${res.signals_generated} signals generated.`)
+      await refreshScanner()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Daily scan failed.')
+    } finally {
+      setIsScanning(false)
+    }
+  }
+
   const refresh = useCallback(async () => {
     setLoading(true)
     setError('')
@@ -413,6 +569,11 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
       setSelected(s.value)
       if (s.value.contract.expiry) {
         setSelectedExpiry(s.value.contract.expiry)
+      }
+      if (s.value.contract.option_type === 'PE') {
+        setSelectedIndex('NIFTY PE')
+      } else {
+        setSelectedIndex('NIFTY CE')
       }
     } else {
       setSelected(null)
@@ -482,7 +643,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     }
   }, [selected])
 
-  async function handleSelectContractOption(strikeStr: string, lotCount: number, expiryOverride?: string) {
+  async function handleSelectContractOption(strikeStr: string, lotCount: number, expiryOverride?: string, optionTypeOverride?: 'CE' | 'PE') {
     setSaving(true)
     setError('')
     setNotice('')
@@ -495,6 +656,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
         nextThu.setDate(today.getDate() + (diff === 0 ? 7 : diff))
         return nextThu.toISOString().split('T')[0]
       })()
+      const activeOptionType = optionTypeOverride || (selectedIndex.includes('PE') ? 'PE' : 'CE')
 
       const master = await request<{ snapshot_id: string; contracts: Contract[] }>('/api/v1/options/simulated-master', {
         method: 'POST',
@@ -503,18 +665,19 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
           strike_step: '50',
           lot_size: lotCount * 65,
           expiry: activeExpiry,
+          option_type: activeOptionType,
         })
       })
-      const atmContract = master.contracts.find((c) => c.is_atm) || master.contracts[0]
-      if (atmContract) {
+      const targetContract = master.contracts.find((c) => c.is_atm) || master.contracts[0]
+      if (targetContract) {
         await request('/api/v1/options/session/contract', {
           method: 'POST',
           body: JSON.stringify({
-            snapshot_id: atmContract.snapshot_id,
-            instrument_identifier: atmContract.instrument_identifier,
+            snapshot_id: targetContract.snapshot_id,
+            instrument_identifier: targetContract.instrument_identifier,
           })
         })
-        setNotice(`NIFTY ${strikeStr} (${activeExpiry}) selected.`)
+        setNotice(`NIFTY ${strikeStr} ${activeOptionType} (${activeExpiry}) selected.`)
         await refresh()
       }
     } catch (err) {
@@ -620,6 +783,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const nav: Array<[Page, string, string]> = [
     ['overview', 'Overview', '⌂'],
     ['chart', 'Live chart', '⌁'],
+    ['daily_scanner', 'Daily Scanner', '🔍'],
     ['brokers', 'Multi-Broker', '⚡'],
     ['strategy', 'Strategy', '⌘'],
     ['system', 'System & logs', '⋯'],
@@ -633,6 +797,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
       case 'positions': return 'Positions'
       case 'orders': return 'Order history'
       case 'trades': return 'Trade history'
+      case 'daily_scanner': return 'Daily Pattern Scanner'
       case 'brokers': return 'Multi-Broker'
       case 'strategy': return 'Strategy'
       case 'system': return 'System & logs'
@@ -730,7 +895,12 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                   <div>
                     <select
                       value={selectedIndex}
-                      onChange={(e) => setSelectedIndex(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setSelectedIndex(val)
+                        const opt = val.includes('PE') ? 'PE' : 'CE'
+                        void handleSelectContractOption(selectedStrike, selectedLots, selectedExpiry, opt)
+                      }}
                       aria-label="Select Index"
                     >
                       <option value="NIFTY CE">NIFTY CE</option>
@@ -1203,6 +1373,322 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
         {page === 'positions' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">PAPER PORTFOLIO</span><h2>Active positions</h2></div><span className="tag">{portfolio?.open_positions.length ?? 0} / 1 OPEN</span></div>{portfolio?.open_positions.length ? <div className="position-grid">{portfolio.open_positions.map((p) => <div className="position-card" key={p.id}><div className="position-title"><strong>{p.instrument_identifier}</strong><span className="tag lime">OPEN</span></div><div className="position-stats"><span>Quantity<strong>{p.quantity}</strong></span><span>Avg. entry<strong>{money(p.average_entry_price)}</strong></span><span>Stop loss<strong>{money(p.stop_loss_price)}</strong></span><span>Target<strong>{money(p.target_price)}</strong></span><span>Latest mark<strong>{money(portfolio.latest_mark_price)}</strong></span><span>Unrealized P&L<strong className={Number(portfolio.unrealized_pnl ?? 0) >= 0 ? 'positive' : 'negative'}>{money(portfolio.unrealized_pnl)}</strong></span></div><p className="muted-text">Opened {dateTime(p.opened_at)} · exits are monitored by the paper execution service.</p></div>)}</div> : <Empty title="No open position" detail="Positions appear here after a paper order is explicitly filled." />}</section>}
         {page === 'orders' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">ORDER EXECUTION ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span><h2>Order history</h2></div><span className="tag">{orders.length} RECORDS</span></div><OrdersTable rows={orders} broker={multiBrokers?.selected_broker} expanded /></section>}
         {page === 'trades' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">RECONCILED TRADES · ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span><h2>Trade history</h2></div><span className="tag">{trades.length} RECORDS</span></div>{trades.length ? <div className="table-wrap"><table><thead><tr><th>Instrument</th><th>Broker</th><th>Status</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Gross P&L</th><th>Costs</th><th>Net P&L</th><th>Opened</th></tr></thead><tbody>{trades.map((t) => <tr key={t.id}><td className="mono">{t.instrument_identifier}</td><td><span className="tag lime">{(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></td><td><Status value={t.status} /></td><td>{t.exit_quantity}/{t.entry_quantity}</td><td>{money(t.average_entry_price)}</td><td>{money(t.average_exit_price)}</td><td>{money(t.gross_realized_pnl)}</td><td>{money(t.transaction_costs)}</td><td className={Number(t.net_realized_pnl) >= 0 ? 'positive' : 'negative'}>{money(t.net_realized_pnl)}</td><td>{dateTime(t.opened_at)}</td></tr>)}</tbody></table></div> : <Empty title="No trades recorded" detail="Filled positions will be listed here when they are closed." />}</section>}
+        {page === 'daily_scanner' && (
+          <div className="daily-scanner-page">
+            {/* STRICT GUARDRAIL BANNER */}
+            <div style={{
+              background: '#131b14',
+              border: '1px solid #2d4a22',
+              borderRadius: '8px',
+              padding: '16px 20px',
+              marginBottom: '20px',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+            }}>
+              <div>
+                <span className="eyebrow" style={{ color: '#a3e635' }}>INDEPENDENT SIGNAL GENERATION ENGINE · STRATEGY: {scannerSummary?.strategy_version ?? 'DAILY_THREE_CANDLE_BREAKOUT_V1'}</span>
+                <h3 style={{ margin: '4px 0', fontSize: '15px', color: '#f3f4f6' }}>
+                  NSE Equity & F&O Daily Chart Pattern Scanner
+                </h3>
+                <p className="subheading" style={{ margin: 0, fontSize: '11px', color: '#9ca3af' }}>
+                  Identifies completed 1-Day bullish three-candle setups across eligible NSE stocks. This module is technically isolated from broker execution. <strong>NO TRADES OR BROKER ORDERS WILL EVER BE EXECUTED BY THIS MODULE.</strong>
+                </p>
+              </div>
+              <div style={{ display: 'flex', gap: '10px' }}>
+                <button
+                  className="secondary-button"
+                  style={{ padding: '8px 14px', fontSize: '12px' }}
+                  disabled={isSyncingUniverse}
+                  onClick={() => void handleSyncUniverse()}
+                  title="Download and update universe from Angel One instrument master"
+                >
+                  {isSyncingUniverse ? 'Syncing…' : '↻ Sync Universe'}
+                </button>
+                <button
+                  className="primary-button"
+                  style={{ padding: '8px 16px', fontSize: '12px' }}
+                  disabled={isScanning}
+                  onClick={() => void handleRunDailyScan()}
+                  title="Run 1-Day pattern scanner across all eligible stocks"
+                >
+                  {isScanning ? 'Scanning…' : '▶ Run Daily Scan'}
+                </button>
+              </div>
+            </div>
+
+            {/* METRICS ROW */}
+            <div className="metric-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', marginBottom: '20px' }}>
+              <div className="metric-card">
+                <span className="eyebrow">UNIVERSE</span>
+                <strong>{scannerSummary?.total_eligible_stocks ?? 0}</strong>
+                <small>EQ: {scannerSummary?.total_equity_stocks ?? 0} · F&O: {scannerSummary?.total_fno_stocks ?? 0}</small>
+              </div>
+              <div className="metric-card">
+                <span className="eyebrow">SCANNED</span>
+                <strong>{scannerSummary?.scanned_stocks ?? 0}</strong>
+                <small>Coverage {scannerSummary?.total_eligible_stocks ? Math.round(((scannerSummary.scanned_stocks) / scannerSummary.total_eligible_stocks) * 100) : 0}%</small>
+              </div>
+              <div className="metric-card">
+                <span className="eyebrow">VALID SETUPS</span>
+                <strong style={{ color: '#60a5fa' }}>{scannerSummary?.valid_setups_count ?? 0}</strong>
+                <small>Day 2 Green Close Confirmed</small>
+              </div>
+              <div className="metric-card">
+                <span className="eyebrow">BUY SIGNALS</span>
+                <strong style={{ color: '#a3e635' }}>{scannerSummary?.buy_signals_count ?? 0}</strong>
+                <small>Day 3 Breakout Generated</small>
+              </div>
+              <div className="metric-card">
+                <span className="eyebrow">ACTIVE SIGNALS</span>
+                <strong style={{ color: '#f59e0b' }}>{scannerSummary?.active_signals_count ?? 0}</strong>
+                <small>Monitoring Day 3 / SL</small>
+              </div>
+              <div className="metric-card">
+                <span className="eyebrow">SL TRIGGERED</span>
+                <strong style={{ color: '#ef4444' }}>{scannerSummary?.sl_triggered_count ?? 0}</strong>
+                <small>&lt; D2_LOW (Informational)</small>
+              </div>
+              <div className="metric-card">
+                <span className="eyebrow">EXPIRED SETUPS</span>
+                <strong style={{ color: '#6b7280' }}>{scannerSummary?.expired_setups_count ?? 0}</strong>
+                <small>No Day 3 Breakout</small>
+              </div>
+            </div>
+
+            {/* FILTER & SEARCH BAR */}
+            <section className="panel full-panel">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '16px' }}>
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <button
+                    type="button"
+                    className={`nav-item ${scannerActiveTab === 'signals' ? 'active' : ''}`}
+                    style={{ padding: '6px 14px', borderRadius: '4px', fontSize: '12px' }}
+                    onClick={() => setScannerActiveTab('signals')}
+                  >
+                    Signals & Setups ({scannerSignals.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={`nav-item ${scannerActiveTab === 'universe' ? 'active' : ''}`}
+                    style={{ padding: '6px 14px', borderRadius: '4px', fontSize: '12px' }}
+                    onClick={() => setScannerActiveTab('universe')}
+                  >
+                    Eligible Stocks Universe ({scannerInstruments.length})
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+                  {/* Search box */}
+                  <input
+                    type="text"
+                    value={scannerSearch}
+                    onChange={(e) => setScannerSearch(e.target.value)}
+                    placeholder="Search stock symbol or name…"
+                    style={{
+                      height: '32px',
+                      background: '#111820',
+                      border: '1px solid #303a48',
+                      borderRadius: '4px',
+                      color: '#dce3ec',
+                      padding: '0 10px',
+                      fontSize: '12px',
+                      minWidth: '220px',
+                    }}
+                  />
+                  {/* Segment filter */}
+                  <select
+                    value={scannerSegment}
+                    onChange={(e) => setScannerSegment(e.target.value as any)}
+                    style={{
+                      height: '32px',
+                      background: '#111820',
+                      border: '1px solid #303a48',
+                      borderRadius: '4px',
+                      color: '#dce3ec',
+                      padding: '0 8px',
+                      fontSize: '12px',
+                    }}
+                  >
+                    <option value="ALL">All Segments</option>
+                    <option value="NSE_EQ">NSE Equity</option>
+                    <option value="NSE_FNO">NSE F&O Underlyings</option>
+                    <option value="BOTH">Both (EQ + F&O)</option>
+                  </select>
+
+                  {/* Status filter (only for signals tab) */}
+                  {scannerActiveTab === 'signals' && (
+                    <select
+                      value={scannerStatusFilter}
+                      onChange={(e) => setScannerStatusFilter(e.target.value)}
+                      style={{
+                        height: '32px',
+                        background: '#111820',
+                        border: '1px solid #303a48',
+                        borderRadius: '4px',
+                        color: '#dce3ec',
+                        padding: '0 8px',
+                        fontSize: '12px',
+                      }}
+                    >
+                      <option value="ALL">All Signal Statuses</option>
+                      <option value="BUY_SIGNAL_GENERATED">BUY Signals</option>
+                      <option value="SIGNAL_ACTIVE">Active</option>
+                      <option value="STOP_LOSS_TRIGGERED">Stop Loss Triggered</option>
+                      <option value="EXPIRED">Expired</option>
+                      <option value="INVALIDATED">Invalidated</option>
+                    </select>
+                  )}
+
+                  <button
+                    className="icon-button"
+                    onClick={() => void refreshScanner()}
+                    title="Refresh scanner data"
+                    style={{ width: '32px', height: '32px' }}
+                  >
+                    ↻
+                  </button>
+                </div>
+              </div>
+
+              {/* TAB 1: SIGNALS LIST */}
+              {scannerActiveTab === 'signals' && (
+                <div>
+                  {scannerSignals.length > 0 ? (
+                    <div className="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Stock / Symbol</th>
+                            <th>Segment</th>
+                            <th>Signal Status</th>
+                            <th>Signal Time</th>
+                            <th>D1 Date (Red)</th>
+                            <th>D2 Date (Green)</th>
+                            <th>Entry Trigger (D2 High)</th>
+                            <th>Stop Loss (D2 Low)</th>
+                            <th>Live Price</th>
+                            <th>Trigger Dist %</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {scannerSignals.map((sig) => {
+                            const isBuy = sig.status === 'BUY_SIGNAL_GENERATED' || sig.status === 'SIGNAL_ACTIVE'
+                            const isSl = sig.status === 'STOP_LOSS_TRIGGERED'
+                            return (
+                              <tr key={sig.id}>
+                                <td>
+                                  <strong>{sig.symbol}</strong>
+                                  <div style={{ fontSize: '10px', color: '#6b7280' }}>{sig.company_name}</div>
+                                </td>
+                                <td>
+                                  <span className={`tag ${sig.segment_category === 'BOTH' ? 'lime' : ''}`}>
+                                    {sig.segment_category.replace('_', ' ')}
+                                  </span>
+                                </td>
+                                <td>
+                                  <span
+                                    className="tag"
+                                    style={{
+                                      background: isBuy ? 'rgba(163, 230, 53, 0.15)' : isSl ? 'rgba(239, 68, 68, 0.15)' : 'rgba(107, 114, 128, 0.15)',
+                                      color: isBuy ? '#a3e635' : isSl ? '#ef4444' : '#9ca3af',
+                                      border: `1px solid ${isBuy ? '#4d7c0f' : isSl ? '#991b1b' : '#374151'}`,
+                                      fontWeight: 600,
+                                    }}
+                                  >
+                                    {sig.status.replaceAll('_', ' ')}
+                                  </span>
+                                </td>
+                                <td style={{ fontSize: '11px', color: '#9ca3af' }}>{dateTime(sig.signal_timestamp)}</td>
+                                <td style={{ fontSize: '11px' }}>
+                                  <span style={{ color: '#ef4444' }}>{sig.d1_date}</span>
+                                  <div style={{ fontSize: '9px', color: '#6b7280' }}>H: {money(sig.d1_high)} · L: {money(sig.d1_low)}</div>
+                                </td>
+                                <td style={{ fontSize: '11px' }}>
+                                  <span style={{ color: '#10b981' }}>{sig.d2_date}</span>
+                                  <div style={{ fontSize: '9px', color: '#6b7280' }}>H: {money(sig.d2_high)} · L: {money(sig.d2_low)}</div>
+                                </td>
+                                <td>
+                                  <strong style={{ color: '#10b981' }}>≥ {money(sig.entry_trigger_price)}</strong>
+                                </td>
+                                <td>
+                                  <strong style={{ color: '#ef4444' }}>&lt; {money(sig.stop_loss_reference)}</strong>
+                                </td>
+                                <td>
+                                  {sig.current_price ? money(sig.current_price) : '—'}
+                                </td>
+                                <td>
+                                  {sig.distance_from_trigger_pct ? (
+                                    <span style={{ color: Number(sig.distance_from_trigger_pct) >= 0 ? '#10b981' : '#f59e0b' }}>
+                                      {sig.distance_from_trigger_pct}%
+                                    </span>
+                                  ) : '—'}
+                                </td>
+                              </tr>
+                            )
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <Empty
+                      title="No Daily Pattern Signals found"
+                      detail="Click 'Run Daily Scan' or 'Sync Universe' to scan for stocks completing the approved 3-candle daily breakout setup."
+                    />
+                  )}
+                </div>
+              )}
+
+              {/* TAB 2: UNIVERSE STOCKS */}
+              {scannerActiveTab === 'universe' && (
+                <div>
+                  {scannerInstruments.length > 0 ? (
+                    <div className="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Symbol</th>
+                            <th>Trading Symbol</th>
+                            <th>Company Name</th>
+                            <th>Segment</th>
+                            <th>Exchange Token</th>
+                            <th>Lot Size</th>
+                            <th>Status</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {scannerInstruments.map((inst) => (
+                            <tr key={inst.id}>
+                              <td><strong>{inst.symbol}</strong></td>
+                              <td className="mono">{inst.trading_symbol}</td>
+                              <td>{inst.company_name}</td>
+                              <td>
+                                <span className={`tag ${inst.segment_category === 'BOTH' ? 'lime' : ''}`}>
+                                  {inst.segment_category.replace('_', ' ')}
+                                </span>
+                              </td>
+                              <td className="mono">{inst.instrument_token}</td>
+                              <td>{inst.lot_size}</td>
+                              <td>
+                                <span className="tag" style={{ color: '#a3e635' }}>ELIGIBLE</span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <Empty
+                      title="Stock universe not synchronized"
+                      detail="Click 'Sync Universe' above to retrieve eligible NSE Equity and F&O underlying stocks from Angel One SmartAPI."
+                    />
+                  )}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
         {page === 'brokers' && <div>
           <div className={`live-toggle-banner ${multiBrokers?.live_trading_enabled ? 'live-active' : ''}`}>
             <div>
@@ -1343,7 +1829,74 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
             </div>
           </section>
         </div>}
-        {page === 'risk' && <div className="settings-grid"><section className="panel full-panel"><span className="eyebrow">CAPITAL & COST ASSUMPTIONS</span><h2>Portfolio settings</h2><p className="subheading">Values are user supplied. No broker fee assumptions are prefilled.</p><form className="form-grid" onSubmit={saveCapital}><Field label="Total capital (₹)" value={capitalForm.total_capital} onChange={(v) => setCapitalForm({ ...capitalForm, total_capital: v })} type="number" required /><Field label="Brokerage per order (₹)" value={capitalForm.brokerage_per_order} onChange={(v) => setCapitalForm({ ...capitalForm, brokerage_per_order: v })} type="number" /><Field label="Transaction cost (%)" value={capitalForm.transaction_cost_pct} onChange={(v) => setCapitalForm({ ...capitalForm, transaction_cost_pct: v })} type="number" /><button className="primary-button" disabled={saving}>{saving ? 'Saving…' : 'Save portfolio settings'}</button></form><div className="notice-strip">Current capital: {money(portfolio?.total_capital ?? null)} · Cost estimates {portfolio?.cost_estimate_configured ? 'configured' : 'not configured'}.</div></section><section className="panel full-panel"><span className="eyebrow">ENTRY GUARDRAILS & RISK CONTROLS</span><h2>Risk management</h2><p className="subheading">Configure Stop Loss %, Target %, Intraday Square-off time, and Emergency safeguards.</p><form className="form-grid" onSubmit={saveRisk}><Field label="Capital allocation (%)" value={riskForm.capital_allocation_pct} onChange={(v) => setRiskForm({ ...riskForm, capital_allocation_pct: v })} type="number" /><Field label="Daily maximum loss (₹)" value={riskForm.daily_max_loss} onChange={(v) => setRiskForm({ ...riskForm, daily_max_loss: v })} type="number" /><Field label="Stop loss (% of average fill)" value={riskForm.stop_loss_pct} onChange={(v) => setRiskForm({ ...riskForm, stop_loss_pct: v })} type="number" required /><Field label="Profit target (% of average fill)" value={riskForm.profit_target_pct} onChange={(v) => setRiskForm({ ...riskForm, profit_target_pct: v })} type="number" required /><label className="field"><span>Intraday square-off (IST)</span><input type="time" value={riskForm.square_off_time} onChange={(e) => setRiskForm({ ...riskForm, square_off_time: e.target.value })} required /></label><button className="primary-button" disabled={saving}>{saving ? 'Saving…' : 'Save risk settings'}</button></form><div className="guardrail-list" style={{ marginTop: '16px' }}><Guard label="Stop loss" value={`${risk?.stop_loss_pct ?? riskForm.stop_loss_pct}% of actual average fill`} /><Guard label="Target" value={`${risk?.profit_target_pct ?? riskForm.profit_target_pct}% of actual average fill`} /><Guard label="Square off" value={`${(risk?.square_off_time ?? riskForm.square_off_time).slice(0, 5)} IST`} /><Guard label="Open positions" value="Maximum 1 · sequential trades allowed" /><Guard label="Emergency stop" value={risk?.emergency_stop ? 'ACTIVE (TRADING BLOCKED)' : 'Inactive'} /></div><button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} style={{ marginTop: '16px' }} disabled={saving} onClick={() => void runAction(() => request('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) }), risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.')}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Activate emergency stop'}</button></section></div>}
+        {page === 'risk' && (
+          <div className="settings-grid">
+            <section className="panel full-panel">
+              <span className="eyebrow">CAPITAL & COST ASSUMPTIONS</span>
+              <h2>Portfolio settings</h2>
+              <p className="subheading">Values are user supplied. No broker fee assumptions are prefilled.</p>
+              <form className="form-grid" onSubmit={saveCapital}>
+                <Field label="Total capital (₹)" value={capitalForm.total_capital} onChange={(v) => setCapitalForm({ ...capitalForm, total_capital: v })} type="number" required />
+                <Field label="Brokerage per order (₹)" value={capitalForm.brokerage_per_order} onChange={(v) => setCapitalForm({ ...capitalForm, brokerage_per_order: v })} type="number" />
+                <Field label="Transaction cost (%)" value={capitalForm.transaction_cost_pct} onChange={(v) => setCapitalForm({ ...capitalForm, transaction_cost_pct: v })} type="number" />
+                <button className="primary-button" disabled={saving}>{saving ? 'Saving…' : 'Save portfolio settings'}</button>
+              </form>
+              <div className="notice-strip">Current capital: {money(portfolio?.total_capital ?? null)} · Cost estimates {portfolio?.cost_estimate_configured ? 'configured' : 'not configured'}.</div>
+            </section>
+
+            <section className="panel full-panel">
+              <span className="eyebrow">ENTRY GUARDRAILS & STRATEGY RISK CONTROLS</span>
+              <h2>Risk management & Strategy Exit Rules</h2>
+              <p className="subheading">
+                Stop loss and Profit target are strictly governed by the 3-candle strategy on the underlying NIFTY chart.
+              </p>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', margin: '14px 0', padding: '14px', background: 'rgba(255,255,255,0.02)', borderRadius: '8px', border: '1px solid #1f2937' }}>
+                <div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                    <span style={{ fontSize: '11px', color: '#9ca3af', fontWeight: 600 }}>STOP LOSS (STRATEGY RULE)</span>
+                    <span className="tag" style={{ color: '#ef4444', borderColor: '#ef4444' }}>C2 LOW</span>
+                  </div>
+                  <div style={{ fontSize: '15px', fontWeight: 700, color: '#f87171' }}>
+                    {automationStatus?.three_candle_setup?.levels?.c2_low_sl
+                      ? `₹${automationStatus.three_candle_setup.levels.c2_low_sl} (Active Setup C2 Low)`
+                      : 'Candle 2 Low (Green setup candle low)'}
+                  </div>
+                  <small style={{ color: '#6b7280', fontSize: '10px' }}>Fail-closed exit: triggers immediately if tick &lt; C2_LOW</small>
+                </div>
+                <div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                    <span style={{ fontSize: '11px', color: '#9ca3af', fontWeight: 600 }}>PROFIT TARGET (STRATEGY RULE)</span>
+                    <span className="tag" style={{ color: '#10b981', borderColor: '#10b981' }}>80% C2 RANGE</span>
+                  </div>
+                  <div style={{ fontSize: '15px', fontWeight: 700, color: '#34d399' }}>
+                    {automationStatus?.three_candle_setup?.levels?.target_level
+                      ? `₹${automationStatus.three_candle_setup.levels.target_level} (+${automationStatus.three_candle_setup.levels.target_points} pts)`
+                      : '(C2 High − C2 Low) × 80%'}
+                  </div>
+                  <small style={{ color: '#6b7280', fontSize: '10px' }}>Dynamic target: 80% of C2 range above entry breakout</small>
+                </div>
+              </div>
+
+              <form className="form-grid" onSubmit={saveRisk}>
+                <Field label="Capital allocation (%)" value={riskForm.capital_allocation_pct} onChange={(v) => setRiskForm({ ...riskForm, capital_allocation_pct: v })} type="number" />
+                <Field label="Daily maximum loss (₹)" value={riskForm.daily_max_loss} onChange={(v) => setRiskForm({ ...riskForm, daily_max_loss: v })} type="number" />
+                <Field label="Emergency broker fallback safeguard (% of fill)" value={riskForm.stop_loss_pct} onChange={(v) => setRiskForm({ ...riskForm, stop_loss_pct: v })} type="number" required />
+                <label className="field"><span>Intraday square-off (IST)</span><input type="time" value={riskForm.square_off_time} onChange={(e) => setRiskForm({ ...riskForm, square_off_time: e.target.value })} required /></label>
+                <button className="primary-button" disabled={saving}>{saving ? 'Saving…' : 'Save risk settings'}</button>
+              </form>
+
+              <div className="guardrail-list" style={{ marginTop: '16px' }}>
+                <Guard label="Strategy Stop Loss" value="Strictly Candle 2 Low on underlying NIFTY chart (dynamic per setup)" />
+                <Guard label="Strategy Profit Target" value="Strictly (C2 High − C2 Low) × 80% on underlying NIFTY chart" />
+                <Guard label="Square off" value={`${(risk?.square_off_time ?? riskForm.square_off_time).slice(0, 5)} IST`} />
+                <Guard label="Open positions" value="Maximum 1 · sequential trades allowed" />
+                <Guard label="Emergency stop" value={risk?.emergency_stop ? 'ACTIVE (TRADING BLOCKED)' : 'Inactive'} />
+              </div>
+              <button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} style={{ marginTop: '16px' }} disabled={saving} onClick={() => void runAction(() => request('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) }), risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.')}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Activate emergency stop'}</button>
+            </section>
+          </div>
+        )}
         {page === 'strategy' && (() => {
           const tc = automationStatus?.three_candle_setup
           return (

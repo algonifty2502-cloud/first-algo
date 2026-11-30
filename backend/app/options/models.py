@@ -25,7 +25,7 @@ class OptionContractRecord(Base):
     __table_args__ = (
         CheckConstraint("underlying = 'NIFTY'", name="ck_option_underlying_nifty"),
         CheckConstraint("segment = 'OPTIONS'", name="ck_option_segment_options"),
-        CheckConstraint("option_type = 'CE'", name="ck_option_type_ce"),
+        CheckConstraint("option_type IN ('CE', 'PE')", name="ck_option_type_valid"),
         CheckConstraint("strike_price > 0", name="ck_option_strike_positive"),
         Index("ix_option_contracts_expiry_strike", "expiry", "strike_price"),
     )
