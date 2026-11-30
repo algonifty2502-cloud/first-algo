@@ -121,6 +121,12 @@ def disconnect_broker(broker_type: BrokerType) -> dict[str, Any]:
     try:
         adapter = multi_broker_registry.get_adapter(broker_type)
         adapter.disconnect()
+        if broker_type == BrokerType.ANGEL_ONE:
+            try:
+                from app.market_data.angel_one_feed import angel_one_feed
+                angel_one_feed.stop()
+            except Exception:
+                pass
         return {"broker": broker_type.value, "disconnected": True, "message": f"{adapter.display_name} disconnected."}
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Unsupported broker: {broker_type}")

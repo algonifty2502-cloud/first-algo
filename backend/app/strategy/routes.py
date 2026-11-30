@@ -12,6 +12,7 @@ from app.strategy.entry_engine import VolumeRule
 from app.strategy.service import read_structure_events
 from app.strategy.three_candle_engine import (
     CandleData,
+    ThreeCandleSetup,
     ThreeCandleState,
     ThreeCandleStrategyEngine,
     three_candle_engine,
@@ -95,6 +96,74 @@ def reset_strategy_engine(db: Session = Depends(get_db)) -> dict:
     three_candle_engine.setup = ThreeCandleSetup(instrument_id="NIFTY")
     persist_strategy_setup(db, three_candle_engine.setup)
     return {"message": "3-candle strategy engine reset to IDLE", "summary": three_candle_engine.get_dashboard_summary()}
+
+
+@router.post("/three-candle/simulate-entry")
+def simulate_strategy_entry(db: Session = Depends(get_db)) -> dict:
+    """
+    Simulates the exact approved 3-candle breakout sequence on NIFTY:
+    1. C1: 5m Red Candle (Open 25880, High 25890, Low 25840, Close 25850)
+    2. C2: 5m Green Candle (Open 25845, High 25875, Low 25830, Close 25870)
+           (Breaks C1 Low 25840, Closes Green 25870 > 25845, C2 High 25875 <= C1 High 25890)
+    3. C3: Intrabar tick breaking C2 High (Price 25878 > C2_HIGH 25875)
+    Executes paper BUY entry and creates open position in database.
+    """
+    from datetime import datetime, timezone, timedelta
+    from app.strategy.three_candle_engine import CandleData
+    from app.execution.paper_bridge import handle_strategy_signals
+    from app.market_data.angel_one_feed import LiveTick
+
+    three_candle_engine.setup = ThreeCandleSetup(instrument_id="NIFTY")
+    three_candle_engine.setup.data_feed_valid = True
+
+    base_time = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+
+    # Candle 1: Completed Red
+    c1 = CandleData(
+        open=Decimal("25880.00"),
+        high=Decimal("25890.00"),
+        low=Decimal("25840.00"),
+        close=Decimal("25850.00"),
+        timestamp=base_time - timedelta(minutes=10),
+        volume=1200,
+    )
+    three_candle_engine.process_candle(c1)
+
+    # Candle 2: Completed Green, breaks C1 low (25830 < 25840), never breaks C1 high (25875 <= 25890)
+    c2 = CandleData(
+        open=Decimal("25845.00"),
+        high=Decimal("25875.00"),
+        low=Decimal("25830.00"),
+        close=Decimal("25870.00"),
+        timestamp=base_time - timedelta(minutes=5),
+        volume=1500,
+    )
+    three_candle_engine.process_candle(c2)
+
+    # Candle 3: Intrabar tick breaking C2 high (25878 > 25875)
+    breakout_price = Decimal("25878.00")
+    three_candle_engine.process_tick(breakout_price, base_time)
+
+    # Dispatch to execution bridge
+    tick = LiveTick(
+        token="26000",
+        exchange_type=1,
+        last_traded_price=breakout_price,
+        best_bid=Decimal("151.80"),
+        best_ask=Decimal("152.05"),
+        volume=2000,
+        exchange_timestamp=base_time,
+    )
+    handle_strategy_signals(three_candle_engine, tick, user_id=db.info.get("user_id"), db=db)
+    persist_strategy_setup(db, three_candle_engine.setup)
+
+    return {
+        "success": True,
+        "message": "Strategy breakout BUY executed. Position is now OPEN in Overview.",
+        "setup_state": three_candle_engine.setup.state.value,
+        "position_open": three_candle_engine.setup.has_active_position,
+        "summary": three_candle_engine.get_dashboard_summary(),
+    }
 
 
 @router.get("/automation/status")

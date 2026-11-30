@@ -155,12 +155,12 @@ def apply_paper_fill(db: Session, order_id: str, fill: PaperFillRequest) -> Pape
         trade = _apply_sell_fill(db, order, fill)
     estimated_cost = estimate_fill_cost(db, order, fill.quantity, fill.price)
     charges_breakdown = calculate_fno_charges(order.side, fill.quantity, fill.price)
-    trade.brokerage += charges_breakdown.brokerage
-    trade.stt += charges_breakdown.stt
-    trade.exchange_txn_charges += charges_breakdown.exchange_txn
-    trade.gst += charges_breakdown.gst
-    trade.stamp_duty += charges_breakdown.stamp_duty
-    trade.sebi_charges += charges_breakdown.sebi_charges
+    trade.brokerage = (trade.brokerage or Decimal("0")) + charges_breakdown.brokerage
+    trade.stt = (trade.stt or Decimal("0")) + charges_breakdown.stt
+    trade.exchange_txn_charges = (trade.exchange_txn_charges or Decimal("0")) + charges_breakdown.exchange_txn
+    trade.gst = (trade.gst or Decimal("0")) + charges_breakdown.gst
+    trade.stamp_duty = (trade.stamp_duty or Decimal("0")) + charges_breakdown.stamp_duty
+    trade.sebi_charges = (trade.sebi_charges or Decimal("0")) + charges_breakdown.sebi_charges
     trade.transaction_costs += estimated_cost
     trade.net_realized_pnl = trade.gross_realized_pnl - trade.transaction_costs
     if order.exit_reason and not trade.exit_reason:
@@ -227,6 +227,12 @@ def _apply_buy_fill(db: Session, order: PaperOrderRecord, fill: PaperFillRequest
             gross_realized_pnl=Decimal("0"),
             transaction_costs=Decimal("0"),
             net_realized_pnl=Decimal("0"),
+            brokerage=Decimal("0"),
+            stt=Decimal("0"),
+            exchange_txn_charges=Decimal("0"),
+            gst=Decimal("0"),
+            stamp_duty=Decimal("0"),
+            sebi_charges=Decimal("0"),
             status="OPEN",
         )
         db.add(trade)

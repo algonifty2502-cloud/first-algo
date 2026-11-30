@@ -57,6 +57,8 @@ def is_paper_trading_mode() -> bool:
 def handle_strategy_signals(
     engine: ThreeCandleStrategyEngine,
     tick: Optional[LiveTick] = None,
+    user_id: Optional[str] = None,
+    db: Optional[SessionLocal] = None,
 ) -> None:
     """
     Evaluates current 3-candle engine state and executes corresponding orders
@@ -71,28 +73,49 @@ def handle_strategy_signals(
 
     is_paper = is_paper_trading_mode()
 
-    with SessionLocal() as db:
+    def _execute(session):
+        target_uid = user_id or getattr(setup, "user_id", None)
+        if target_uid:
+            session.info["user_id"] = target_uid
+        elif not session.info.get("user_id"):
+            from app.auth.models import UserRecord
+            active_user = session.scalar(
+                select(UserRecord)
+                .where((UserRecord.client_id == "VBB2502") | (UserRecord.is_active.is_(True)))
+                .order_by((UserRecord.client_id == "VBB2502").desc(), UserRecord.last_login_at.desc().nullslast())
+            )
+            if active_user:
+                session.info["user_id"] = active_user.id
+
+        # 1. Check Risk Guardrails (Square-off, Emergency Stop, Daily Max Loss)
+        _check_risk_guardrails_and_square_off(session, engine, is_paper)
+
+        # 2. Check Breakout Entry Signal
+        if setup.state == ThreeCandleState.ENTRY_TRIGGERED and not setup.has_active_position:
+            if is_paper:
+                _execute_paper_entry(session, engine, tick)
+            else:
+                _execute_live_entry(session, engine, tick)
+
+        # 3. Check Stop Loss or Target Signal
+        elif setup.state in (ThreeCandleState.STOP_LOSS_TRIGGERED, ThreeCandleState.TARGET_TRIGGERED) and setup.has_active_position:
+            exit_reason_label = "STOP_LOSS" if setup.state == ThreeCandleState.STOP_LOSS_TRIGGERED else "TARGET"
+            if is_paper:
+                _execute_paper_exit(session, engine, tick, exit_reason=exit_reason_label)
+            else:
+                _execute_live_exit(session, engine, tick, exit_reason=exit_reason_label)
+
+    if db is not None:
         try:
-            # 1. Check Risk Guardrails (Square-off, Emergency Stop, Daily Max Loss)
-            _check_risk_guardrails_and_square_off(db, engine, is_paper)
-
-            # 2. Check Breakout Entry Signal
-            if setup.state == ThreeCandleState.ENTRY_TRIGGERED and not setup.has_active_position:
-                if is_paper:
-                    _execute_paper_entry(db, engine, tick)
-                else:
-                    _execute_live_entry(db, engine, tick)
-
-            # 3. Check Stop Loss or Target Signal
-            elif setup.state in (ThreeCandleState.STOP_LOSS_TRIGGERED, ThreeCandleState.TARGET_TRIGGERED) and setup.has_active_position:
-                exit_reason_label = "STOP_LOSS" if setup.state == ThreeCandleState.STOP_LOSS_TRIGGERED else "TARGET"
-                if is_paper:
-                    _execute_paper_exit(db, engine, tick, exit_reason=exit_reason_label)
-                else:
-                    _execute_live_exit(db, engine, tick, exit_reason=exit_reason_label)
-
+            _execute(db)
         except Exception as exc:
             logger.exception("Error in strategy execution bridge: %s", exc)
+    else:
+        with SessionLocal() as session:
+            try:
+                _execute(session)
+            except Exception as exc:
+                logger.exception("Error in strategy execution bridge: %s", exc)
 
 
 def _check_risk_guardrails_and_square_off(db: SessionLocal, engine: ThreeCandleStrategyEngine, is_paper: bool = True) -> None:
@@ -140,8 +163,29 @@ def _execute_paper_entry(
     """Simulates realistic market BUY order fill for the selected NIFTY option."""
     setup = engine.setup
 
-    # Verify selected option contract
+    # Verify selected option contract (auto-select ATM contract if none selected)
     selected = get_selected_contract(db)
+    if selected is None:
+        try:
+            from app.options.service import build_simulated_master, select_contract, get_nifty_market_expiries
+            from app.options.schemas import SimulatedMasterRequest
+            expiries = get_nifty_market_expiries()
+            exp_date = expiries[0]["date"]
+            spot_val = setup.last_tick_price or Decimal("25850.00")
+            req = SimulatedMasterRequest(
+                reference_spot=spot_val,
+                strike_step=Decimal("50"),
+                lot_size=65,
+                expiry=exp_date,
+                option_type="CE",
+            )
+            snapshot_id, contracts, snapshot, entries = build_simulated_master(db, req)
+            atm_entry = next(e for e in entries if e.is_atm)
+            select_contract(db, snapshot_id, atm_entry.instrument_identifier)
+            selected = get_selected_contract(db)
+        except Exception as sel_err:
+            logger.warning("Could not auto-select option contract: %s", sel_err)
+
     if selected is None:
         setup.status_message = "Paper entry blocked: No option contract selected"
         logger.warning(setup.status_message)

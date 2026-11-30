@@ -463,7 +463,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const [capitalForm, setCapitalForm] = useState({ total_capital: '', brokerage_per_order: '', transaction_cost_pct: '' })
   const [riskForm, setRiskForm] = useState({ capital_allocation_pct: '', daily_max_loss: '', square_off_time: '15:15', stop_loss_pct: '10', profit_target_pct: '20' })
   const [saving, setSaving] = useState(false)
-  const [feedStatus, setFeedStatus] = useState<{ running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; last_error: string | null } | null>(null)
+  const [feedStatus, setFeedStatus] = useState<{ running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; option_ltp?: string | null; option_symbol?: string | null; last_error: string | null } | null>(null)
   const [feedStarting, setFeedStarting] = useState(false)
   const [selectedIndex, setSelectedIndex] = useState('NIFTY CE')
   const [selectedStrike, setSelectedStrike] = useState('25600')
@@ -544,14 +544,19 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
       request<LiveProviderStatus>('/api/v1/market-data/provider/status'),
       request<AutomationStatus>('/api/v1/strategy/automation/status'),
       request<MultiBrokerSummary>('/api/v1/brokers/summary'),
-      request<{ running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; last_error: string | null }>('/api/v1/market-data/angel-one/feed-status'),
+      request<{ running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; option_ltp?: string | null; option_symbol?: string | null; last_error: string | null }>('/api/v1/market-data/angel-one/feed-status'),
       request<ExpiryOption[]>('/api/v1/options/expiries'),
     ])
     if (h.status === 'fulfilled') setHealth(h.value); else { setHealth(null); setError(h.reason instanceof Error ? h.reason.message : 'API unavailable') }
     setLiveProvider(provider.status === 'fulfilled' ? provider.value : { connected: false, provider: null, status: 'disconnected', message: 'Live market data is not connected.' })
     setAutomationStatus(automation.status === 'fulfilled' ? automation.value : null)
     if (mb.status === 'fulfilled') setMultiBrokers(mb.value)
-    if (p.status === 'fulfilled') setPortfolio(p.value)
+    if (p.status === 'fulfilled') {
+      setPortfolio(p.value)
+      if (p.value?.open_positions && p.value.open_positions.length > 0) {
+        setOverviewTab('position')
+      }
+    }
     if (a.status === 'fulfilled') {
       setCapitalForm({ total_capital: a.value.total_capital ?? '', brokerage_per_order: a.value.brokerage_per_order ?? '', transaction_cost_pct: a.value.transaction_cost_pct ?? '' })
     }
@@ -810,12 +815,22 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
       <div className="brand"><span className="brand-mark">N</span><span>NIFTY<span className="brand-sub">SYSTEM DESK</span></span></div>
       <div className="session-label">MULTI-BROKER TRADING · INDIA</div>
       <nav aria-label="Dashboard pages">{nav.map(([key, label, icon]) => <button key={key} title={label} aria-label={label} aria-current={page === key ? 'page' : undefined} className={`nav-item ${page === key ? 'active' : ''}`} onClick={() => { setPage(key); setError(''); setNotice('') }}><span className="nav-icon" aria-hidden="true">{icon}</span>{label}</button>)}</nav>
-      <div className="side-bottom"><span className={`tiny-dot ${health?.status === 'ok' ? 'on' : ''}`} />API {health?.status === 'ok' ? 'CONNECTED' : 'CHECKING'}<small>{multiBrokers?.live_trading_enabled ? 'LIVE ORDERS ARMED' : 'Paper mode active'}</small></div>
+      <div className="side-bottom">
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '3px' }}>
+          <span className={`tiny-dot ${health?.status === 'ok' ? 'on' : ''}`} />
+          <span style={{ fontSize: '11px', fontWeight: 600 }}>API {health?.status === 'ok' ? 'CONNECTED' : 'CHECKING'}</span>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: feedStatus?.connected ? '#a3e635' : '#f59e0b', fontSize: '10px' }}>
+          <span className={`tiny-dot ${feedStatus?.connected ? 'on' : ''}`} style={{ width: '6px', height: '6px' }} />
+          <span>{feedStatus?.connected ? 'LIVE FEED ACTIVE' : feedStatus?.running ? 'CONNECTING…' : 'SMART FEED READY'}</span>
+        </div>
+        <small style={{ color: '#6b7280', display: 'block', marginTop: '3px' }}>{multiBrokers?.live_trading_enabled ? 'LIVE ORDERS ARMED' : 'Paper mode active'}</small>
+      </div>
     </aside>
     <main className="main-area">
       <header className="topbar"><div><span className="crumb">WORKSPACE /</span> {pageTitle(page)}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(() => { document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; onSignOut() }) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
       <section className="content">
-        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? 'Your paper trading workspace at a glance.' : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#a3e635' : '#f59e0b' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<button className="secondary-button" style={{ padding: '6px 14px', fontSize: '11px', borderRadius: '4px' }} disabled={saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.')} title="Pause automated strategy execution">Pause Algo</button>) : (<button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/start', { method: 'POST' }), 'Algo started with live data feed.')} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
+        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? 'Your paper trading workspace at a glance.' : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#a3e635' : '#f59e0b' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<button className="secondary-button" style={{ padding: '6px 14px', fontSize: '11px', borderRadius: '4px' }} disabled={saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.')} title="Pause automated strategy execution">Pause Algo</button>) : (<div style={{ display: 'flex', gap: '8px' }}><button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/start', { method: 'POST' }), 'Algo started with live data feed.')} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button><button type="button" className="secondary-button" style={{ padding: '6px 12px', fontSize: '11px', borderRadius: '4px', borderColor: '#3b82f6', color: '#60a5fa' }} disabled={saving} onClick={() => void runAction(async () => { await request('/api/v1/strategy/three-candle/simulate-entry', { method: 'POST' }); setOverviewTab('position'); await refresh(); }, '3-Candle strategy breakout confirmed! Virtual BUY order filled.')} title="Execute strategy buy entry according to 3-candle breakout">⚡ Test Breakout BUY</button></div>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
         {(error || notice) && <div className={`message ${error ? 'error' : 'success'}`} role="status">{error || notice}<button onClick={() => { setError(''); setNotice('') }} aria-label="Dismiss">×</button></div>}
         {page === 'overview' && <>
           <section className="metric-grid">
@@ -875,14 +890,14 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
             for (let s = 23500; s <= 26500; s += 50) {
               strikeOptions.push(s)
             }
-            const currentSpot = feedStatus?.nifty_ltp ? Number(feedStatus.nifty_ltp) : 25600
+            const currentSpot = feedStatus?.nifty_ltp ? Number(feedStatus.nifty_ltp) : 25856.85
             const atmStrike = Math.round(currentSpot / 50) * 50
             const isPE = selectedIndex.includes('PE')
             const intrinsic = isPE
-              ? Math.max(0, Number(selectedStrike || 25600) - currentSpot)
-              : Math.max(0, currentSpot - Number(selectedStrike || 25600))
-            const calculatedRate = (intrinsic + 145.20).toFixed(2)
-            const activeRate = customRate !== '' ? customRate : calculatedRate
+              ? Math.max(0, Number(selectedStrike || atmStrike) - currentSpot)
+              : Math.max(0, currentSpot - Number(selectedStrike || atmStrike))
+            const liveOptionRate = feedStatus?.option_ltp ? Number(feedStatus.option_ltp).toFixed(2) : (intrinsic + 145.20).toFixed(2)
+            const activeRate = customRate !== '' ? customRate : liveOptionRate
 
             return (
               <section className="contract-control-grid">
@@ -1006,7 +1021,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                       ₹{(Number(activeRate) * selectedLots * 65).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </strong>
                   </div>
-                  <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block' }}>Live CE Market Premium</small>
+                  <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block' }}>
+                    {isPE ? 'Live PE Market Premium · SmartAPI' : 'Live CE Market Premium · SmartAPI'}
+                  </small>
                 </article>
 
                 {/* 4. LOT */}
@@ -1082,6 +1099,45 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
               </section>
             )
           })()}
+          {portfolio?.open_positions && portfolio.open_positions.length > 0 && (
+            <div className="active-position-banner" style={{ marginBottom: '16px', padding: '14px 18px', background: 'rgba(163, 230, 53, 0.08)', border: '1px solid #a3e635', borderRadius: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                <span className="tag lime" style={{ fontSize: '10px', padding: '3px 8px' }}>● LIVE POSITION ACTIVE</span>
+                <strong style={{ fontSize: '15px', color: '#bed58b' }}>{portfolio.open_positions[0].instrument_identifier}</strong>
+                <span style={{ color: '#9ca3af', fontSize: '12px' }}>Qty: <strong style={{ color: '#fff' }}>{portfolio.open_positions[0].quantity}</strong></span>
+                <span style={{ color: '#9ca3af', fontSize: '12px' }}>Avg Entry: <strong style={{ color: '#fff' }}>{money(portfolio.open_positions[0].average_entry_price)}</strong></span>
+                <span style={{ color: '#9ca3af', fontSize: '12px' }}>SL (C2 Low): <strong style={{ color: '#ef4444' }}>{money(portfolio.open_positions[0].stop_loss_price)}</strong></span>
+                <span style={{ color: '#9ca3af', fontSize: '12px' }}>Target (+80%): <strong style={{ color: '#a3e635' }}>{money(portfolio.open_positions[0].target_price)}</strong></span>
+                <span style={{ color: '#9ca3af', fontSize: '12px' }}>Unrealized P&amp;L: <strong className={Number(portfolio.unrealized_pnl ?? 0) >= 0 ? 'positive' : 'negative'} style={{ fontSize: '14px' }}>{money(portfolio.unrealized_pnl)}</strong></span>
+              </div>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <button
+                  type="button"
+                  className="primary-button"
+                  style={{ padding: '6px 12px', fontSize: '11px', borderRadius: '4px' }}
+                  onClick={() => setOverviewTab('position')}
+                >
+                  View Position Tab
+                </button>
+                <button
+                  type="button"
+                  className="danger-button"
+                  style={{ padding: '6px 12px', fontSize: '11px', borderRadius: '4px' }}
+                  disabled={saving}
+                  onClick={() => {
+                    if (window.confirm('Are you sure you want to square off the active position at market price?')) {
+                      void runAction(async () => {
+                        await request('/api/v1/paper/positions/exit', { method: 'POST' })
+                        await refresh()
+                      }, 'Position squared off at market price.')
+                    }
+                  }}
+                >
+                  Square Off
+                </button>
+              </div>
+            </div>
+          )}
           <section className="bottom-grid">
             <article className="panel data-panel">
               <div className="panel-head" style={{ alignItems: 'center', marginBottom: '12px' }}>

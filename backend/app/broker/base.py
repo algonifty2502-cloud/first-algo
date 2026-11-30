@@ -174,6 +174,10 @@ class BrokerAdapter(ABC):
     @abstractmethod
     def display_name(self) -> str: ...
 
+    def is_connected(self) -> bool:
+        """Returns True if broker session is actively authenticated."""
+        return getattr(self, "_connected", False)
+
     @abstractmethod
     def authenticate(self, credentials: dict[str, Any]) -> BrokerAuthResult:
         """Authenticate with broker API using official auth protocol."""

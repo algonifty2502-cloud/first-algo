@@ -161,8 +161,8 @@ def select_contract(
     snapshot = db.get(OptionMasterSnapshotRecord, snapshot_id)
     if entry is None or contract is None or snapshot is None:
         raise ContractSelectionError("contract is not present in the selected simulated master snapshot")
-    if contract.underlying != "NIFTY" or contract.segment != "OPTIONS" or contract.option_type != "CE":
-        raise ContractSelectionError("only NIFTY options call contracts are supported")
+    if contract.underlying != "NIFTY" or contract.segment != "OPTIONS" or contract.option_type not in ("CE", "PE"):
+        raise ContractSelectionError("only NIFTY options contracts (CE / PE) are supported")
     if not entry.is_atm:
         raise ContractSelectionError("selected contract must be marked ATM in the chosen snapshot")
     if contract.expiry < session_date:
