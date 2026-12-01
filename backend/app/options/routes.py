@@ -100,5 +100,9 @@ def read_market_expiries(
     underlying: str = "NIFTY",
     count: int = Query(default=10, ge=1, le=24),
 ) -> list[dict]:
-    """Fetch live market option expiries (NSE weekly and monthly Thursdays)."""
+    """Fetch live market option expiries directly from official Angel One SmartAPI NFO instruments."""
+    from app.options.live_market_service import live_option_service
+    live_exps = live_option_service.get_live_expiries(count=count)
+    if live_exps:
+        return [e.model_dump() for e in live_exps]
     return get_nifty_market_expiries(underlying=underlying, count=count)

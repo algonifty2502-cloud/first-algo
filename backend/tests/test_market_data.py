@@ -137,3 +137,44 @@ def test_database_duplicate_prevention_is_idempotent() -> None:
     assert first == 1
     assert duplicate == 0
     assert total == 1
+
+
+def test_candle_aggregator_maintains_separate_state_for_underlying_and_option() -> None:
+    from app.market_data.candle_aggregator import LiveCandleAggregator
+    from app.market_data.angel_one_feed import LiveTick
+
+    aggregator = LiveCandleAggregator()
+    now = datetime(2026, 11, 30, 9, 16, 0, tzinfo=timezone.utc)
+
+    # Ingest tick for NIFTY 50
+    tick_nifty = LiveTick(
+        token="26000",
+        exchange_type=1,
+        last_traded_price=Decimal("24812.50"),
+        exchange_timestamp=now,
+        volume=100,
+    )
+    res_nifty = aggregator.process_tick(tick_nifty, instrument_override="NIFTY 50")
+    assert res_nifty["type"] == "candle_update"
+    assert res_nifty["ltp"] == "24812.50"
+
+    # Ingest tick for CE Option
+    tick_opt = LiveTick(
+        token="99999",
+        exchange_type=2,
+        last_traded_price=Decimal("152.40"),
+        exchange_timestamp=now,
+        volume=25,
+    )
+    res_opt = aggregator.process_tick(tick_opt, instrument_override="SIM:NIFTY:20261203:25850:CE")
+    assert res_opt["type"] == "candle_update"
+    assert res_opt["ltp"] == "152.40"
+
+    # Verify state isolation
+    nifty_state = aggregator.get_live_state("NIFTY 50")
+    opt_state = aggregator.get_live_state("SIM:NIFTY:20261203:25850:CE")
+
+    assert nifty_state["ltp"] == "24812.50"
+    assert opt_state["ltp"] == "152.40"
+    assert nifty_state["instrument_id"] == "NIFTY 50"
+    assert opt_state["instrument_id"] == "SIM:NIFTY:20261203:25850:CE"

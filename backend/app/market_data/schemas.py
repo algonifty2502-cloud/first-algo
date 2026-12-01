@@ -32,7 +32,7 @@ class Candle(BaseModel):
 class CandleResponse(Candle):
     instrument_id: str
     timeframe_minutes: Literal[1, 5, 15]
-    source: Literal["historical", "simulated", "mixed"]
+    source: Literal["historical", "simulated", "mixed", "angel_one"]
 
 
 class CandleBatchResult(BaseModel):

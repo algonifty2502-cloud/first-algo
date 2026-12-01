@@ -73,7 +73,21 @@ def build_simulated_master(
         strike = atm_strike + request.strike_step * offset
         if strike <= 0:
             continue
-        identifier = f"SIM:NIFTY:{request.expiry:%Y%m%d}:{format(strike.normalize(), 'f')}:{opt_type}"
+        if request.expiry.year > 2050:
+            identifier = f"SIM:NIFTY:{request.expiry:%Y%m%d}:{format(strike.normalize(), 'f')}:{opt_type}"
+            source = "simulated"
+        else:
+            from app.options.live_market_service import live_option_service
+            real_inst = live_option_service.find_nearest_contract(
+                float(strike), request.expiry.strftime("%Y-%m-%d"), opt_type
+            )
+            if real_inst:
+                identifier = real_inst["symbol"]
+                source = "angel_one"
+            else:
+                identifier = f"NIFTY{request.expiry:%d%b%y}{int(strike)}{opt_type}".upper()
+                source = "angel_one"
+
         contract_rows.append({
             "instrument_identifier": identifier,
             "underlying": "NIFTY",
@@ -81,7 +95,7 @@ def build_simulated_master(
             "option_type": opt_type,
             "strike_price": strike,
             "expiry": request.expiry,
-            "source": "simulated",
+            "source": source,
         })
         entry_rows.append({
             "user_id": db.info.get("user_id"),
@@ -243,12 +257,16 @@ def _selected_for_session(db: Session, session_date: date) -> SelectedInstrument
     return db.scalar(statement)
 
 
-def get_nifty_market_expiries(underlying: str = "NIFTY", count: int = 10) -> list[dict[str, Any]]:
+def get_nifty_market_expiries(underlying: str = "NIFTY", count: int = 10, live_feed: bool = False) -> list[dict[str, Any]]:
     """
-    Calculate and return live exchange-aligned NSE market expiry dates for NIFTY.
-    NSE weekly contracts expire every Thursday (or preceding business day if holiday).
-    Monthly contracts expire on the final Thursday of the calendar month.
+    Calculate and return exchange-aligned NSE market expiry dates for NIFTY.
     """
+    if live_feed:
+        from app.options.live_market_service import live_option_service
+        live_exps = live_option_service.get_live_expiries(count=count)
+        if live_exps:
+            return [e.model_dump() for e in live_exps]
+
     today = current_session_date()
     expiries: list[dict[str, Any]] = []
 

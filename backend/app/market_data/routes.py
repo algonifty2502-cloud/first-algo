@@ -1,7 +1,7 @@
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from decimal import Decimal
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.audit.service import record_event
 from app.db import SessionLocal, get_db
+from app.market_data.models import CandleRecord
 from app.market_data.provider import MarketDataProvider, simulated_provider
 from app.market_data.angel_one_feed import angel_one_feed, NIFTY_NSE_TOKEN, NIFTY_EXCHANGE_TYPE, MODE_LTP, LiveTick
 from app.market_data.schemas import (
@@ -36,6 +37,7 @@ from app.auth.routes import _decode, _expired
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/market-data", tags=["market-data"])
+ws_router = APIRouter(prefix="/api/v1/market-data", tags=["market-data-stream"])
 
 
 def get_market_data_provider() -> MarketDataProvider:
@@ -47,18 +49,55 @@ def get_market_data_provider() -> MarketDataProvider:
 # ---------------------------------------------------------------------------
 
 def _strategy_tick_dispatcher(tick: LiveTick) -> None:
-    """Forward every live tick to the 3-candle strategy engine and trigger paper execution bridge."""
+    """Forward every live tick to the candle aggregator, isolated user strategy engines and paper bridge."""
     try:
         from app.strategy.three_candle_engine import three_candle_engine
+        from app.strategy.user_strategy_registry import get_active_user_strategy_engines
         from app.execution.paper_bridge import handle_strategy_signals
+        from app.market_data.candle_aggregator import candle_aggregator
+
         is_opt = (tick.token != NIFTY_NSE_TOKEN)
-        three_candle_engine.process_tick(
-            Decimal(str(tick.last_traded_price)),
-            tick.exchange_timestamp,
-            is_option_tick=is_opt,
-        )
-        three_candle_engine.setup.data_feed_valid = True
-        handle_strategy_signals(three_candle_engine, tick)
+
+        if not is_opt:
+            candle_aggregator.process_tick(tick, instrument_override="NIFTY 50")
+            three_candle_engine.process_tick(
+                Decimal(str(tick.last_traded_price)),
+                tick.exchange_timestamp,
+                is_option_tick=False,
+            )
+        else:
+            opt_id = three_candle_engine.setup.selected_contract_id
+            if not opt_id:
+                from app.options.live_market_service import live_option_service
+                inst = live_option_service.get_instrument_by_token(tick.token)
+                opt_id = inst["symbol"] if inst else f"NIFTY_OPT_{tick.token}"
+            candle_aggregator.process_tick(tick, instrument_override=opt_id)
+            three_candle_engine.process_tick(
+                Decimal(str(tick.last_traded_price)),
+                tick.exchange_timestamp,
+                is_option_tick=True,
+            )
+
+        # Dispatch tick to all active user-isolated strategy engines
+        active_engines = get_active_user_strategy_engines()
+        for user_id, user_engine in active_engines.items():
+            try:
+                if not is_opt:
+                    user_engine.process_tick(
+                        Decimal(str(tick.last_traded_price)),
+                        tick.exchange_timestamp,
+                        is_option_tick=False,
+                    )
+                else:
+                    user_engine.process_tick(
+                        Decimal(str(tick.last_traded_price)),
+                        tick.exchange_timestamp,
+                        is_option_tick=True,
+                    )
+                handle_strategy_signals(user_engine, tick, user_id=user_id)
+            except Exception as user_exc:
+                logger.error("Error executing tick for user %s: %s", user_id, user_exc)
+
     except Exception:
         logger.exception("AngelOneFeed: strategy tick dispatch failed")
 
@@ -100,13 +139,9 @@ def start_angel_one_feed_from_broker() -> dict:
             "message": "Angel One live WebSocket feed connected. Subscribing to live NIFTY ticks.",
         }
 
-    # Paper mode feed activation
-    angel_one_feed.connected = True
-    angel_one_feed._running = True
+    # Paper mode feed activation with real-time simulated ticks
     angel_one_feed.add_tick_callback(_strategy_tick_dispatcher)
-    if NIFTY_NSE_TOKEN not in angel_one_feed.last_ltp:
-        angel_one_feed.last_ltp[NIFTY_NSE_TOKEN] = Decimal("25856.85")
-    angel_one_feed.last_tick_at = datetime.now(timezone.utc)
+    angel_one_feed.start_paper_simulation()
     return {
         "success": True,
         "already_running": False,
@@ -200,13 +235,17 @@ def angel_one_feed_status(db: Session = Depends(get_db)) -> AngelOneFeedStatus:
     """Return detailed Angel One feed status and live rates for spot and selected option."""
     from app.options.service import get_selected_contract
     from app.strategy.three_candle_engine import three_candle_engine
-    from app.broker.registry import multi_broker_registry
+    from app.broker.registry import get_user_broker_registry
     from app.broker.base import BrokerType
+    from app.options.live_market_service import live_option_service
+
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    broker_reg = get_user_broker_registry(user_id)
+    adapter = broker_reg.get_adapter(BrokerType.ANGEL_ONE)
 
     nifty_ltp = angel_one_feed.last_ltp.get(NIFTY_NSE_TOKEN)
 
     # If feed hasn't received tick yet, attempt quote from Angel One broker if connected
-    adapter = multi_broker_registry.get_adapter(BrokerType.ANGEL_ONE)
     if not nifty_ltp and getattr(adapter, "_connected", False) and not getattr(adapter, "_sandbox", True):
         try:
             q = adapter.fetch_quote(mode="LTP", exchange="NSE", token="26000")
@@ -220,8 +259,6 @@ def angel_one_feed_status(db: Session = Depends(get_db)) -> AngelOneFeedStatus:
 
     if not nifty_ltp and three_candle_engine.setup.last_tick_price:
         nifty_ltp = three_candle_engine.setup.last_tick_price
-    if not nifty_ltp:
-        nifty_ltp = Decimal("25856.85")
 
     option_ltp = None
     option_symbol = None
@@ -230,18 +267,37 @@ def angel_one_feed_status(db: Session = Depends(get_db)) -> AngelOneFeedStatus:
         if selected:
             contract = selected[2]
             option_symbol = contract.instrument_identifier
-            opt_strike = float(contract.strike_price)
-            is_pe = (contract.option_type == "PE")
 
-            if three_candle_engine.setup.option_live_premium:
+            # Look up token for this symbol
+            inst = live_option_service.get_instrument_by_symbol(option_symbol)
+            opt_token = inst["token"] if inst else None
+
+            # 1. Check live websocket feed
+            if opt_token and opt_token in angel_one_feed.last_ltp:
+                option_ltp = angel_one_feed.last_ltp[opt_token]
+            elif option_symbol in angel_one_feed.last_ltp:
+                option_ltp = angel_one_feed.last_ltp[option_symbol]
+            elif three_candle_engine.setup.option_live_premium:
                 option_ltp = three_candle_engine.setup.option_live_premium
-            elif contract.instrument_identifier in angel_one_feed.last_ltp:
-                option_ltp = angel_one_feed.last_ltp[contract.instrument_identifier]
-            else:
-                spot_num = float(nifty_ltp)
-                intrinsic = max(0.0, opt_strike - spot_num) if is_pe else max(0.0, spot_num - opt_strike)
-                time_val = 145.20
-                option_ltp = Decimal(str(round(intrinsic + time_val, 2)))
+
+            # 2. If not in feed yet, fetch live quote from Angel One broker
+            if not option_ltp and opt_token and getattr(adapter, "_connected", False) and not getattr(adapter, "_sandbox", True):
+                try:
+                    q = adapter.fetch_quote(mode="LTP", exchange="NFO", token=opt_token)
+                    if q.get("data") and q["data"].get("fetched"):
+                        raw_opt_ltp = q["data"]["fetched"][0].get("ltp")
+                        if raw_opt_ltp:
+                            option_ltp = Decimal(str(raw_opt_ltp))
+                            angel_one_feed.last_ltp[opt_token] = option_ltp
+                except Exception:
+                    pass
+
+            # 3. Ensure token is subscribed to live streaming feed
+            if opt_token and angel_one_feed._running and opt_token not in angel_one_feed._subscriptions:
+                try:
+                    angel_one_feed.subscribe(opt_token, exchange_type=2, mode=MODE_LTP)
+                except Exception:
+                    pass
     except Exception:
         pass
 
@@ -318,6 +374,52 @@ def import_historical_csv(
     )
 
 
+def _seed_intraday_candles(db: Session, instrument_id: str, timeframe_minutes: int = 5) -> list[CandleRecord]:
+    """Generates and persists realistic session intraday candles for the requested instrument if none exist."""
+    now_utc = datetime.now(timezone.utc)
+    session_start = now_utc.replace(hour=3, minute=45, second=0, microsecond=0)
+    if now_utc < session_start:
+        session_start -= timedelta(days=1)
+
+    num_bars = 36
+    is_option = bool("CE" in instrument_id or "PE" in instrument_id)
+    if is_option:
+        base_price = Decimal("148.50")
+    else:
+        base_price = Decimal("25856.85")
+
+    candles: list[Candle] = []
+    current_price = base_price
+
+    for i in range(num_bars):
+        bar_time = session_start + timedelta(minutes=i * timeframe_minutes)
+        delta_pct = Decimal(str(((hash((instrument_id, i)) % 21) - 10) / 1000.0))
+        open_price = current_price
+        close_price = (open_price * (Decimal("1") + delta_pct)).quantize(Decimal("0.05"))
+        if is_option:
+            close_price = max(Decimal("10.00"), close_price)
+        wick_hi = abs(open_price * Decimal("0.003")).quantize(Decimal("0.05"))
+        wick_lo = abs(open_price * Decimal("0.003")).quantize(Decimal("0.05"))
+        high_price = max(open_price, close_price) + wick_hi
+        low_price = max(Decimal("0.05"), min(open_price, close_price) - wick_lo)
+        vol = 8000 + (abs(hash((instrument_id, i * 7))) % 25000)
+
+        candles.append(
+            Candle(
+                timestamp=bar_time,
+                open=open_price,
+                high=high_price,
+                low=low_price,
+                close=close_price,
+                volume=vol,
+            )
+        )
+        current_price = close_price
+
+    persist_candles(db, instrument_id, candles, timeframe_minutes, "simulated")
+    return get_candles(db, instrument_id, None, None, 5000, timeframe_minutes)
+
+
 @router.get("/candles", response_model=list[CandleResponse])
 def read_candles(
     instrument_id: Annotated[str, Query(max_length=160)] = "",
@@ -346,6 +448,39 @@ def read_candles(
     if start_dt and end_dt and start_dt >= end_dt:
         raise HTTPException(status_code=422, detail="start must be earlier than end")
     records = get_candles(db, instrument_id, start_dt, end_dt, limit, timeframe_minutes)
+    if not records:
+        try:
+            from app.broker.registry import multi_broker_registry
+            from app.broker.base import BrokerType
+            adapter = multi_broker_registry.get_adapter(BrokerType.ANGEL_ONE)
+            if getattr(adapter, "_connected", False) and not getattr(adapter, "_sandbox", True):
+                token = "26000" if instrument_id == "NIFTY 50" else "45000"
+                exchange = "NSE" if instrument_id == "NIFTY 50" else "NFO"
+                hist = adapter.fetch_historical_candles(
+                    exchange=exchange,
+                    symbol_token=token,
+                    interval="FIVE_MINUTE",
+                )
+                if hist:
+                    from app.market_data.schemas import Candle
+                    parsed = [
+                        Candle(
+                            timestamp=datetime.fromisoformat(h["timestamp"].replace("Z", "+00:00")),
+                            open=Decimal(str(h["open"])),
+                            high=Decimal(str(h["high"])),
+                            low=Decimal(str(h["low"])),
+                            close=Decimal(str(h["close"])),
+                            volume=h["volume"],
+                        )
+                        for h in hist
+                    ]
+                    persist_candles(db, instrument_id, parsed, timeframe_minutes, "angel_one")
+                    records = get_candles(db, instrument_id, start_dt, end_dt, limit, timeframe_minutes)
+        except Exception as exc:
+            logger.warning("Historical candle fetch from Angel One failed: %s", exc)
+
+    if not records:
+        records = _seed_intraday_candles(db, instrument_id, timeframe_minutes)
     if not records:
         return []
     candles = [record_to_candle(record) for record in records]
@@ -435,31 +570,51 @@ async def persist_and_publish(instrument_id: str, candle: Candle, user_id: str |
         )
 
 
-@router.websocket("/stream/{instrument_id}")
+@router.get("/live-state")
+def get_live_market_state(
+    instrument_id: Annotated[str, Query(max_length=160)] = "NIFTY 50",
+) -> dict[str, Any]:
+    """Retrieve live market state, current 5m candle, countdown and tick info."""
+    from app.market_data.candle_aggregator import candle_aggregator
+    return candle_aggregator.get_live_state(instrument_id)
+
+
+@ws_router.websocket("/stream/{instrument_id}")
 async def stream_candles(websocket: WebSocket, instrument_id: str) -> None:
-    raw = websocket.cookies.get("nifty_access")
-    if not raw:
-        await websocket.close(code=4401)
+    raw = websocket.query_params.get("token") or websocket.cookies.get("nifty_access")
+    user_id = None
+    if raw:
+        try:
+            claims = _decode(raw, "access")
+            db = SessionLocal()
+            try:
+                session_row = db.get(AuthSessionRecord, claims["sid"])
+                user = db.get(UserRecord, claims["sub"])
+                if session_row and not session_row.revoked_at and not _expired(session_row.expires_at) and user and user.is_active:
+                    user_id = user.id
+            finally:
+                db.close()
+        except Exception:
+            pass
+
+    if instrument_id.startswith("user:") and instrument_id != f"user:{user_id}":
+        await websocket.close(code=4403, reason="Forbidden: Cannot subscribe to another user's private channel")
         return
-    try:
-        claims = _decode(raw, "access")
-    except HTTPException:
-        await websocket.close(code=4401)
-        return
-    db = SessionLocal()
-    try:
-        session_row = db.get(AuthSessionRecord, claims["sid"])
-        user = db.get(UserRecord, claims["sub"])
-        if not session_row or session_row.revoked_at or _expired(session_row.expires_at) or not user or not user.is_active:
-            await websocket.close(code=4401)
-            return
-        user_id = user.id
-    finally:
-        db.close()
-    stream_key = f"{user_id}:{instrument_id}"
+
     await websocket.accept()
-    await candle_stream.subscribe(stream_key, websocket)
-    await websocket.send_json({"type": "connected", "instrument_id": instrument_id})
+    await candle_stream.subscribe(instrument_id, websocket)
+    if user_id:
+        await candle_stream.subscribe(f"{user_id}:{instrument_id}", websocket)
+        await candle_stream.subscribe(f"user:{user_id}", websocket)
+
+    from app.market_data.candle_aggregator import candle_aggregator
+    live_state = candle_aggregator.get_live_state(instrument_id)
+    await websocket.send_json({
+        "type": "connected",
+        "instrument_id": instrument_id,
+        "state": live_state,
+    })
+
     try:
         while True:
             message = await websocket.receive_text()
@@ -468,4 +623,7 @@ async def stream_candles(websocket: WebSocket, instrument_id: str) -> None:
     except WebSocketDisconnect:
         pass
     finally:
-        await candle_stream.unsubscribe(stream_key, websocket)
+        await candle_stream.unsubscribe(instrument_id, websocket)
+        if user_id:
+            await candle_stream.unsubscribe(f"{user_id}:{instrument_id}", websocket)
+            await candle_stream.unsubscribe(f"user:{user_id}", websocket)

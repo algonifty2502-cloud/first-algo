@@ -176,6 +176,93 @@ class AngelOneFeed:
         logger.info("AngelOneFeed: background thread started")
         return True
 
+    def start_paper_simulation(
+        self,
+        nifty_base: Decimal = Decimal("25856.85"),
+        option_base: Decimal = Decimal("152.05"),
+        option_token: str = "SIM_OPT",
+    ) -> bool:
+        """
+        Starts a realistic real-time simulation thread for paper trading mode.
+        Emits live ticks for NIFTY and the active option contract every 2s.
+        """
+        if self._running and self.connected:
+            return True
+        self._running = True
+        self.connected = True
+        self._thread = threading.Thread(
+            target=self._run_paper_simulation,
+            args=(nifty_base, option_base, option_token),
+            name="angel-one-paper-sim",
+            daemon=True,
+        )
+        self._thread.start()
+        logger.info("AngelOneFeed: paper simulation tick thread started")
+        return True
+
+    def _run_paper_simulation(
+        self,
+        nifty_base: Decimal,
+        option_base: Decimal,
+        option_token: str,
+    ) -> None:
+        """Emits continuous realistic ticks for NIFTY and Option in paper mode."""
+        import random
+        cur_nifty = nifty_base
+        cur_opt = option_base
+        vol_nifty = 2500000
+        vol_opt = 350000
+
+        while self._running:
+            try:
+                time.sleep(2.0)
+                now_utc = datetime.now(timezone.utc)
+
+                # NIFTY tick
+                delta_nifty = Decimal(str(round(random.uniform(-3.5, 3.5), 2)))
+                cur_nifty = (cur_nifty + delta_nifty).quantize(Decimal("0.05"))
+                vol_nifty += random.randint(50, 400)
+                nifty_tick = LiveTick(
+                    token=NIFTY_NSE_TOKEN,
+                    exchange_type=NIFTY_EXCHANGE_TYPE,
+                    last_traded_price=cur_nifty,
+                    best_bid=cur_nifty - Decimal("0.50"),
+                    best_ask=cur_nifty + Decimal("0.50"),
+                    volume=vol_nifty,
+                    exchange_timestamp=now_utc,
+                )
+                self.last_ltp[NIFTY_NSE_TOKEN] = cur_nifty
+                self.last_tick_at = now_utc
+                self.total_ticks_received += 1
+                for cb in list(self._callbacks):
+                    try:
+                        cb(nifty_tick)
+                    except Exception:
+                        pass
+
+                # Option tick
+                delta_opt = Decimal(str(round(random.uniform(-1.2, 1.2), 2)))
+                cur_opt = max(Decimal("5.00"), (cur_opt + delta_opt).quantize(Decimal("0.05")))
+                vol_opt += random.randint(10, 150)
+                opt_tick = LiveTick(
+                    token=option_token,
+                    exchange_type=2,  # NFO
+                    last_traded_price=cur_opt,
+                    best_bid=cur_opt - Decimal("0.10"),
+                    best_ask=cur_opt + Decimal("0.10"),
+                    volume=vol_opt,
+                    exchange_timestamp=now_utc,
+                )
+                self.last_ltp[option_token] = cur_opt
+                for cb in list(self._callbacks):
+                    try:
+                        cb(opt_tick)
+                    except Exception:
+                        pass
+
+            except Exception as e:
+                logger.warning("Paper sim error: %s", e)
+
     def stop(self) -> None:
         """Stop the feed gracefully."""
         self._running = False

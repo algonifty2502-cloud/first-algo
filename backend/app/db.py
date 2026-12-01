@@ -22,13 +22,13 @@ class TenantScopedMixin:
 
 engine = create_engine(
     get_settings().database_url,
-    pool_size=20,
-    max_overflow=20,
+    pool_size=10,
+    max_overflow=10,
     pool_timeout=15,
-    pool_recycle=1800,
+    pool_recycle=60,
     pool_pre_ping=True,
 )
-SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
 
 @event.listens_for(Session, "do_orm_execute")
@@ -57,11 +57,12 @@ def assign_owner_to_new_rows(session: Session, _flush_context, _instances) -> No
                 raise PermissionError("cannot create a row for another application user")
 
 
-def get_db(request: Request):
+def get_db(request: Request = None):
     session = SessionLocal()
-    user_id = getattr(request.state, "user_id", None)
-    if user_id:
-        session.info["user_id"] = user_id
+    if request is not None:
+        user_id = getattr(getattr(request, "state", None), "user_id", None)
+        if user_id:
+            session.info["user_id"] = user_id
     try:
         yield session
     finally:

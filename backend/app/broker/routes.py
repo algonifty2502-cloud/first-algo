@@ -20,7 +20,9 @@ from app.broker.base import (
     BrokerTrade,
     BrokerType,
 )
-from app.broker.registry import multi_broker_registry
+from app.broker.models import BrokerAccountConfigRecord
+from app.broker.registry import get_user_broker_registry, multi_broker_registry
+from sqlalchemy import select
 
 router = APIRouter(prefix="/api/v1/brokers", tags=["multi-broker"])
 
@@ -43,20 +45,34 @@ class EnableLiveTradingRequest(BaseModel):
 
 
 # -------------------------------------------------------------
-# Multi-Broker Registry Endpoints
+# Multi-Broker Registry Endpoints (Strictly User-Scoped)
 # -------------------------------------------------------------
 
 @router.get("/summary")
-def get_multi_broker_summary() -> dict[str, Any]:
-    """Retrieve connection and status summary for Angel One, Zerodha, and Motilal Oswal."""
-    return multi_broker_registry.get_summary()
+def get_multi_broker_summary(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Retrieve connection and status summary for Angel One, Zerodha, and Motilal Oswal for the authenticated user."""
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    registry = get_user_broker_registry(user_id)
+    return registry.get_summary()
 
 
 @router.put("/active")
-def set_active_broker(body: SetActiveBrokerRequest) -> dict[str, Any]:
-    """Select the active execution broker. Confirmed signals route ONLY to this broker."""
+def set_active_broker(body: SetActiveBrokerRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Select the active execution broker for the authenticated user."""
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    registry = get_user_broker_registry(user_id)
     try:
-        return multi_broker_registry.set_selected_broker(body.broker)
+        res = registry.set_selected_broker(body.broker)
+        # Persist active route preference in DB
+        if user_id:
+            cfg = db.scalar(select(BrokerAccountConfigRecord).where(BrokerAccountConfigRecord.broker == body.broker.value))
+            if cfg is None:
+                cfg = BrokerAccountConfigRecord(broker=body.broker.value, is_active_route=True)
+                db.add(cfg)
+            else:
+                cfg.is_active_route = True
+            db.commit()
+        return res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -64,32 +80,59 @@ def set_active_broker(body: SetActiveBrokerRequest) -> dict[str, Any]:
 @router.put("/live/enable")
 def enable_live_trading(
     body: EnableLiveTradingRequest | None = None,
+    db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Enable LIVE trading for the selected broker."""
+    """Enable LIVE trading for the authenticated user's selected broker."""
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    registry = get_user_broker_registry(user_id)
     req = body or EnableLiveTradingRequest(confirmation=False)
     if not req.confirmation:
         raise HTTPException(status_code=409, detail="Explicit user confirmation flag required to enable live trading.")
     try:
-        return multi_broker_registry.enable_live_trading(confirmation=req.confirmation)
+        res = registry.enable_live_trading(confirmation=req.confirmation)
+        if user_id:
+            active_b = registry.selected_broker.value
+            cfg = db.scalar(select(BrokerAccountConfigRecord).where(BrokerAccountConfigRecord.broker == active_b))
+            if cfg:
+                cfg.execution_mode = "LIVE"
+                cfg.live_trading_enabled = True
+                db.commit()
+        return res
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
 
 @router.put("/live/disable")
-def disable_live_trading() -> dict[str, Any]:
-    """Revert execution mode back to safe PAPER trading."""
-    return multi_broker_registry.disable_live_trading()
+def disable_live_trading(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Revert authenticated user's execution mode back to safe PAPER trading."""
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    registry = get_user_broker_registry(user_id)
+    res = registry.disable_live_trading()
+    if user_id:
+        active_b = registry.selected_broker.value
+        cfg = db.scalar(select(BrokerAccountConfigRecord).where(BrokerAccountConfigRecord.broker == active_b))
+        if cfg:
+            cfg.execution_mode = "PAPER"
+            cfg.live_trading_enabled = False
+            db.commit()
+    return res
 
 
 # -------------------------------------------------------------
-# Individual Broker Adapter Endpoints
+# Individual Broker Adapter Endpoints (Strictly User-Scoped)
 # -------------------------------------------------------------
 
 @router.post("/{broker_type}/connect")
-def connect_broker(broker_type: BrokerType, body: BrokerConnectRequest) -> dict[str, Any]:
-    """Authenticate and connect to a specific broker."""
+def connect_broker(
+    broker_type: BrokerType,
+    body: BrokerConnectRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Authenticate and connect to a specific broker for the authenticated user."""
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    registry = get_user_broker_registry(user_id)
     try:
-        adapter = multi_broker_registry.get_adapter(broker_type)
+        adapter = registry.get_adapter(broker_type)
         credentials = {
             "api_key": body.api_key,
             "client_code": body.client_code or body.api_key,
@@ -103,6 +146,29 @@ def connect_broker(broker_type: BrokerType, body: BrokerConnectRequest) -> dict[
         result = adapter.authenticate(credentials)
         if not result.success:
             raise HTTPException(status_code=400, detail=result.message)
+
+        # Persist connection state for this user
+        if user_id:
+            masked_key = f"{body.api_key[:4]}...{body.api_key[-4:]}" if len(body.api_key) > 8 else "****"
+            cfg = db.scalar(select(BrokerAccountConfigRecord).where(BrokerAccountConfigRecord.broker == broker_type.value))
+            client_code_val = getattr(result, "account_id_masked", None) or body.client_code
+            if cfg is None:
+                cfg = BrokerAccountConfigRecord(
+                    user_id=user_id,
+                    broker=broker_type.value,
+                    client_code=client_code_val,
+                    api_key_masked=masked_key,
+                    connected=True,
+                    token_expiry=result.token_expiry,
+                )
+                db.add(cfg)
+            else:
+                cfg.client_code = client_code_val
+                cfg.api_key_masked = masked_key
+                cfg.connected = True
+                cfg.token_expiry = result.token_expiry
+            db.commit()
+
         if broker_type == BrokerType.ANGEL_ONE and result.success:
             try:
                 from app.market_data.routes import start_angel_one_feed_from_broker
@@ -116,11 +182,22 @@ def connect_broker(broker_type: BrokerType, body: BrokerConnectRequest) -> dict[
 
 
 @router.post("/{broker_type}/disconnect")
-def disconnect_broker(broker_type: BrokerType) -> dict[str, Any]:
-    """Disconnect and invalidate session for a broker."""
+def disconnect_broker(broker_type: BrokerType, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Disconnect and invalidate session for a broker for the authenticated user."""
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    registry = get_user_broker_registry(user_id)
     try:
-        adapter = multi_broker_registry.get_adapter(broker_type)
+        adapter = registry.get_adapter(broker_type)
         adapter.disconnect()
+
+        # Update persisted DB config
+        if user_id:
+            cfg = db.scalar(select(BrokerAccountConfigRecord).where(BrokerAccountConfigRecord.broker == broker_type.value))
+            if cfg:
+                cfg.connected = False
+                cfg.token_expiry = None
+                db.commit()
+
         if broker_type == BrokerType.ANGEL_ONE:
             try:
                 from app.market_data.angel_one_feed import angel_one_feed
@@ -133,55 +210,67 @@ def disconnect_broker(broker_type: BrokerType) -> dict[str, Any]:
 
 
 @router.post("/{broker_type}/test-connection")
-def test_broker_connection(broker_type: BrokerType) -> dict[str, Any]:
-    """Test API connection and handshake with broker."""
+def test_broker_connection(broker_type: BrokerType, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Test API connection and handshake with broker for the authenticated user."""
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    registry = get_user_broker_registry(user_id)
     try:
-        adapter = multi_broker_registry.get_adapter(broker_type)
+        adapter = registry.get_adapter(broker_type)
         return adapter.test_connection()
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Unsupported broker: {broker_type}")
 
 
 @router.get("/{broker_type}/profile")
-def get_broker_profile(broker_type: BrokerType) -> dict[str, Any]:
+def get_broker_profile(broker_type: BrokerType, db: Session = Depends(get_db)) -> dict[str, Any]:
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    registry = get_user_broker_registry(user_id)
     try:
-        adapter = multi_broker_registry.get_adapter(broker_type)
+        adapter = registry.get_adapter(broker_type)
         return adapter.get_profile().model_dump()
     except PermissionError as exc:
         raise HTTPException(status_code=401, detail=str(exc))
 
 
 @router.get("/{broker_type}/funds")
-def get_broker_funds(broker_type: BrokerType) -> dict[str, Any]:
+def get_broker_funds(broker_type: BrokerType, db: Session = Depends(get_db)) -> dict[str, Any]:
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    registry = get_user_broker_registry(user_id)
     try:
-        adapter = multi_broker_registry.get_adapter(broker_type)
+        adapter = registry.get_adapter(broker_type)
         return adapter.get_funds().model_dump()
     except PermissionError as exc:
         raise HTTPException(status_code=401, detail=str(exc))
 
 
 @router.get("/{broker_type}/positions")
-def get_broker_positions(broker_type: BrokerType) -> list[dict[str, Any]]:
+def get_broker_positions(broker_type: BrokerType, db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    registry = get_user_broker_registry(user_id)
     try:
-        adapter = multi_broker_registry.get_adapter(broker_type)
+        adapter = registry.get_adapter(broker_type)
         return [p.model_dump() for p in adapter.get_positions()]
     except PermissionError as exc:
         raise HTTPException(status_code=401, detail=str(exc))
 
 
 @router.get("/{broker_type}/orders")
-def get_broker_orders(broker_type: BrokerType) -> list[dict[str, Any]]:
+def get_broker_orders(broker_type: BrokerType, db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    registry = get_user_broker_registry(user_id)
     try:
-        adapter = multi_broker_registry.get_adapter(broker_type)
+        adapter = registry.get_adapter(broker_type)
         return [o.model_dump() for o in adapter.get_orders()]
     except PermissionError as exc:
         raise HTTPException(status_code=401, detail=str(exc))
 
 
 @router.get("/{broker_type}/trades")
-def get_broker_trades(broker_type: BrokerType) -> list[dict[str, Any]]:
+def get_broker_trades(broker_type: BrokerType, db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    registry = get_user_broker_registry(user_id)
     try:
-        adapter = multi_broker_registry.get_adapter(broker_type)
+        adapter = registry.get_adapter(broker_type)
         return [t.model_dump() for t in adapter.get_trade_book()]
     except PermissionError as exc:
         raise HTTPException(status_code=401, detail=str(exc))

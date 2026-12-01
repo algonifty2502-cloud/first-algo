@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional
@@ -47,11 +48,13 @@ from app.strategy.three_candle_service import persist_strategy_setup
 logger = logging.getLogger(__name__)
 
 
-def is_paper_trading_mode() -> bool:
-    """Returns True if the system is operating in simulated paper trading mode."""
+def is_paper_trading_mode(user_id: Optional[str] = None) -> bool:
+    """Returns True if the system is operating in simulated paper trading mode for the user."""
     # Live trading must be explicitly enabled via multi-broker settings.
     # By default, paper trading is active and live broker orders are strictly forbidden.
-    return not multi_broker_registry.is_live_trading_enabled()
+    from app.broker.registry import get_user_broker_registry
+    registry = get_user_broker_registry(user_id)
+    return not registry.is_live_trading_enabled()
 
 
 def handle_strategy_signals(
@@ -71,21 +74,15 @@ def handle_strategy_signals(
     if not setup.data_feed_valid and not setup.has_active_position:
         return
 
-    is_paper = is_paper_trading_mode()
-
     def _execute(session):
         target_uid = user_id or getattr(setup, "user_id", None)
         if target_uid:
             session.info["user_id"] = target_uid
-        elif not session.info.get("user_id"):
-            from app.auth.models import UserRecord
-            active_user = session.scalar(
-                select(UserRecord)
-                .where((UserRecord.client_id == "VBB2502") | (UserRecord.is_active.is_(True)))
-                .order_by((UserRecord.client_id == "VBB2502").desc(), UserRecord.last_login_at.desc().nullslast())
-            )
-            if active_user:
-                session.info["user_id"] = active_user.id
+        if not session.info.get("user_id"):
+            logger.debug("Strategy execution skipped: No user_id associated with execution context.")
+            return
+
+        is_paper = is_paper_trading_mode(session.info.get("user_id"))
 
         # 1. Check Risk Guardrails (Square-off, Emergency Stop, Daily Max Loss)
         _check_risk_guardrails_and_square_off(session, engine, is_paper)
@@ -230,7 +227,7 @@ def _execute_paper_entry(
         return
 
     # Generate Paper BUY order
-    client_order_id = f"PAPER-BUY-{setup.setup_id[:8]}-{int(time.time())}"
+    client_order_id = f"PAPER-BUY-{setup.setup_id[:8]}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
     trigger_nifty_price = setup.last_tick_price or setup.entry_trigger_level
 
     order_req = PaperOrderRequest(
@@ -305,7 +302,7 @@ def _execute_paper_exit(
     slippage = (exit_price * Decimal("0.002")).quantize(Decimal("0.05"), rounding=ROUND_HALF_UP)
     simulated_exit_price = max(Decimal("0.05"), exit_price - slippage).quantize(Decimal("0.0001"))
 
-    client_order_id = f"PAPER-SELL-{exit_reason}-{setup.setup_id[:8]}-{int(time.time())}"
+    client_order_id = f"PAPER-SELL-{exit_reason}-{setup.setup_id[:8]}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
     trigger_nifty_price = setup.last_tick_price
 
     order_req = PaperOrderRequest(

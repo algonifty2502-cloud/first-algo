@@ -282,15 +282,28 @@ def refresh(request: Request, response: Response, db: Session = Depends(get_db))
 @router.post("/logout")
 def logout(request: Request, response: Response, db: Session = Depends(get_db)) -> dict:
     raw = request.cookies.get("nifty_refresh")
+    user_id = None
     if raw:
         try:
             claims = _decode(raw, "refresh")
+            user_id = claims.get("sub")
             row = db.get(AuthSessionRecord, claims["sid"])
             if row:
                 row.revoked_at = _now()
                 db.commit()
         except HTTPException:
             pass
+
+    # Clear user-scoped in-memory state on logout
+    if user_id:
+        try:
+            from app.broker.registry import clear_user_broker_registry
+            from app.strategy.user_strategy_registry import clear_user_strategy_engine
+            clear_user_broker_registry(user_id)
+            clear_user_strategy_engine(user_id)
+        except Exception:
+            pass
+
     _clear_cookies(response)
     return {"message": "Signed out"}
 

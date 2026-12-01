@@ -269,6 +269,56 @@ class AngelOneAdapter(BrokerAdapter):
         payload = {"mode": mode, "exchangeTokens": {exchange: [token]}}
         return self._smartapi_request("/rest/secure/angelbroking/market/v1/quote/", payload=payload, method="POST")
 
+    def fetch_historical_candles(
+        self,
+        exchange: str = "NSE",
+        symbol_token: str = "26000",
+        interval: str = "FIVE_MINUTE",
+        from_date: str = "",
+        to_date: str = "",
+    ) -> list[dict[str, Any]]:
+        """
+        Fetch historical candle data from official Angel One SmartAPI.
+        Intervals: ONE_MINUTE, FIVE_MINUTE, FIFTEEN_MINUTE, ONE_DAY.
+        Dates format: "YYYY-MM-DD HH:MM".
+        """
+        if not self._connected or self._sandbox:
+            return []
+        if not from_date or not to_date:
+            now = datetime.now(timezone.utc)
+            to_date = now.strftime("%Y-%m-%d %H:%M")
+            from_date = (now - timedelta(days=5)).strftime("%Y-%m-%d %H:%M")
+
+        payload = {
+            "exchange": exchange,
+            "symboltoken": str(symbol_token),
+            "interval": interval,
+            "fromdate": from_date,
+            "todate": to_date,
+        }
+        try:
+            res = self._smartapi_request(
+                "/rest/secure/angelbroking/historical/v1/getCandleData",
+                payload=payload,
+                method="POST",
+            )
+            if res.get("status") and res.get("data"):
+                candles = []
+                for item in res["data"]:
+                    if len(item) >= 5:
+                        candles.append({
+                            "timestamp": item[0],
+                            "open": float(item[1]),
+                            "high": float(item[2]),
+                            "low": float(item[3]),
+                            "close": float(item[4]),
+                            "volume": int(item[5]) if len(item) > 5 else 0,
+                        })
+                return candles
+        except Exception as exc:
+            logger.warning("Angel One fetch_historical_candles error for token %s: %s", symbol_token, exc)
+        return []
+
     def disconnect(self) -> bool:
         self._connected = False
         self._jwt_token = None

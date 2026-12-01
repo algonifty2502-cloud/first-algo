@@ -176,5 +176,38 @@ class MultiBrokerRegistry:
         return active_adapter.place_order(order, is_live=is_live)
 
 
-# Global MultiBrokerRegistry singleton instance
+# Global MultiBrokerRegistry fallback instance (for backward compatibility in tests)
 multi_broker_registry = MultiBrokerRegistry(sandbox=True)
+
+# User-scoped MultiBrokerRegistry instances for strict multi-user isolation
+_user_broker_registries: dict[str, MultiBrokerRegistry] = {}
+
+
+def get_user_broker_registry(user_id: Optional[str] = None) -> MultiBrokerRegistry:
+    """
+    Retrieve or create an isolated MultiBrokerRegistry for the authenticated user.
+    Guarantees:
+      - User X and User Y have completely independent broker connections, tokens, and execution modes.
+      - Never shares broker sessions or live trading authorization across users.
+    """
+    if not user_id:
+        return multi_broker_registry
+
+    if user_id not in _user_broker_registries:
+        _user_broker_registries[user_id] = MultiBrokerRegistry(sandbox=True)
+        logger.info("Initialized isolated MultiBrokerRegistry for user %s", user_id)
+
+    return _user_broker_registries[user_id]
+
+
+def clear_user_broker_registry(user_id: str) -> None:
+    """Disconnect and remove user's broker registry upon logout or session invalidation."""
+    reg = _user_broker_registries.pop(user_id, None)
+    if reg:
+        for adapter in reg._adapters.values():
+            try:
+                adapter.disconnect()
+            except Exception:
+                pass
+        logger.info("Cleared MultiBrokerRegistry for user %s", user_id)
+

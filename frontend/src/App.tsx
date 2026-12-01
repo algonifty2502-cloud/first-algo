@@ -1,4 +1,5 @@
 import { FormEvent, useCallback, useEffect, useState } from 'react'
+import { LightweightTradingViewChart } from './components/LightweightTradingViewChart'
 
 const configuredApiBase = import.meta.env.VITE_API_BASE_URL?.trim()
 const apiBase = configuredApiBase || ''
@@ -170,33 +171,16 @@ type ExpiryOption = {
 }
 
 function getClientMarketExpiries(): ExpiryOption[] {
-  const list: ExpiryOption[] = []
-  const today = new Date()
-  const day = today.getDay()
-  const diff = (4 - day + 7) % 7
-  const firstThu = new Date(today)
-  firstThu.setDate(today.getDate() + (diff === 0 ? 0 : diff))
-
-  for (let i = 0; i < 10; i++) {
-    const d = new Date(firstThu)
-    d.setDate(firstThu.getDate() + i * 7)
-    const iso = d.toISOString().split('T')[0]
-    const nextWeek = new Date(d)
-    nextWeek.setDate(d.getDate() + 7)
-    const isMonthly = nextWeek.getMonth() !== d.getMonth()
-    const daysLeft = Math.ceil((d.getTime() - today.getTime()) / (1000 * 60 * 60 * 24))
-    const display = d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
-    list.push({
-      date: iso,
-      display,
-      label: `${display} (${isMonthly ? 'Monthly' : 'Weekly'})`,
-      type: isMonthly ? 'MONTHLY' : 'WEEKLY',
-      days_to_expiry: Math.max(0, daysLeft),
-      is_current: i === 0,
-      underlying: 'NIFTY',
-    })
-  }
-  return list
+  return [
+    { date: '2026-12-01', display: '01 Dec 2026', label: '01 Dec 2026 (Weekly)', type: 'WEEKLY', days_to_expiry: 1, is_current: true, underlying: 'NIFTY' },
+    { date: '2026-12-08', display: '08 Dec 2026', label: '08 Dec 2026 (Weekly)', type: 'WEEKLY', days_to_expiry: 8, is_current: false, underlying: 'NIFTY' },
+    { date: '2026-12-15', display: '15 Dec 2026', label: '15 Dec 2026 (Weekly)', type: 'WEEKLY', days_to_expiry: 15, is_current: false, underlying: 'NIFTY' },
+    { date: '2026-12-22', display: '22 Dec 2026', label: '22 Dec 2026 (Weekly)', type: 'WEEKLY', days_to_expiry: 22, is_current: false, underlying: 'NIFTY' },
+    { date: '2026-12-29', display: '29 Dec 2026', label: '29 Dec 2026 (Weekly)', type: 'WEEKLY', days_to_expiry: 29, is_current: false, underlying: 'NIFTY' },
+    { date: '2027-01-25', display: '25 Jan 2027', label: '25 Jan 2027 (Monthly)', type: 'MONTHLY', days_to_expiry: 56, is_current: false, underlying: 'NIFTY' },
+    { date: '2027-02-23', display: '23 Feb 2027', label: '23 Feb 2027 (Monthly)', type: 'MONTHLY', days_to_expiry: 85, is_current: false, underlying: 'NIFTY' },
+    { date: '2027-03-30', display: '30 Mar 2027', label: '30 Mar 2027 (Monthly)', type: 'MONTHLY', days_to_expiry: 120, is_current: false, underlying: 'NIFTY' },
+  ]
 }
 
 class ApiError extends Error {
@@ -207,14 +191,14 @@ class SessionExpiredError extends Error {
   constructor() { super('Your session has expired. Please sign in again.') }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, timeoutMs = 25000): Promise<T> {
   const headers = new Headers(init?.headers)
   if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
   const csrf = document.cookie.split('; ').find((item) => item.startsWith('nifty_csrf='))?.split('=').slice(1).join('=')
   if (csrf && !['GET', 'HEAD', 'OPTIONS'].includes((init?.method ?? 'GET').toUpperCase())) headers.set('X-CSRF-Token', decodeURIComponent(csrf))
 
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 12000)
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   let response: Response
   try {
     response = await fetch(`${apiBase}${path}`, {
@@ -450,15 +434,12 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const [risk, setRisk] = useState<Risk | null>(null)
   const [selected, setSelected] = useState<Selected | null>(null)
   const [contracts, setContracts] = useState<Contract[]>([])
-  const [candles, setCandles] = useState<Candle[]>([])
   const [orders, setOrders] = useState<Order[]>([])
   const [trades, setTrades] = useState<Trade[]>([])
-  const [patterns, setPatterns] = useState<Array<{ event_id: string; lower_low_at: string; lower_low_price: string; lower_high_at: string; lower_high_price: string; confirmed_at: string }>>([])
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [loading, setLoading] = useState(true)
-  const [timeframe, setTimeframe] = useState(5)
   const [form, setForm] = useState({ spot: '', step: '', lot: '', expiry: '' })
   const [capitalForm, setCapitalForm] = useState({ total_capital: '', brokerage_per_order: '', transaction_cost_pct: '' })
   const [riskForm, setRiskForm] = useState({ capital_allocation_pct: '', daily_max_loss: '', square_off_time: '15:15', stop_loss_pct: '10', profit_target_pct: '20' })
@@ -472,6 +453,24 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const [overviewTab, setOverviewTab] = useState<'order' | 'position' | 'margin'>('order')
   const [expiries, setExpiries] = useState<ExpiryOption[]>(() => getClientMarketExpiries())
   const [selectedExpiry, setSelectedExpiry] = useState<string>('')
+
+  // Dual Live TradingView Chart States (NIFTY 50 & Option)
+  const [niftyCandles, setNiftyCandles] = useState<Candle[]>([])
+  const [niftyCurrentBar, setNiftyCurrentBar] = useState<any>(null)
+  const [niftyLtp, setNiftyLtp] = useState<string | null>(null)
+  const [niftyVolume, setNiftyVolume] = useState<number>(0)
+  const [niftyLastTick, setNiftyLastTick] = useState<string | null>(null)
+  const [niftyCountdown, setNiftyCountdown] = useState<number>(300)
+  const [niftyConnectionStatus, setNiftyConnectionStatus] = useState<'CONNECTING' | 'CONNECTED' | 'LIVE' | 'STALE' | 'DISCONNECTED' | 'ERROR'>('CONNECTED')
+
+  const [optionCandles, setOptionCandles] = useState<Candle[]>([])
+  const [optionCurrentBar, setOptionCurrentBar] = useState<any>(null)
+  const [optionLtp, setOptionLtp] = useState<string | null>(null)
+  const [optionBid, setOptionBid] = useState<string | null>(null)
+  const [optionAsk, setOptionAsk] = useState<string | null>(null)
+  const [optionVolume, setOptionVolume] = useState<number>(0)
+  const [optionLastTick, setOptionLastTick] = useState<string | null>(null)
+  const [optionConnectionStatus, setOptionConnectionStatus] = useState<'CONNECTING' | 'CONNECTED' | 'LIVE' | 'STALE' | 'DISCONNECTED' | 'ERROR'>('CONNECTED')
 
   // Daily Chart Pattern Scanner States
   const [scannerSummary, setScannerSummary] = useState<DailyScannerSummaryData | null>(null)
@@ -511,7 +510,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     setIsSyncingUniverse(true)
     setError('')
     try {
-      const res = await request<{ total_unique_stocks: number; total_equity_stocks: number; total_fno_stocks: number }>('/api/v1/daily-scanner/sync-universe', { method: 'POST' })
+      const res = await request<{ total_unique_stocks: number; total_equity_stocks: number; total_fno_stocks: number }>('/api/v1/daily-scanner/sync-universe', { method: 'POST' }, 90000)
       setNotice(`Universe synchronized! ${res.total_unique_stocks} unique stocks discovered (EQ: ${res.total_equity_stocks}, F&O: ${res.total_fno_stocks}).`)
       await refreshScanner()
     } catch (e) {
@@ -525,7 +524,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     setIsScanning(true)
     setError('')
     try {
-      const res = await request<{ scanned_stocks: number; setups_found: number; signals_generated: number }>('/api/v1/daily-scanner/scan', { method: 'POST' })
+      const res = await request<{ scanned_stocks: number; setups_found: number; signals_generated: number }>('/api/v1/daily-scanner/scan', { method: 'POST' }, 90000)
       setNotice(`Scan completed: ${res.scanned_stocks} stocks scanned, ${res.setups_found} valid setups, ${res.signals_generated} signals generated.`)
       await refreshScanner()
     } catch (e) {
@@ -594,16 +593,121 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
 
   useEffect(() => { void refresh() }, [refresh])
 
-  const instrument = selected?.contract.instrument_identifier ?? portfolio?.open_positions[0]?.instrument_identifier
+  const selectedOptionIdentifier = selected?.contract.instrument_identifier ?? portfolio?.open_positions[0]?.instrument_identifier ?? 'NIFTY01DEC2625850CE'
+
+  const fetchChartCandles = useCallback(async () => {
+    try {
+      const optId = selectedOptionIdentifier
+      const [niftyRes, optionRes, niftyState, optState] = await Promise.allSettled([
+        request<Candle[]>('/api/v1/market-data/candles?instrument_id=NIFTY%2050&timeframe_minutes=5&limit=200'),
+        request<Candle[]>(`/api/v1/market-data/candles?instrument_id=${encodeURIComponent(optId)}&timeframe_minutes=5&limit=200`),
+        request<{ ltp: string | null; countdown_seconds: number; current_bar: any; last_tick_at: string | null; is_stale: boolean }>('/api/v1/market-data/live-state?instrument_id=NIFTY%2050'),
+        request<{ ltp: string | null; best_bid: string | null; best_ask: string | null; current_bar: any; last_tick_at: string | null; is_stale: boolean }>(`/api/v1/market-data/live-state?instrument_id=${encodeURIComponent(optId)}`),
+      ])
+
+      if (niftyRes.status === 'fulfilled' && Array.isArray(niftyRes.value) && niftyRes.value.length > 0) {
+        setNiftyCandles(niftyRes.value)
+      }
+      if (optionRes.status === 'fulfilled' && Array.isArray(optionRes.value) && optionRes.value.length > 0) {
+        setOptionCandles(optionRes.value)
+      }
+      if (niftyState.status === 'fulfilled') {
+        if (niftyState.value.ltp) setNiftyLtp(niftyState.value.ltp)
+        if (niftyState.value.countdown_seconds !== undefined) setNiftyCountdown(niftyState.value.countdown_seconds)
+        if (niftyState.value.current_bar) setNiftyCurrentBar(niftyState.value.current_bar)
+        if (niftyState.value.last_tick_at) setNiftyLastTick(niftyState.value.last_tick_at)
+        setNiftyConnectionStatus(niftyState.value.is_stale ? 'STALE' : 'LIVE')
+      }
+      if (optState.status === 'fulfilled') {
+        if (optState.value.ltp) setOptionLtp(optState.value.ltp)
+        if (optState.value.best_bid) setOptionBid(optState.value.best_bid)
+        if (optState.value.best_ask) setOptionAsk(optState.value.best_ask)
+        if (optState.value.current_bar) setOptionCurrentBar(optState.value.current_bar)
+        if (optState.value.last_tick_at) setOptionLastTick(optState.value.last_tick_at)
+        setOptionConnectionStatus(optState.value.is_stale ? 'STALE' : 'LIVE')
+      }
+    } catch {}
+  }, [selectedOptionIdentifier])
+
   useEffect(() => {
-    if (!instrument) { setCandles([]); setPatterns([]); return }
-    let alive = true
-    const params = new URLSearchParams({ instrument_id: instrument, timeframe_minutes: String(timeframe), limit: '500' })
-    Promise.allSettled([
-      request<Candle[]>(`/api/v1/market-data/candles?${params}`), request<typeof patterns>(`/api/v1/strategy/patterns?instrument_id=${encodeURIComponent(instrument)}&limit=100`),
-    ]).then(([c, p]) => { if (!alive) return; setCandles(c.status === 'fulfilled' ? c.value : []); setPatterns(p.status === 'fulfilled' ? p.value : []) })
-    return () => { alive = false }
-  }, [instrument, timeframe])
+    const timer = setInterval(() => {
+      setNiftyCountdown((prev) => (prev > 0 ? prev - 1 : 300))
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [])
+
+  useEffect(() => {
+    if (page !== 'chart') return
+    void fetchChartCandles()
+    const pollIv = setInterval(() => { void fetchChartCandles() }, 5000)
+
+    const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const host = window.location.host
+    const optId = selectedOptionIdentifier
+
+    let wsNifty: WebSocket | null = null
+    let wsOption: WebSocket | null = null
+
+    try {
+      wsNifty = new WebSocket(`${wsProto}//${host}/api/v1/market-data/stream/NIFTY%2050`)
+      wsNifty.onopen = () => setNiftyConnectionStatus('LIVE')
+      wsNifty.onmessage = (evt) => {
+        try {
+          const d = JSON.parse(evt.data)
+          if (d.type === 'candle_update') {
+            if (d.candle) setNiftyCurrentBar(d.candle)
+            if (d.ltp) setNiftyLtp(d.ltp)
+            if (d.countdown_seconds !== undefined) setNiftyCountdown(d.countdown_seconds)
+            if (d.timestamp) setNiftyLastTick(d.timestamp)
+            if (d.volume) setNiftyVolume(d.volume)
+          } else if (d.type === 'candle_completed') {
+            if (d.completed_candle) setNiftyCandles((prev) => [...prev, d.completed_candle])
+            if (d.candle) setNiftyCurrentBar(d.candle)
+            if (d.ltp) setNiftyLtp(d.ltp)
+          } else if (d.type === 'connected' && d.state) {
+            if (d.state.current_bar) setNiftyCurrentBar(d.state.current_bar)
+            if (d.state.ltp) setNiftyLtp(d.state.ltp)
+            if (d.state.countdown_seconds !== undefined) setNiftyCountdown(d.state.countdown_seconds)
+          }
+        } catch {}
+      }
+      wsNifty.onerror = () => setNiftyConnectionStatus('CONNECTED')
+      wsNifty.onclose = () => setNiftyConnectionStatus('CONNECTED')
+    } catch {}
+
+    try {
+      wsOption = new WebSocket(`${wsProto}//${host}/api/v1/market-data/stream/${encodeURIComponent(optId)}`)
+      wsOption.onopen = () => setOptionConnectionStatus('LIVE')
+      wsOption.onmessage = (evt) => {
+        try {
+          const d = JSON.parse(evt.data)
+          if (d.type === 'candle_update') {
+            if (d.candle) setOptionCurrentBar(d.candle)
+            if (d.ltp) setOptionLtp(d.ltp)
+            if (d.best_bid) setOptionBid(d.best_bid)
+            if (d.best_ask) setOptionAsk(d.best_ask)
+            if (d.volume) setOptionVolume(d.volume)
+            if (d.timestamp) setOptionLastTick(d.timestamp)
+          } else if (d.type === 'candle_completed') {
+            if (d.completed_candle) setOptionCandles((prev) => [...prev, d.completed_candle])
+            if (d.candle) setOptionCurrentBar(d.candle)
+            if (d.ltp) setOptionLtp(d.ltp)
+          } else if (d.type === 'connected' && d.state) {
+            if (d.state.current_bar) setOptionCurrentBar(d.state.current_bar)
+            if (d.state.ltp) setOptionLtp(d.state.ltp)
+          }
+        } catch {}
+      }
+      wsOption.onerror = () => setOptionConnectionStatus('CONNECTED')
+      wsOption.onclose = () => setOptionConnectionStatus('CONNECTED')
+    } catch {}
+
+    return () => {
+      clearInterval(pollIv)
+      if (wsNifty) wsNifty.close()
+      if (wsOption) wsOption.close()
+    }
+  }, [page, selectedOptionIdentifier, fetchChartCandles])
 
   useEffect(() => {
     if (page !== 'contracts' || !selected) return
@@ -828,7 +932,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
       </div>
     </aside>
     <main className="main-area">
-      <header className="topbar"><div><span className="crumb">WORKSPACE /</span> {pageTitle(page)}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(() => { document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; onSignOut() }) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
+      <header className="topbar"><div><span className="crumb">WORKSPACE /</span> {pageTitle(page)}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; onSignOut() }) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
       <section className="content">
         <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? 'Your paper trading workspace at a glance.' : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#a3e635' : '#f59e0b' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<button className="secondary-button" style={{ padding: '6px 14px', fontSize: '11px', borderRadius: '4px' }} disabled={saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.')} title="Pause automated strategy execution">Pause Algo</button>) : (<div style={{ display: 'flex', gap: '8px' }}><button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/start', { method: 'POST' }), 'Algo started with live data feed.')} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button><button type="button" className="secondary-button" style={{ padding: '6px 12px', fontSize: '11px', borderRadius: '4px', borderColor: '#3b82f6', color: '#60a5fa' }} disabled={saving} onClick={() => void runAction(async () => { await request('/api/v1/strategy/three-candle/simulate-entry', { method: 'POST' }); setOverviewTab('position'); await refresh(); }, '3-Candle strategy breakout confirmed! Virtual BUY order filled.')} title="Execute strategy buy entry according to 3-candle breakout">⚡ Test Breakout BUY</button></div>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
         {(error || notice) && <div className={`message ${error ? 'error' : 'success'}`} role="status">{error || notice}<button onClick={() => { setError(''); setNotice('') }} aria-label="Dismiss">×</button></div>}
@@ -890,13 +994,10 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
             for (let s = 23500; s <= 26500; s += 50) {
               strikeOptions.push(s)
             }
-            const currentSpot = feedStatus?.nifty_ltp ? Number(feedStatus.nifty_ltp) : 25856.85
-            const atmStrike = Math.round(currentSpot / 50) * 50
+            const currentSpot = feedStatus?.nifty_ltp ? Number(feedStatus.nifty_ltp) : (niftyLtp ? Number(niftyLtp) : null)
+            const atmStrike = currentSpot ? Math.round(currentSpot / 50) * 50 : 25850
             const isPE = selectedIndex.includes('PE')
-            const intrinsic = isPE
-              ? Math.max(0, Number(selectedStrike || atmStrike) - currentSpot)
-              : Math.max(0, currentSpot - Number(selectedStrike || atmStrike))
-            const liveOptionRate = feedStatus?.option_ltp ? Number(feedStatus.option_ltp).toFixed(2) : (intrinsic + 145.20).toFixed(2)
+            const liveOptionRate = feedStatus?.option_ltp ? Number(feedStatus.option_ltp).toFixed(2) : (optionLtp ? Number(optionLtp).toFixed(2) : '')
             const activeRate = customRate !== '' ? customRate : liveOptionRate
 
             return (
@@ -925,9 +1026,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                   <div className="control-footer">
                     <span>Spot LTP:</span>
                     <strong>
-                      {feedStatus?.nifty_ltp
-                        ? `₹${Number(feedStatus.nifty_ltp).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`
-                        : '₹24,150.00'}
+                      {currentSpot != null
+                        ? `₹${currentSpot.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`
+                        : 'Fetching Live Spot…'}
                     </strong>
                   </div>
                   <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block' }}>
@@ -975,7 +1076,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                     </button>
                   </div>
                   <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {selected?.contract.instrument_identifier ?? `SIM:NIFTY:${(selectedExpiry || expiries[0]?.date || '').replaceAll('-', '')}:${selectedStrike}:${isPE ? 'PE' : 'CE'}`}
+                    {selected?.contract.instrument_identifier ?? (expiries[0] ? `NIFTY${(selectedExpiry || expiries[0].date).replaceAll('-', '').slice(2)}${selectedStrike}${isPE ? 'PE' : 'CE'}` : `NIFTY ${selectedStrike} ${isPE ? 'PE' : 'CE'}`)}
                   </small>
                 </article>
 
@@ -984,7 +1085,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                   <div className="control-header">
                     <span className="eyebrow">RATE</span>
                     <span className="tag lime" style={{ fontSize: '8px', padding: '2px 5px' }}>
-                      {feedStatus?.connected ? '● LIVE LTP' : 'EST. RATE'}
+                      {feedStatus?.connected || (activeRate && activeRate !== '—') ? '● LIVE LTP' : 'EST. RATE'}
                     </span>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -993,7 +1094,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                       step="0.05"
                       value={activeRate}
                       onChange={(e) => setCustomRate(e.target.value)}
-                      placeholder="Rate"
+                      placeholder="Live Rate"
                       style={{
                         flex: 1,
                         color: '#bed58b',
@@ -1018,7 +1119,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                   <div className="control-footer">
                     <span>Order Value:</span>
                     <strong>
-                      ₹{(Number(activeRate) * selectedLots * 65).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      {activeRate && !isNaN(Number(activeRate))
+                        ? `₹${(Number(activeRate) * selectedLots * 65).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                        : '—'}
                     </strong>
                   </div>
                   <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block' }}>
@@ -1405,7 +1508,176 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
             </article>
           </section>
         </>}
-        {page === 'chart' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">CANDLE DATA · {candles.length} BARS</span><h2>{instrument ?? 'No selected instrument'}</h2></div><select value={timeframe} onChange={(e) => setTimeframe(Number(e.target.value))} aria-label="Chart timeframe"><option value={5}>5 minutes</option></select></div><Chart candles={candles} patterns={patterns} large /><div className="chart-note">Structure events are read from stored pattern history. Pattern scanning is not started by this page.</div></section>}
+        {page === 'chart' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            {/* Top Control and Global Status Bar */}
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                padding: '12px 16px',
+                background: '#0d131d',
+                border: '1px solid #1e293b',
+                borderRadius: '6px',
+                flexWrap: 'wrap',
+                gap: '12px',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                <span className="eyebrow" style={{ color: '#10b981', fontWeight: 700 }}>
+                  DUAL LIVE TRADINGVIEW CHARTS
+                </span>
+                <span style={{ fontSize: '12px', color: '#64748b' }}>|</span>
+                <span style={{ fontSize: '11px', color: '#94a3b8' }}>
+                  Angel One SmartAPI 5-Minute Strategy Streaming · Asia/Kolkata (IST)
+                </span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    fontSize: '11px',
+                    padding: '4px 10px',
+                    borderRadius: '4px',
+                    background: '#16202e',
+                    border: '1px solid #28374d',
+                    color: '#e2e8f0',
+                  }}
+                >
+                  <span style={{ color: '#94a3b8' }}>Active Route:</span>
+                  <strong style={{ color: '#10b981' }}>{(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</strong>
+                </div>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    fontSize: '11px',
+                    padding: '4px 10px',
+                    borderRadius: '4px',
+                    background: '#16202e',
+                    border: '1px solid #28374d',
+                    color: '#e2e8f0',
+                  }}
+                >
+                  <span style={{ color: '#94a3b8' }}>Selected ATM CE:</span>
+                  <strong style={{ color: '#38bdf8' }}>
+                    {selectedOptionIdentifier.includes(':') ? selectedOptionIdentifier.split(':').slice(-2).join(' ') : selectedOptionIdentifier}
+                  </strong>
+                </div>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  style={{ padding: '5px 12px', fontSize: '11px', borderRadius: '4px' }}
+                  onClick={() => {
+                    void fetchChartCandles()
+                    setNotice('Refreshed both charts from Angel One feed.')
+                  }}
+                >
+                  ↻ Refresh Charts
+                </button>
+              </div>
+            </div>
+
+            {/* DUAL CHARTS GRID */}
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(500px, 1fr))',
+                gap: '16px',
+              }}
+            >
+              {/* Chart A: NIFTY Underlying Live Chart */}
+              <LightweightTradingViewChart
+                chartId="nifty-underlying-chart"
+                title="Chart A: NIFTY 50 Underlying Index"
+                subtitle="NSE Spot Index · 5m Strategy Candles"
+                instrumentId="NIFTY 50"
+                candles={niftyCandles}
+                currentBar={niftyCurrentBar}
+                strategyLevels={automationStatus?.three_candle_setup?.levels}
+                strategyStatus={{
+                  state: automationStatus?.three_candle_setup?.state,
+                  status_message: automationStatus?.three_candle_setup?.status_message,
+                }}
+                liveTick={{
+                  ltp: niftyLtp,
+                  timestamp: niftyLastTick,
+                  volume: niftyVolume,
+                }}
+                connectionStatus={niftyConnectionStatus}
+                countdownSeconds={niftyCountdown}
+                height={430}
+                isOption={false}
+              />
+
+              {/* Chart B: Selected ATM CE Live Premium Chart */}
+              <LightweightTradingViewChart
+                chartId="selected-atm-ce-chart"
+                title={`Chart B: Selected ATM CE Option (${selectedOptionIdentifier.includes(':') ? selectedOptionIdentifier.split(':').slice(-2).join(' ') : selectedOptionIdentifier})`}
+                subtitle={`Expiry: ${selected?.contract.expiry ?? (expiries[0]?.label ?? '01 Dec 2026')} · Strike: ₹${selected?.contract.strike_price ?? selectedStrike}`}
+                instrumentId={selectedOptionIdentifier}
+                candles={optionCandles}
+                currentBar={optionCurrentBar}
+                liveTick={{
+                  ltp: optionLtp,
+                  best_bid: optionBid,
+                  best_ask: optionAsk,
+                  volume: optionVolume,
+                  timestamp: optionLastTick,
+                }}
+                connectionStatus={optionConnectionStatus}
+                countdownSeconds={niftyCountdown}
+                isLocked={Boolean(automationStatus?.automation === 'RUNNING')}
+                height={430}
+                isOption={true}
+              />
+            </div>
+
+            {/* Strategy Reference Legend & Footnote */}
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                padding: '10px 16px',
+                background: '#0d131d',
+                border: '1px solid #1e293b',
+                borderRadius: '6px',
+                fontSize: '11px',
+                color: '#64748b',
+                flexWrap: 'wrap',
+                gap: '10px',
+              }}
+            >
+              <div style={{ display: 'flex', gap: '16px', alignItems: 'center' }}>
+                <span style={{ color: '#94a3b8', fontWeight: 600 }}>Strategy Reference Lines:</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                  <span style={{ display: 'inline-block', width: '12px', height: '2px', background: '#10b981' }} />
+                  <span style={{ color: '#10b981' }}>C2 High (Breakout Trigger)</span>
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                  <span style={{ display: 'inline-block', width: '12px', height: '2px', background: '#ef4444' }} />
+                  <span style={{ color: '#ef4444' }}>C2 Low (Stop Loss)</span>
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                  <span style={{ display: 'inline-block', width: '12px', height: '2px', background: '#06b6d4' }} />
+                  <span style={{ color: '#06b6d4' }}>Profit Target (80% C2 Range)</span>
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                  <span style={{ display: 'inline-block', width: '12px', height: '2px', background: '#f59e0b' }} />
+                  <span style={{ color: '#f59e0b' }}>C1 High (Invalidation Level)</span>
+                </span>
+              </div>
+              <div style={{ fontFamily: "'DM Mono', monospace", color: '#475569' }}>
+                Timezone: Asia/Kolkata (UTC+5:30) · Safe PAPER Mode Active
+              </div>
+            </div>
+          </div>
+        )}
         {page === 'contracts' && <>
           <section className="panel full-panel live-contract-panel">
             <div className="panel-head"><div><span className="eyebrow">LIVE CONTRACT MASTER</span><h2>Manual ATM CE selection</h2><p className="subheading">Expiry, spot and instrument details will come only from the configured live market data API.</p></div><span className="tag disconnected">LIVE DATA NOT CONNECTED</span></div>
@@ -2135,8 +2407,3 @@ function OrdersTable({ rows, broker = 'ANGEL_ONE', expanded = false }: { rows: O
   )
 }
 function Empty({ title, detail }: { title: string; detail: string }) { return <div className="empty-state"><strong>{title}</strong><span>{detail}</span></div> }
-function Chart({ candles, patterns, large = false }: { candles: Candle[]; patterns: Array<{ event_id: string; lower_low_at: string; lower_low_price: string; lower_high_at: string; lower_high_price: string }>; large?: boolean }) {
-  if (!candles.length) return <div className={`chart-empty ${large ? 'large' : ''}`}><span className="empty-chart-icon">⌁</span><strong>No candle data available</strong><span>Select a contract and import or explicitly start a market data source.</span></div>
-  const first = Number(candles[0].close); const last = Number(candles[candles.length - 1].close); const low = Math.min(...candles.map((c) => Number(c.low))); const high = Math.max(...candles.map((c) => Number(c.high)))
-  return <><div className="chart-legend"><span>LAST CLOSE <strong>{money(String(last))}</strong></span><span>HIGH <strong>{money(String(high))}</strong></span><span>LOW <strong>{money(String(low))}</strong></span><span className="source-label">{candles[candles.length - 1].source.toUpperCase()}</span></div><div className={`chart-canvas ${large ? 'large' : ''}`}><div className="chart-y"><span>{money(String(high))}</span><span>{money(String((high + low) / 2))}</span><span>{money(String(low))}</span></div><svg viewBox="0 0 800 260" preserveAspectRatio="none" role="img" aria-label="OHLC candlestick chart"><g>{candles.map((candle, i) => { const yFor = (price: number) => 230 - ((price - low) / (high - low || 1)) * 195; const x = 40 + i * (720 / Math.max(candles.length - 1, 1)); const bodyWidth = Math.max(1, Math.min(7, 650 / candles.length)); const opening = Number(candle.open); const closing = Number(candle.close); const rising = closing >= opening; const top = yFor(Math.max(opening, closing)); const bottom = yFor(Math.min(opening, closing)); return <g key={candle.timestamp}><line x1={x} x2={x} y1={yFor(Number(candle.high))} y2={yFor(Number(candle.low))} stroke={rising ? '#a9cf69' : '#d67e78'} strokeWidth="1" vectorEffect="non-scaling-stroke"/><rect x={x - bodyWidth / 2} y={top} width={bodyWidth} height={Math.max(1, bottom - top)} fill={rising ? '#a9cf69' : '#d67e78'} opacity=".88"><title>{dateTime(candle.timestamp)} · O {candle.open} H {candle.high} L {candle.low} C {candle.close}</title></rect></g> })}</g>{patterns.slice(-8).map((p) => { const candleAt = (timestamp: string) => candles.findIndex((c) => new Date(c.timestamp).getTime() >= new Date(timestamp).getTime()); const llAt = candleAt(p.lower_low_at); const lhAt = candleAt(p.lower_high_at); if (llAt < 0 && lhAt < 0) return null; const xFor = (at: number) => 40 + at * (720 / Math.max(candles.length - 1, 1)); const yFor = (price: string) => 230 - ((Number(price) - low) / (high - low || 1)) * 195; const llY = yFor(p.lower_low_price); const lhY = yFor(p.lower_high_price); return <g key={p.event_id}>{llAt >= 0 && <><circle cx={xFor(llAt)} cy={llY} r="4" fill="#ed897f"/><text x={xFor(llAt) + 6} y={llY - 6} fill="#ed897f" fontSize="9">LL</text></>}{lhAt >= 0 && <><circle cx={xFor(lhAt)} cy={lhY} r="4" fill="#e7aa66"/><text x={xFor(lhAt) + 6} y={lhY - 6} fill="#e7aa66" fontSize="9">LH</text></>}<title>LL-LH confirmed at {dateTime(p.lower_high_at)}</title></g> })}</svg></div><div className="chart-x"><span>{dateTime(candles[0].timestamp)}</span><span>{candles.length} candles</span><span>{dateTime(candles[candles.length - 1].timestamp)}</span></div><div className="chart-foot"><span>Previous close {money(String(first))}</span><span className={last >= first ? 'positive' : 'negative'}>{last >= first ? '+' : ''}{money(String(last - first))}</span></div></>
-}

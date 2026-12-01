@@ -1,3 +1,13 @@
+import sys
+import asyncio
+
+# On Windows, use WindowsSelectorEventLoopPolicy to prevent IOCP [WinError 64] "The specified network name is no longer available" crashes
+if sys.platform == "win32":
+    try:
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    except Exception:
+        pass
+
 import logging
 import secrets
 from contextlib import asynccontextmanager
@@ -13,7 +23,7 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.db import engine
 from app.market_data.provider import simulated_provider
-from app.market_data.routes import router as market_data_router
+from app.market_data.routes import router as market_data_router, ws_router as market_data_ws_router
 from app.strategy.routes import router as strategy_router
 from app.options.routes import router as options_router
 from app.risk.routes import router as risk_router
@@ -35,12 +45,23 @@ async def lifespan(_: FastAPI):
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
         from app.db import Base
+        import app.broker.models  # register broker config models
         import app.daily_scanner.models  # register scanner models
         Base.metadata.create_all(bind=engine)
         logger.info("Database connectivity and schema verified")
+        try:
+            from app.market_data.routes import start_angel_one_feed_from_broker
+            start_angel_one_feed_from_broker()
+        except Exception as exc:
+            logger.warning("Could not auto-start Angel One feed on startup: %s", exc)
     except Exception:
         logger.exception("Database is unavailable during startup")
     yield
+    try:
+        from app.market_data.angel_one_feed import angel_one_feed
+        angel_one_feed.stop()
+    except Exception:
+        pass
     await simulated_provider.stop_all()
     engine.dispose()
 
@@ -67,6 +88,7 @@ async def enforce_cookie_csrf(request: Request, call_next):
     return await call_next(request)
 app.include_router(router)
 app.include_router(auth_router)
+app.include_router(market_data_ws_router)
 for protected_router in (market_data_router, strategy_router, options_router, risk_router, paper_router, portfolio_router, system_router, broker_router, legacy_motilal_router, daily_scanner_router):
     app.include_router(protected_router, dependencies=[Depends(require_authenticated_user)])
 
