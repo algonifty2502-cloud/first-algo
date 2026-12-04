@@ -126,8 +126,28 @@ class ZerodhaKiteAdapter(BrokerAdapter):
                             token_expiry=self._token_expiry,
                             message=f"Kite Connect session established for {masked}. Valid until market close.",
                         )
+                    return BrokerAuthResult(
+                        broker=BrokerType.ZERODHA,
+                        success=False,
+                        message=f"Zerodha rejected login: {data.get('message', 'Invalid session token')}",
+                        error="API_REJECTED",
+                    )
             except Exception as exc:
-                logger.warning("Zerodha live token exchange failed, using sandbox fallback: %s", exc)
+                logger.warning("Zerodha live token exchange failed: %s", exc)
+                return BrokerAuthResult(
+                    broker=BrokerType.ZERODHA,
+                    success=False,
+                    message=f"Zerodha Kite live auth error: {exc}",
+                    error="CONNECTION_ERROR",
+                )
+
+        if not self._sandbox:
+            return BrokerAuthResult(
+                broker=BrokerType.ZERODHA,
+                success=False,
+                message="API Secret and Request Token are required for live Zerodha Kite authentication.",
+                error="CREDENTIALS_INCOMPLETE",
+            )
 
         # Sandbox / mock session fallback
         self._user_id = credentials.get("user_id") or f"ZR{uuid4().hex[:4].upper()}"

@@ -116,10 +116,12 @@ class LiveNiftyOptionService:
         """Finds the real Angel One contract matching strike and expiry."""
         contracts = self.get_contracts_for_expiry(expiry_date, option_type)
         if not contracts:
-            # Try nearest available expiry if given expiry has no matching contracts
-            if self._by_expiry:
-                first_exp = sorted(self._by_expiry.keys())[0]
-                contracts = self.get_contracts_for_expiry(first_exp, option_type)
+            # Try nearest non-expired available expiry if given expiry has no matching contracts
+            today_str = datetime.now(MARKET_TZ).date().strftime("%Y-%m-%d")
+            future_exps = [e for e in sorted(self._by_expiry.keys()) if e >= today_str]
+            fallback_list = future_exps or sorted(self._by_expiry.keys())
+            if fallback_list:
+                contracts = self.get_contracts_for_expiry(fallback_list[0], option_type)
         if not contracts:
             return None
 
@@ -214,6 +216,8 @@ class LiveNiftyOptionService:
             )
             db.add(sel)
         else:
+            if sel.algo_locked:
+                raise ValueError("Selected contract is locked while the algorithm is running")
             sel.snapshot_id = snapshot_id
             sel.instrument_identifier = trading_symbol
             sel.selected_at = datetime.now(MARKET_TZ)

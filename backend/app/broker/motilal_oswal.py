@@ -103,8 +103,28 @@ class MotilalOswalAdapter(BrokerAdapter):
                             token_expiry=self._token_expiry,
                             message=f"Motilal Oswal Open API connected for {masked}.",
                         )
+                    return BrokerAuthResult(
+                        broker=BrokerType.MOTILAL_OSWAL,
+                        success=False,
+                        message=f"Motilal Oswal rejected login: {data.get('message', 'Invalid credentials')}",
+                        error="API_REJECTED",
+                    )
             except Exception as exc:
-                logger.warning("Motilal Oswal live login failed, falling back to sandbox: %s", exc)
+                logger.warning("Motilal Oswal live login failed: %s", exc)
+                return BrokerAuthResult(
+                    broker=BrokerType.MOTILAL_OSWAL,
+                    success=False,
+                    message=f"Motilal Oswal connection error: {exc}",
+                    error="CONNECTION_ERROR",
+                )
+
+        if not self._sandbox:
+            return BrokerAuthResult(
+                broker=BrokerType.MOTILAL_OSWAL,
+                success=False,
+                message="Password and TOTP are required for live Motilal Oswal authentication.",
+                error="CREDENTIALS_INCOMPLETE",
+            )
 
         # Sandbox session mode
         self._auth_token = f"mo_token_{uuid4().hex[:16]}"

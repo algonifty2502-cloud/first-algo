@@ -16,4 +16,4 @@ def system_logs(
     category: Annotated[str | None, Query(min_length=1, max_length=40)] = None,
     db: Session = Depends(get_db),
 ) -> list[SystemLog]:
-    return read_events(db, limit, category)
+    return [SystemLog.model_validate(item) for item in read_events(db, limit, category)]

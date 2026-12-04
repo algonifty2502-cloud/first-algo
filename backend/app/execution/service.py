@@ -153,8 +153,20 @@ def apply_paper_fill(db: Session, order_id: str, fill: PaperFillRequest) -> Pape
         trade = _apply_buy_fill(db, order, fill)
     else:
         trade = _apply_sell_fill(db, order, fill)
+    from app.portfolio.service import _account_record
     estimated_cost = estimate_fill_cost(db, order, fill.quantity, fill.price)
-    charges_breakdown = calculate_fno_charges(order.side, fill.quantity, fill.price)
+    account = _account_record(db)
+    flat_brokerage = Decimal("0") if order.filled_quantity > 0 else (
+        account.brokerage_per_order if account and account.brokerage_per_order is not None else Decimal("20.00")
+    )
+    custom_pct = account.transaction_cost_pct if account else None
+    charges_breakdown = calculate_fno_charges(
+        order.side,
+        fill.quantity,
+        fill.price,
+        brokerage_flat=flat_brokerage,
+        custom_cost_pct=custom_pct,
+    )
     trade.brokerage = (trade.brokerage or Decimal("0")) + charges_breakdown.brokerage
     trade.stt = (trade.stt or Decimal("0")) + charges_breakdown.stt
     trade.exchange_txn_charges = (trade.exchange_txn_charges or Decimal("0")) + charges_breakdown.exchange_txn
@@ -204,7 +216,8 @@ def _apply_buy_fill(db: Session, order: PaperOrderRecord, fill: PaperFillRequest
         raise PaperExecutionError("another position is already open")
 
     if position is None:
-        brackets = calculate_fill_brackets(fill.price)
+        risk_cfg = read_risk_settings(db)
+        brackets = calculate_fill_brackets(fill.price, risk_cfg.stop_loss_pct, risk_cfg.profit_target_pct)
         position = PaperPositionRecord(
             slot_id=1,
             instrument_identifier=order.instrument_identifier,
@@ -244,7 +257,8 @@ def _apply_buy_fill(db: Session, order: PaperOrderRecord, fill: PaperFillRequest
         (position.average_entry_price * old_quantity + fill.price * fill.quantity)
         / Decimal(new_quantity)
     ).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-    brackets = calculate_fill_brackets(average_entry)
+    risk_cfg = read_risk_settings(db)
+    brackets = calculate_fill_brackets(average_entry, risk_cfg.stop_loss_pct, risk_cfg.profit_target_pct)
     position.quantity = new_quantity
     position.average_entry_price = average_entry
     position.stop_loss_price = brackets.stop_loss_price
@@ -368,13 +382,19 @@ def monitor_position(
             status="exit_pending",
         )
 
-    client_order_id = f"AUTO-EXIT-{position.id}-{reason}"
+    # Avoid reusing a previously cancelled/rejected client_order_id
+    prior_attempts = db.scalar(select(func.count(PaperOrderRecord.order_id)).where(
+        PaperOrderRecord.client_order_id.like(f"AUTO-EXIT-{position.id}-{reason}%")
+    )) or 0
+    suffix = f"-{prior_attempts + 1}" if prior_attempts > 0 else ""
+    client_order_id = f"AUTO-EXIT-{position.id}-{reason}{suffix}"
     request = PaperOrderRequest(
         client_order_id=client_order_id,
         instrument_identifier=instrument_identifier,
         side="SELL",
         quantity=position.quantity,
         reference_price=mark_price,
+        exit_reason=reason,
     )
     order = place_paper_order(db, request)
     return PositionMonitorResult(
@@ -402,12 +422,15 @@ def exit_paper_position(
     if position is None:
         raise PaperExecutionError("No active paper position to close")
 
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
     exit_price = custom_exit_price
     if exit_price is None:
         try:
             from app.strategy.three_candle_engine import three_candle_engine
-            if three_candle_engine.setup.option_live_premium and three_candle_engine.setup.option_live_premium > 0:
-                exit_price = Decimal(str(three_candle_engine.setup.option_live_premium))
+            from app.strategy.user_strategy_registry import get_user_strategy_engine
+            user_engine = get_user_strategy_engine(user_id, db=db) if user_id else three_candle_engine
+            if user_engine.setup.option_live_premium and user_engine.setup.option_live_premium > 0:
+                exit_price = Decimal(str(user_engine.setup.option_live_premium))
         except Exception:
             pass
 
@@ -426,7 +449,7 @@ def exit_paper_position(
         else:
             exit_price = position.average_entry_price
 
-    client_order_id = f"MANUAL-EXIT-{position.id}-{int(datetime.now().timestamp())}"
+    client_order_id = f"MANUAL-EXIT-{position.id}-{int(datetime.now().timestamp())}-{uuid4().hex[:4]}"
     order_req = PaperOrderRequest(
         client_order_id=client_order_id,
         instrument_identifier=position.instrument_identifier,
@@ -445,11 +468,18 @@ def exit_paper_position(
         )
         sell_order = apply_paper_fill(db, sell_order.order_id, fill_req)
 
+    if sell_order.status == "REJECTED":
+        raise PaperExecutionError(sell_order.rejection_reason or "Exit SELL order was rejected")
+
     try:
         from app.strategy.three_candle_engine import three_candle_engine
-        if three_candle_engine.setup.has_active_position:
-            three_candle_engine.record_exit_order_submitted(sell_order.order_id)
-            three_candle_engine.record_exit_fill(exit_price)
+        from app.strategy.user_strategy_registry import get_user_strategy_engine
+        from app.strategy.three_candle_service import persist_strategy_setup
+        user_engine = get_user_strategy_engine(user_id, db=db) if user_id else three_candle_engine
+        if user_engine.setup.has_active_position:
+            user_engine.record_exit_order_submitted(sell_order.order_id)
+            user_engine.record_exit_fill(exit_price)
+            persist_strategy_setup(db, user_engine.setup)
     except Exception:
         pass
 

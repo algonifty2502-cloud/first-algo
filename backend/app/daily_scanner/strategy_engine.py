@@ -203,7 +203,7 @@ class DailyThreeCandleEngine:
             DailyStrategyState.WAITING_FOR_DAY_3_BREAKOUT,
         ):
             # If Day 3 candle completed without intrabar breakout, setup expires
-            if not self.d3_breakout_triggered:
+            if not self.d3_breakout_triggered and self.entry_trigger_level is not None:
                 if candle.high <= self.entry_trigger_level:
                     self.state = DailyStrategyState.EXPIRED
                     self.status_message = (
@@ -215,7 +215,7 @@ class DailyThreeCandleEngine:
 
         # 4. State: SIGNAL_ACTIVE -> Check Day 3 / Subsequent day SL breach
         if self.state in (DailyStrategyState.BUY_SIGNAL_GENERATED, DailyStrategyState.SIGNAL_ACTIVE):
-            if candle.low < self.stop_loss_level:
+            if self.stop_loss_level is not None and candle.low < self.stop_loss_level:
                 self.state = DailyStrategyState.STOP_LOSS_TRIGGERED
                 self.status_message = (
                     f"Price breached Stop Loss level ({self.stop_loss_level}) on {candle.candle_date}. "
@@ -284,15 +284,17 @@ class DailyThreeCandleEngine:
                     dist_pct = ((price - self.entry_trigger_level) / self.entry_trigger_level * Decimal("100")).quantize(Decimal("0.01"))
                     signal_id = f"SIG_DLY_{self.symbol}_{self.last_tick_time.strftime('%Y%m%d%H%M%S')}"
 
+                    tick_date = self.last_tick_time.date()
+                    self.d3_date = tick_date
                     generated_signal = {
                         "signal_id": signal_id,
                         "symbol": self.symbol,
                         "instrument_token": self.instrument_token,
                         "strategy_version": self.strategy_version,
                         "signal_timestamp": self.last_tick_time,
-                        "d1_date": self.d1.candle_date if self.d1 else date.today(),
-                        "d2_date": self.d2.candle_date if self.d2 else date.today(),
-                        "d3_date": date.today(),
+                        "d1_date": self.d1.candle_date if self.d1 else tick_date,
+                        "d2_date": self.d2.candle_date if self.d2 else tick_date,
+                        "d3_date": tick_date,
                         "d1_high": self.d1.high if self.d1 else Decimal("0"),
                         "d1_low": self.d1.low if self.d1 else Decimal("0"),
                         "d2_high": self.d2.high if self.d2 else Decimal("0"),

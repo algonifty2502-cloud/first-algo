@@ -1,5 +1,6 @@
 import { FormEvent, useCallback, useEffect, useState } from 'react'
-import { LightweightTradingViewChart } from './components/LightweightTradingViewChart'
+import { GlassConfirmModal, GlassConfirmOptions } from './components/GlassConfirmModal'
+import { GlassSelect } from './components/GlassSelect'
 
 const configuredApiBase = import.meta.env.VITE_API_BASE_URL?.trim()
 const apiBase = configuredApiBase || ''
@@ -7,7 +8,6 @@ const apiBase = configuredApiBase || ''
 type Health = { status: string; database: string }
 type Contract = { snapshot_id: string; instrument_identifier: string; underlying: string; option_type: string; strike_price: string; expiry: string; lot_size: number; reference_spot: string; is_atm: boolean; source: string }
 type Selected = { contract: Contract; algo_locked: boolean; session_date: string }
-type Candle = { timestamp: string; open: string; high: string; low: string; close: string; volume: number; instrument_id: string; timeframe_minutes: number; source: string }
 type Position = { id: number; instrument_identifier: string; quantity: number; average_entry_price: string; stop_loss_price: string; target_price: string; opened_at: string }
 type Order = { order_id: string; instrument_identifier: string; side: string; requested_quantity: number; filled_quantity: number; average_fill_price: string | null; reference_price: string; status: string; order_type?: string; trigger_price?: string | null; charges?: string; exit_reason?: string | null; created_at: string }
 type Trade = { id: number; instrument_identifier: string; entry_quantity: number; exit_quantity: number; average_entry_price: string; average_exit_price: string | null; gross_realized_pnl: string; brokerage?: string; stt?: string; exchange_txn_charges?: string; gst?: string; stamp_duty?: string; sebi_charges?: string; transaction_costs: string; net_realized_pnl: string; exit_reason?: string | null; status: string; opened_at: string; closed_at: string | null }
@@ -99,7 +99,7 @@ type AutomationStatus = {
 type BrokerType = 'ANGEL_ONE' | 'ZERODHA' | 'MOTILAL_OSWAL'
 type BrokerConnection = { broker: BrokerType; display_name: string; connected: boolean; account_id_masked: string | null; token_expiry: string | null; execution_mode: string; live_trading_enabled: boolean; is_selected_for_execution: boolean; available_funds: string | null; used_margin: string | null; positions_count: number; orders_count: number; blockers: string[]; message: string }
 type MultiBrokerSummary = { selected_broker: BrokerType; execution_mode: string; live_trading_enabled: boolean; brokers: BrokerConnection[] }
-type Page = 'overview' | 'chart' | 'contracts' | 'positions' | 'orders' | 'trades' | 'brokers' | 'risk' | 'strategy' | 'system' | 'daily_scanner'
+type Page = 'overview' | 'contracts' | 'positions' | 'orders' | 'trades' | 'brokers' | 'risk' | 'strategy' | 'system' | 'daily_scanner'
 
 type DailyScannerSignalItem = {
   id: number
@@ -224,7 +224,7 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs = 25000): 
     }
     const newCsrf = document.cookie.split('; ').find((item) => item.startsWith('nifty_csrf='))?.split('=').slice(1).join('=')
     if (newCsrf && !['GET', 'HEAD', 'OPTIONS'].includes((init?.method ?? 'GET').toUpperCase())) headers.set('X-CSRF-Token', decodeURIComponent(newCsrf))
-    
+
     const retryController = new AbortController()
     const retryTimer = setTimeout(() => retryController.abort(), 12000)
     try {
@@ -241,7 +241,10 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs = 25000): 
   }
   if (!response.ok) {
     const body = await response.json().catch(() => null) as { detail?: string } | null
-    throw new ApiError(body?.detail ?? `Request failed (${response.status})`, response.status)
+    const fallbackMessage = response.status >= 502
+      ? 'Backend API server is unreachable (127.0.0.1:8000). Please verify it is running.'
+      : `Request failed (${response.status})`
+    throw new ApiError(body?.detail ?? fallbackMessage, response.status)
   }
   return response.json() as Promise<T>
 }
@@ -353,16 +356,8 @@ function AuthScreen({ screen, setScreen, token, setToken, onSignedIn }: {
         setNotice(result.verification_required ? 'Account created. Check your email to verify, then sign in.' : 'Account created. Sign in to continue.')
         setScreen('sign_in')
       } else if (screen === 'sign_in') {
-        await request<{ user: AppUser }>('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({ client_id: fields.client_id, password: fields.password }) })
-        let session: { user: AppUser }
-        try {
-          session = await request<{ user: AppUser }>('/api/v1/auth/me')
-        } catch (error) {
-          if (!(error instanceof ApiError) || error.statusCode !== 401) throw error
-          await refreshSession()
-          session = await request<{ user: AppUser }>('/api/v1/auth/me')
-        }
-        onSignedIn(session.user)
+        const res = await request<{ user: AppUser }>('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({ client_id: fields.client_id, password: fields.password }) })
+        onSignedIn(res.user)
       } else if (screen === 'forgot') {
         const result = await request<{ message: string; reset_url?: string; email_sent?: boolean }>('/api/v1/auth/forgot-password', { method: 'POST', body: JSON.stringify({ email: fields.email }) })
         setNotice(result.message)
@@ -400,7 +395,7 @@ function AuthScreen({ screen, setScreen, token, setToken, onSignedIn }: {
           <button
             type="button"
             className="primary-button"
-            style={{ width: '100%', padding: '0.75rem', fontWeight: 700, background: '#a3e635', color: '#0f172a' }}
+            style={{ width: '100%', padding: '0.75rem', fontWeight: 700 }}
             onClick={() => {
               const hash = resetUrl.split('#')[1] || ''
               if (hash.startsWith('reset=')) {
@@ -453,24 +448,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const [overviewTab, setOverviewTab] = useState<'order' | 'position' | 'margin'>('order')
   const [expiries, setExpiries] = useState<ExpiryOption[]>(() => getClientMarketExpiries())
   const [selectedExpiry, setSelectedExpiry] = useState<string>('')
-
-  // Dual Live TradingView Chart States (NIFTY 50 & Option)
-  const [niftyCandles, setNiftyCandles] = useState<Candle[]>([])
-  const [niftyCurrentBar, setNiftyCurrentBar] = useState<any>(null)
-  const [niftyLtp, setNiftyLtp] = useState<string | null>(null)
-  const [niftyVolume, setNiftyVolume] = useState<number>(0)
-  const [niftyLastTick, setNiftyLastTick] = useState<string | null>(null)
-  const [niftyCountdown, setNiftyCountdown] = useState<number>(300)
-  const [niftyConnectionStatus, setNiftyConnectionStatus] = useState<'CONNECTING' | 'CONNECTED' | 'LIVE' | 'STALE' | 'DISCONNECTED' | 'ERROR'>('CONNECTED')
-
-  const [optionCandles, setOptionCandles] = useState<Candle[]>([])
-  const [optionCurrentBar, setOptionCurrentBar] = useState<any>(null)
-  const [optionLtp, setOptionLtp] = useState<string | null>(null)
-  const [optionBid, setOptionBid] = useState<string | null>(null)
-  const [optionAsk, setOptionAsk] = useState<string | null>(null)
-  const [optionVolume, setOptionVolume] = useState<number>(0)
-  const [optionLastTick, setOptionLastTick] = useState<string | null>(null)
-  const [optionConnectionStatus, setOptionConnectionStatus] = useState<'CONNECTING' | 'CONNECTED' | 'LIVE' | 'STALE' | 'DISCONNECTED' | 'ERROR'>('CONNECTED')
+  const [confirmDialog, setConfirmDialog] = useState<GlassConfirmOptions | null>(null)
 
   // Daily Chart Pattern Scanner States
   const [scannerSummary, setScannerSummary] = useState<DailyScannerSummaryData | null>(null)
@@ -534,180 +512,114 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     }
   }
 
-  const refresh = useCallback(async () => {
-    setLoading(true)
-    setError('')
-    const [h, p, a, r, s, o, t, provider, automation, mb, feedSt, expRes] = await Promise.allSettled([
-      request<Health>('/api/v1/health'), request<Portfolio>('/api/v1/portfolio/summary'), request<{ total_capital: string | null; brokerage_per_order: string | null; transaction_cost_pct: string | null }>('/api/v1/portfolio/account'), request<Risk>('/api/v1/risk/settings'),
-      request<Selected>('/api/v1/options/session/contract'), request<Order[]>('/api/v1/paper/orders?limit=100'), request<Trade[]>('/api/v1/paper/trades?limit=100'),
-      request<LiveProviderStatus>('/api/v1/market-data/provider/status'),
-      request<AutomationStatus>('/api/v1/strategy/automation/status'),
-      request<MultiBrokerSummary>('/api/v1/brokers/summary'),
-      request<{ running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; option_ltp?: string | null; option_symbol?: string | null; last_error: string | null }>('/api/v1/market-data/angel-one/feed-status'),
-      request<ExpiryOption[]>('/api/v1/options/expiries'),
-    ])
-    if (h.status === 'fulfilled') setHealth(h.value); else { setHealth(null); setError(h.reason instanceof Error ? h.reason.message : 'API unavailable') }
-    setLiveProvider(provider.status === 'fulfilled' ? provider.value : { connected: false, provider: null, status: 'disconnected', message: 'Live market data is not connected.' })
-    setAutomationStatus(automation.status === 'fulfilled' ? automation.value : null)
-    if (mb.status === 'fulfilled') setMultiBrokers(mb.value)
-    if (p.status === 'fulfilled') {
-      setPortfolio(p.value)
-      if (p.value?.open_positions && p.value.open_positions.length > 0) {
-        setOverviewTab('position')
-      }
+  const applyPortfolio = useCallback((p: Portfolio | null) => {
+    if (!p) return
+    setPortfolio(p)
+    if (p.open_positions && p.open_positions.length > 0) {
+      setOverviewTab('position')
     }
-    if (a.status === 'fulfilled') {
-      setCapitalForm({ total_capital: a.value.total_capital ?? '', brokerage_per_order: a.value.brokerage_per_order ?? '', transaction_cost_pct: a.value.transaction_cost_pct ?? '' })
-    }
-    if (r.status === 'fulfilled') {
-      setRisk(r.value)
-      setRiskForm({
-        capital_allocation_pct: r.value.capital_allocation_pct ?? '',
-        daily_max_loss: r.value.daily_max_loss ?? '',
-        square_off_time: r.value.square_off_time.slice(0, 5),
-        stop_loss_pct: String(r.value.stop_loss_pct ?? '10'),
-        profit_target_pct: String(r.value.profit_target_pct ?? '20'),
-      })
-    }
-    if (s.status === 'fulfilled' && s.value) {
-      setSelected(s.value)
-      if (s.value.contract.expiry) {
-        setSelectedExpiry(s.value.contract.expiry)
-      }
-      if (s.value.contract.option_type === 'PE') {
-        setSelectedIndex('NIFTY PE')
-      } else {
-        setSelectedIndex('NIFTY CE')
-      }
+  }, [])
+
+  const applyRisk = useCallback((r: Risk | null) => {
+    if (!r) return
+    setRisk(r)
+    setRiskForm({
+      capital_allocation_pct: r.capital_allocation_pct ?? '',
+      daily_max_loss: r.daily_max_loss ?? '',
+      square_off_time: r.square_off_time.slice(0, 5),
+      stop_loss_pct: String(r.stop_loss_pct ?? '10'),
+      profit_target_pct: String(r.profit_target_pct ?? '20'),
+    })
+  }, [])
+
+  const applySelected = useCallback((s: Selected | null) => {
+    if (s) {
+      setSelected(s)
+      if (s.contract.expiry) setSelectedExpiry(s.contract.expiry)
+      setSelectedIndex(s.contract.option_type === 'PE' ? 'NIFTY PE' : 'NIFTY CE')
     } else {
       setSelected(null)
     }
-    if (expRes.status === 'fulfilled' && Array.isArray(expRes.value) && expRes.value.length > 0) {
-      setExpiries(expRes.value)
-    }
-    if (o.status === 'fulfilled') setOrders(o.value)
-    if (t.status === 'fulfilled') setTrades(t.value)
-    if (feedSt.status === 'fulfilled') setFeedStatus(feedSt.value)
-    setLoading(false)
   }, [])
+
+  const refresh = useCallback(async () => {
+    setLoading(true)
+    setError('')
+    try {
+      type SnapshotResponse = {
+        health: Health
+        portfolio: Portfolio
+        account: { total_capital: string | null; brokerage_per_order: string | null; transaction_cost_pct: string | null }
+        risk: Risk
+        selected: Selected | null
+        orders: Order[]
+        trades: Trade[]
+        provider: LiveProviderStatus
+        automation: AutomationStatus
+        brokers: MultiBrokerSummary
+        feed_status: { running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; option_ltp?: string | null; option_symbol?: string | null; last_error: string | null }
+        expiries: ExpiryOption[]
+      }
+      const snap = await request<SnapshotResponse>('/api/v1/dashboard/snapshot')
+      setHealth(snap.health)
+      setLiveProvider(snap.provider ?? { connected: false, provider: null, status: 'disconnected', message: 'Live market data is not connected.' })
+      setAutomationStatus(snap.automation ?? null)
+      if (snap.brokers) setMultiBrokers(snap.brokers)
+      applyPortfolio(snap.portfolio)
+      if (snap.account) {
+        setCapitalForm({ total_capital: snap.account.total_capital ?? '', brokerage_per_order: snap.account.brokerage_per_order ?? '', transaction_cost_pct: snap.account.transaction_cost_pct ?? '' })
+      }
+      applyRisk(snap.risk)
+      applySelected(snap.selected)
+      if (Array.isArray(snap.expiries) && snap.expiries.length > 0) {
+        setExpiries(snap.expiries)
+      }
+      if (Array.isArray(snap.orders)) setOrders(snap.orders)
+      if (Array.isArray(snap.trades)) setTrades(snap.trades)
+      if (snap.feed_status) setFeedStatus(snap.feed_status)
+    } catch (reason) {
+      setHealth(null)
+      setError(reason instanceof Error ? reason.message : 'API unavailable')
+    } finally {
+      setLoading(false)
+    }
+  }, [applyPortfolio, applyRisk, applySelected])
+
+  const syncAfterBrokerChange = useCallback(async () => {
+    const [automation, feedSt, provider] = await Promise.allSettled([
+      request<AutomationStatus>('/api/v1/strategy/automation/status'),
+      request<{ running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; option_ltp?: string | null; option_symbol?: string | null; last_error: string | null }>('/api/v1/market-data/angel-one/feed-status'),
+      request<LiveProviderStatus>('/api/v1/market-data/provider/status'),
+    ])
+    if (automation.status === 'fulfilled') setAutomationStatus(automation.value)
+    if (feedSt.status === 'fulfilled') setFeedStatus(feedSt.value)
+    if (provider.status === 'fulfilled') setLiveProvider(provider.value)
+  }, [])
+
+  const syncExecutionState = useCallback(async (includeTrades = false) => {
+    const calls: Promise<unknown>[] = [
+      request<AutomationStatus>('/api/v1/strategy/automation/status').then(setAutomationStatus),
+      request<Portfolio>('/api/v1/portfolio/summary').then(applyPortfolio),
+      request<Order[]>('/api/v1/paper/orders?limit=100').then(setOrders),
+    ]
+    if (includeTrades) {
+      calls.push(request<Trade[]>('/api/v1/paper/trades?limit=100').then(setTrades))
+    }
+    await Promise.allSettled(calls)
+  }, [applyPortfolio])
 
   useEffect(() => { void refresh() }, [refresh])
 
-  const selectedOptionIdentifier = selected?.contract.instrument_identifier ?? portfolio?.open_positions[0]?.instrument_identifier ?? 'NIFTY01DEC2625850CE'
-
-  const fetchChartCandles = useCallback(async () => {
-    try {
-      const optId = selectedOptionIdentifier
-      const [niftyRes, optionRes, niftyState, optState] = await Promise.allSettled([
-        request<Candle[]>('/api/v1/market-data/candles?instrument_id=NIFTY%2050&timeframe_minutes=5&limit=200'),
-        request<Candle[]>(`/api/v1/market-data/candles?instrument_id=${encodeURIComponent(optId)}&timeframe_minutes=5&limit=200`),
-        request<{ ltp: string | null; countdown_seconds: number; current_bar: any; last_tick_at: string | null; is_stale: boolean }>('/api/v1/market-data/live-state?instrument_id=NIFTY%2050'),
-        request<{ ltp: string | null; best_bid: string | null; best_ask: string | null; current_bar: any; last_tick_at: string | null; is_stale: boolean }>(`/api/v1/market-data/live-state?instrument_id=${encodeURIComponent(optId)}`),
-      ])
-
-      if (niftyRes.status === 'fulfilled' && Array.isArray(niftyRes.value) && niftyRes.value.length > 0) {
-        setNiftyCandles(niftyRes.value)
-      }
-      if (optionRes.status === 'fulfilled' && Array.isArray(optionRes.value) && optionRes.value.length > 0) {
-        setOptionCandles(optionRes.value)
-      }
-      if (niftyState.status === 'fulfilled') {
-        if (niftyState.value.ltp) setNiftyLtp(niftyState.value.ltp)
-        if (niftyState.value.countdown_seconds !== undefined) setNiftyCountdown(niftyState.value.countdown_seconds)
-        if (niftyState.value.current_bar) setNiftyCurrentBar(niftyState.value.current_bar)
-        if (niftyState.value.last_tick_at) setNiftyLastTick(niftyState.value.last_tick_at)
-        setNiftyConnectionStatus(niftyState.value.is_stale ? 'STALE' : 'LIVE')
-      }
-      if (optState.status === 'fulfilled') {
-        if (optState.value.ltp) setOptionLtp(optState.value.ltp)
-        if (optState.value.best_bid) setOptionBid(optState.value.best_bid)
-        if (optState.value.best_ask) setOptionAsk(optState.value.best_ask)
-        if (optState.value.current_bar) setOptionCurrentBar(optState.value.current_bar)
-        if (optState.value.last_tick_at) setOptionLastTick(optState.value.last_tick_at)
-        setOptionConnectionStatus(optState.value.is_stale ? 'STALE' : 'LIVE')
-      }
-    } catch {}
-  }, [selectedOptionIdentifier])
-
+  // Keep Overview Spot LTP & Option Rate updated when live feed is running
   useEffect(() => {
-    const timer = setInterval(() => {
-      setNiftyCountdown((prev) => (prev > 0 ? prev - 1 : 300))
-    }, 1000)
-    return () => clearInterval(timer)
-  }, [])
-
-  useEffect(() => {
-    if (page !== 'chart') return
-    void fetchChartCandles()
-    const pollIv = setInterval(() => { void fetchChartCandles() }, 5000)
-
-    const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const host = window.location.host
-    const optId = selectedOptionIdentifier
-
-    let wsNifty: WebSocket | null = null
-    let wsOption: WebSocket | null = null
-
-    try {
-      wsNifty = new WebSocket(`${wsProto}//${host}/api/v1/market-data/stream/NIFTY%2050`)
-      wsNifty.onopen = () => setNiftyConnectionStatus('LIVE')
-      wsNifty.onmessage = (evt) => {
-        try {
-          const d = JSON.parse(evt.data)
-          if (d.type === 'candle_update') {
-            if (d.candle) setNiftyCurrentBar(d.candle)
-            if (d.ltp) setNiftyLtp(d.ltp)
-            if (d.countdown_seconds !== undefined) setNiftyCountdown(d.countdown_seconds)
-            if (d.timestamp) setNiftyLastTick(d.timestamp)
-            if (d.volume) setNiftyVolume(d.volume)
-          } else if (d.type === 'candle_completed') {
-            if (d.completed_candle) setNiftyCandles((prev) => [...prev, d.completed_candle])
-            if (d.candle) setNiftyCurrentBar(d.candle)
-            if (d.ltp) setNiftyLtp(d.ltp)
-          } else if (d.type === 'connected' && d.state) {
-            if (d.state.current_bar) setNiftyCurrentBar(d.state.current_bar)
-            if (d.state.ltp) setNiftyLtp(d.state.ltp)
-            if (d.state.countdown_seconds !== undefined) setNiftyCountdown(d.state.countdown_seconds)
-          }
-        } catch {}
-      }
-      wsNifty.onerror = () => setNiftyConnectionStatus('CONNECTED')
-      wsNifty.onclose = () => setNiftyConnectionStatus('CONNECTED')
-    } catch {}
-
-    try {
-      wsOption = new WebSocket(`${wsProto}//${host}/api/v1/market-data/stream/${encodeURIComponent(optId)}`)
-      wsOption.onopen = () => setOptionConnectionStatus('LIVE')
-      wsOption.onmessage = (evt) => {
-        try {
-          const d = JSON.parse(evt.data)
-          if (d.type === 'candle_update') {
-            if (d.candle) setOptionCurrentBar(d.candle)
-            if (d.ltp) setOptionLtp(d.ltp)
-            if (d.best_bid) setOptionBid(d.best_bid)
-            if (d.best_ask) setOptionAsk(d.best_ask)
-            if (d.volume) setOptionVolume(d.volume)
-            if (d.timestamp) setOptionLastTick(d.timestamp)
-          } else if (d.type === 'candle_completed') {
-            if (d.completed_candle) setOptionCandles((prev) => [...prev, d.completed_candle])
-            if (d.candle) setOptionCurrentBar(d.candle)
-            if (d.ltp) setOptionLtp(d.ltp)
-          } else if (d.type === 'connected' && d.state) {
-            if (d.state.current_bar) setOptionCurrentBar(d.state.current_bar)
-            if (d.state.ltp) setOptionLtp(d.state.ltp)
-          }
-        } catch {}
-      }
-      wsOption.onerror = () => setOptionConnectionStatus('CONNECTED')
-      wsOption.onclose = () => setOptionConnectionStatus('CONNECTED')
-    } catch {}
-
-    return () => {
-      clearInterval(pollIv)
-      if (wsNifty) wsNifty.close()
-      if (wsOption) wsOption.close()
-    }
-  }, [page, selectedOptionIdentifier, fetchChartCandles])
+    if (page !== 'overview' || !feedStatus?.running) return
+    const iv = setInterval(() => {
+      void request<{ running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; option_ltp?: string | null; option_symbol?: string | null; last_error: string | null }>('/api/v1/market-data/angel-one/feed-status')
+        .then(setFeedStatus)
+        .catch(() => undefined)
+    }, 5000)
+    return () => clearInterval(iv)
+  }, [page, feedStatus?.running])
 
   useEffect(() => {
     if (page !== 'contracts' || !selected) return
@@ -719,9 +631,17 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     void request<LogEntry[]>('/api/v1/system/logs?limit=200').then(setLogs).catch(() => setLogs([]))
   }, [page, notice])
 
-  async function runAction(action: () => Promise<unknown>, success: string) {
+  async function runAction(action: () => Promise<unknown>, success: string, after?: () => Promise<unknown> | void) {
     setSaving(true); setError(''); setNotice('')
-    try { await action(); setNotice(success); await refresh() }
+    try {
+      await action()
+      setNotice(success)
+      if (after) {
+        await after()
+      } else {
+        await refresh()
+      }
+    }
     catch (reason) { setError(reason instanceof Error ? reason.message : 'The request could not be completed') }
     finally { setSaving(false) }
   }
@@ -757,17 +677,10 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     setError('')
     setNotice('')
     try {
-      const activeExpiry = expiryOverride || selectedExpiry || (expiries[0]?.date) || (() => {
-        const today = new Date()
-        const day = today.getDay()
-        const diff = (4 - day + 7) % 7
-        const nextThu = new Date(today)
-        nextThu.setDate(today.getDate() + (diff === 0 ? 7 : diff))
-        return nextThu.toISOString().split('T')[0]
-      })()
+      const activeExpiry = expiryOverride || selectedExpiry || (expiries[0]?.date) || new Date().toISOString().split('T')[0]
       const activeOptionType = optionTypeOverride || (selectedIndex.includes('PE') ? 'PE' : 'CE')
 
-      const master = await request<{ snapshot_id: string; contracts: Contract[] }>('/api/v1/options/simulated-master', {
+      const chosen = await request<Selected>('/api/v1/options/session/select-quick', {
         method: 'POST',
         body: JSON.stringify({
           reference_spot: strikeStr,
@@ -775,20 +688,14 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
           lot_size: lotCount * 65,
           expiry: activeExpiry,
           option_type: activeOptionType,
-        })
+        }),
       })
-      const targetContract = master.contracts.find((c) => c.is_atm) || master.contracts[0]
-      if (targetContract) {
-        await request('/api/v1/options/session/contract', {
-          method: 'POST',
-          body: JSON.stringify({
-            snapshot_id: targetContract.snapshot_id,
-            instrument_identifier: targetContract.instrument_identifier,
-          })
-        })
-        setNotice(`NIFTY ${strikeStr} ${activeOptionType} (${activeExpiry}) selected.`)
-        await refresh()
-      }
+      applySelected(chosen)
+      setNotice(`NIFTY ${strikeStr} ${activeOptionType} (${activeExpiry}) selected.`)
+      // Refresh live feed subscription & option LTP asynchronously without stalling contract selection
+      void request<{ running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; option_ltp?: string | null; option_symbol?: string | null; last_error: string | null }>('/api/v1/market-data/angel-one/feed-status')
+        .then(setFeedStatus)
+        .catch(() => undefined)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to select contract')
     } finally {
@@ -800,56 +707,84 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     event.preventDefault()
     await runAction(async () => {
       const body = { total_capital: capitalForm.total_capital, brokerage_per_order: capitalForm.brokerage_per_order || null, transaction_cost_pct: capitalForm.transaction_cost_pct || null }
-      await request('/api/v1/portfolio/account', { method: 'PUT', body: JSON.stringify(body) })
-    }, 'Portfolio settings saved.')
+      const saved = await request<{ total_capital: string | null; brokerage_per_order: string | null; transaction_cost_pct: string | null }>('/api/v1/portfolio/account', { method: 'PUT', body: JSON.stringify(body) })
+      setCapitalForm({ total_capital: saved.total_capital ?? '', brokerage_per_order: saved.brokerage_per_order ?? '', transaction_cost_pct: saved.transaction_cost_pct ?? '' })
+    }, 'Portfolio settings saved.', () => request<Portfolio>('/api/v1/portfolio/summary').then(applyPortfolio).catch(() => undefined))
   }
 
   async function saveRisk(event?: FormEvent) {
     if (event) event.preventDefault()
-    await runAction(() => request('/api/v1/risk/settings', {
-      method: 'PUT',
-      body: JSON.stringify({
-        capital_allocation_pct: riskForm.capital_allocation_pct || null,
-        daily_max_loss: riskForm.daily_max_loss || null,
-        square_off_time: riskForm.square_off_time,
-        stop_loss_pct: Number(riskForm.stop_loss_pct) || 10,
-        profit_target_pct: Number(riskForm.profit_target_pct) || 20,
+    await runAction(async () => {
+      const updated = await request<Risk>('/api/v1/risk/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          capital_allocation_pct: riskForm.capital_allocation_pct || null,
+          daily_max_loss: riskForm.daily_max_loss || null,
+          square_off_time: riskForm.square_off_time,
+          stop_loss_pct: Number(riskForm.stop_loss_pct) || 10,
+          profit_target_pct: Number(riskForm.profit_target_pct) || 20,
+        })
       })
-    }), 'Risk settings saved.')
+      applyRisk(updated)
+    }, 'Risk settings saved.', () => undefined)
   }
 
   async function handleConnectBroker(event: FormEvent) {
     event.preventDefault()
     if (!connectingBroker) return
     await runAction(async () => {
-      await request(`/api/v1/brokers/${connectingBroker}/connect`, {
+      const res = await request<{ summary?: MultiBrokerSummary }>(`/api/v1/brokers/${connectingBroker}/connect`, {
         method: 'POST',
         body: JSON.stringify(brokerCreds),
       })
+      if (res.summary) setMultiBrokers(res.summary)
       setConnectingBroker(null)
       setBrokerCreds({ api_key: '', client_code: '', password: '', totp: '', api_secret: '', request_token: '' })
-    }, `Connected to ${connectingBroker.replace('_', ' ')} successfully.`)
+    }, `Connected to ${connectingBroker.replace('_', ' ')} successfully.`, () => {
+      void syncAfterBrokerChange()
+    })
   }
 
   async function handleDisconnectBroker(b: BrokerType) {
-    await runAction(() => request(`/api/v1/brokers/${b}/disconnect`, { method: 'POST' }), `Disconnected ${b.replace('_', ' ')}.`)
+    await runAction(async () => {
+      const res = await request<{ summary?: MultiBrokerSummary }>(`/api/v1/brokers/${b}/disconnect`, { method: 'POST' })
+      if (res.summary) setMultiBrokers(res.summary)
+    }, `Disconnected ${b.replace('_', ' ')}.`, () => {
+      void syncAfterBrokerChange()
+    })
   }
 
   async function handleTestBroker(b: BrokerType) {
-    await runAction(() => request(`/api/v1/brokers/${b}/test-connection`, { method: 'POST' }), `Connection handshake verified for ${b.replace('_', ' ')}.`)
+    await runAction(() => request(`/api/v1/brokers/${b}/test-connection`, { method: 'POST' }), `Connection handshake verified for ${b.replace('_', ' ')}.`, () => undefined)
   }
 
   async function handleSetActiveBroker(b: BrokerType) {
-    await runAction(() => request('/api/v1/brokers/active', { method: 'PUT', body: JSON.stringify({ broker: b }) }), `Active execution broker set to ${b.replace('_', ' ')}.`)
+    await runAction(async () => {
+      const res = await request<{ summary?: MultiBrokerSummary }>('/api/v1/brokers/active', { method: 'PUT', body: JSON.stringify({ broker: b }) })
+      if (res.summary) setMultiBrokers(res.summary)
+    }, `Active execution broker set to ${b.replace('_', ' ')}.`, () => undefined)
   }
 
   async function handleToggleLiveMode(enable: boolean) {
     if (enable) {
-      const ok = window.confirm('CAUTION: Enabling LIVE mode allows the algorithm to place REAL orders using real funds on the selected broker. Proceed?')
-      if (!ok) return
-      await runAction(() => request('/api/v1/brokers/live/enable', { method: 'PUT', body: JSON.stringify({ confirmation: true }) }), 'Live trading enabled.')
+      setConfirmDialog({
+        eyebrow: 'LIVE TRADING EXECUTION',
+        title: 'Enable Real-Money Live Trading?',
+        message: 'CAUTION: Enabling LIVE mode allows the algorithm to place REAL orders using real funds on the selected broker. Proceed?',
+        confirmLabel: 'Enable Live Mode',
+        tone: 'danger',
+        onConfirm: () => {
+          void runAction(async () => {
+            const res = await request<{ summary?: MultiBrokerSummary }>('/api/v1/brokers/live/enable', { method: 'PUT', body: JSON.stringify({ confirmation: true }) })
+            if (res.summary) setMultiBrokers(res.summary)
+          }, 'Live trading enabled.', () => syncAfterBrokerChange())
+        },
+      })
     } else {
-      await runAction(() => request('/api/v1/brokers/live/disable', { method: 'PUT' }), 'Reverted to safe PAPER mode.')
+      await runAction(async () => {
+        const res = await request<{ summary?: MultiBrokerSummary }>('/api/v1/brokers/live/disable?include_summary=true', { method: 'PUT' })
+        if (res.summary) setMultiBrokers(res.summary)
+      }, 'Reverted to safe PAPER mode.', () => syncAfterBrokerChange())
     }
   }
 
@@ -891,7 +826,6 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
 
   const nav: Array<[Page, string, string]> = [
     ['overview', 'Overview', '⌂'],
-    ['chart', 'Live chart', '⌁'],
     ['daily_scanner', 'Daily Scanner', '🔍'],
     ['brokers', 'Multi-Broker', '⚡'],
     ['strategy', 'Strategy', '⌘'],
@@ -901,7 +835,6 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const pageTitle = (p: Page): string => {
     switch (p) {
       case 'overview': return 'Trading overview'
-      case 'chart': return 'Live chart'
       case 'contracts': return 'ATM CE selection'
       case 'positions': return 'Positions'
       case 'orders': return 'Order history'
@@ -924,17 +857,17 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
           <span className={`tiny-dot ${health?.status === 'ok' ? 'on' : ''}`} />
           <span style={{ fontSize: '11px', fontWeight: 600 }}>API {health?.status === 'ok' ? 'CONNECTED' : 'CHECKING'}</span>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: feedStatus?.connected ? '#a3e635' : '#f59e0b', fontSize: '10px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: feedStatus?.connected ? '#34d399' : '#fbbf24', fontSize: '10px' }}>
           <span className={`tiny-dot ${feedStatus?.connected ? 'on' : ''}`} style={{ width: '6px', height: '6px' }} />
           <span>{feedStatus?.connected ? 'LIVE FEED ACTIVE' : feedStatus?.running ? 'CONNECTING…' : 'SMART FEED READY'}</span>
         </div>
-        <small style={{ color: '#6b7280', display: 'block', marginTop: '3px' }}>{multiBrokers?.live_trading_enabled ? 'LIVE ORDERS ARMED' : 'Paper mode active'}</small>
+        <small style={{ color: '#636f82', display: 'block', marginTop: '3px' }}>{multiBrokers?.live_trading_enabled ? 'LIVE ORDERS ARMED' : 'Paper mode active'}</small>
       </div>
     </aside>
     <main className="main-area">
-      <header className="topbar"><div><span className="crumb">WORKSPACE /</span> {pageTitle(page)}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; onSignOut() }) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
+      <header className="topbar"><div><span className="crumb">WORKSPACE /</span> {pageTitle(page)}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(() => { try { localStorage.clear(); sessionStorage.clear(); } catch { } document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; onSignOut() }) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
       <section className="content">
-        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? 'Your paper trading workspace at a glance.' : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#a3e635' : '#f59e0b' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<button className="secondary-button" style={{ padding: '6px 14px', fontSize: '11px', borderRadius: '4px' }} disabled={saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.')} title="Pause automated strategy execution">Pause Algo</button>) : (<div style={{ display: 'flex', gap: '8px' }}><button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/start', { method: 'POST' }), 'Algo started with live data feed.')} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button><button type="button" className="secondary-button" style={{ padding: '6px 12px', fontSize: '11px', borderRadius: '4px', borderColor: '#3b82f6', color: '#60a5fa' }} disabled={saving} onClick={() => void runAction(async () => { await request('/api/v1/strategy/three-candle/simulate-entry', { method: 'POST' }); setOverviewTab('position'); await refresh(); }, '3-Candle strategy breakout confirmed! Virtual BUY order filled.')} title="Execute strategy buy entry according to 3-candle breakout">⚡ Test Breakout BUY</button></div>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
+        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? 'Your paper trading workspace at a glance.' : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#34d399' : '#fbbf24' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<button className="secondary-button" style={{ padding: '6px 14px', fontSize: '11px' }} disabled={saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.', () => syncExecutionState(false))} title="Pause automated strategy execution">Pause Algo</button>) : (<div style={{ display: 'flex', gap: '8px' }}><button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/start', { method: 'POST' }), 'Algo started with live data feed.', () => syncExecutionState(false))} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button><button type="button" className="secondary-button" style={{ padding: '6px 12px', fontSize: '11px', borderColor: 'rgba(96, 165, 250, 0.36)', color: '#93c5fd', background: 'rgba(96, 165, 250, 0.1)' }} disabled={saving} onClick={() => void runAction(async () => { await request('/api/v1/strategy/three-candle/simulate-entry', { method: 'POST' }); setOverviewTab('position'); }, '3-Candle strategy breakout confirmed! Virtual BUY order filled.', () => syncExecutionState(false))} title="Execute strategy buy entry according to 3-candle breakout">⚡ Test Breakout BUY</button></div>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
         {(error || notice) && <div className={`message ${error ? 'error' : 'success'}`} role="status">{error || notice}<button onClick={() => { setError(''); setNotice('') }} aria-label="Dismiss">×</button></div>}
         {page === 'overview' && <>
           <section className="metric-grid">
@@ -951,38 +884,26 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                     </span>
                   </div>
                   <div style={{ marginTop: '2px', marginBottom: '2px' }}>
-                    <select
+                    <GlassSelect
+                      size="md"
                       value={selectedExpiry || activeExpObj?.date || ''}
-                      onChange={(e) => {
-                        const val = e.target.value
+                      onChange={(val) => {
                         setSelectedExpiry(val)
                         void handleSelectContractOption(selectedStrike, selectedLots, val)
                       }}
-                      aria-label="Select NIFTY Expiry Date"
-                      style={{
-                        width: '100%',
-                        background: '#121927',
-                        border: '1px solid #2a374a',
-                        borderRadius: '6px',
-                        color: '#bed58b',
-                        fontFamily: "'DM Sans', sans-serif",
-                        fontSize: '15px',
-                        fontWeight: 700,
-                        padding: '6px 8px',
-                        cursor: 'pointer',
-                        outline: 'none',
-                      }}
-                    >
-                      {expiries.map((exp) => (
-                        <option key={exp.date} value={exp.date} style={{ background: '#0b0f17', color: '#e8edf4' }}>
-                          {exp.display} {exp.is_current ? '★ (Next Expiry)' : ''} · {exp.type}
-                        </option>
-                      ))}
-                    </select>
+                      ariaLabel="Select NIFTY Expiry Date"
+                      placeholder="Loading expiries…"
+                      triggerStyle={{ fontSize: '13px', fontWeight: 700 }}
+                      options={expiries.map((exp) => ({
+                        value: exp.date,
+                        label: `${exp.display}${exp.is_current ? ' ★ (Next)' : ''}`,
+                        badge: exp.type,
+                      }))}
+                    />
                   </div>
-                  <small style={{ color: '#8899aa', fontSize: '11px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '2px' }}>
+                  <small style={{ color: '#98a4b6', fontSize: '11px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '2px' }}>
                     <span>{activeExpObj ? `${activeExpObj.days_to_expiry} days to expiry` : 'Live market expiry'}</span>
-                    <strong style={{ color: '#38bdf8', fontWeight: 600 }}>NSE F&O</strong>
+                    <strong style={{ color: '#93c5fd', fontWeight: 600 }}>NSE F&O</strong>
                   </small>
                 </article>
               )
@@ -994,10 +915,10 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
             for (let s = 23500; s <= 26500; s += 50) {
               strikeOptions.push(s)
             }
-            const currentSpot = feedStatus?.nifty_ltp ? Number(feedStatus.nifty_ltp) : (niftyLtp ? Number(niftyLtp) : null)
+            const currentSpot = feedStatus?.nifty_ltp ? Number(feedStatus.nifty_ltp) : null
             const atmStrike = currentSpot ? Math.round(currentSpot / 50) * 50 : 25850
             const isPE = selectedIndex.includes('PE')
-            const liveOptionRate = feedStatus?.option_ltp ? Number(feedStatus.option_ltp).toFixed(2) : (optionLtp ? Number(optionLtp).toFixed(2) : '')
+            const liveOptionRate = feedStatus?.option_ltp ? Number(feedStatus.option_ltp).toFixed(2) : ''
             const activeRate = customRate !== '' ? customRate : liveOptionRate
 
             return (
@@ -1009,19 +930,20 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                     <span className="tiny-dot on" title="Live Index" />
                   </div>
                   <div>
-                    <select
+                    <GlassSelect
+                      size="lg"
                       value={selectedIndex}
-                      onChange={(e) => {
-                        const val = e.target.value
+                      onChange={(val) => {
                         setSelectedIndex(val)
                         const opt = val.includes('PE') ? 'PE' : 'CE'
                         void handleSelectContractOption(selectedStrike, selectedLots, selectedExpiry, opt)
                       }}
-                      aria-label="Select Index"
-                    >
-                      <option value="NIFTY CE">NIFTY CE</option>
-                      <option value="NIFTY PE">NIFTY PE</option>
-                    </select>
+                      ariaLabel="Select Index"
+                      options={[
+                        { value: 'NIFTY CE', label: 'NIFTY CE', badge: 'CALL' },
+                        { value: 'NIFTY PE', label: 'NIFTY PE', badge: 'PUT' },
+                      ]}
+                    />
                   </div>
                   <div className="control-footer">
                     <span>Spot LTP:</span>
@@ -1031,7 +953,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                         : 'Fetching Live Spot…'}
                     </strong>
                   </div>
-                  <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block' }}>
+                  <small style={{ color: '#69788e', fontSize: '9.5px', marginTop: '4px', display: 'block' }}>
                     {isPE ? 'Put Option · PE' : 'Call Option · CE'}
                   </small>
                 </article>
@@ -1047,21 +969,20 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                     </span>
                   </div>
                   <div>
-                    <select
+                    <GlassSelect
+                      size="lg"
                       value={selectedStrike}
-                      onChange={(e) => {
-                        const val = e.target.value
+                      onChange={(val) => {
                         setSelectedStrike(val)
                         void handleSelectContractOption(val, selectedLots)
                       }}
-                      aria-label="Select Strike"
-                    >
-                      {strikeOptions.map((st) => (
-                        <option key={st} value={st}>
-                          {st} {st === atmStrike ? '★ (ATM)' : ''}
-                        </option>
-                      ))}
-                    </select>
+                      ariaLabel="Select Strike"
+                      options={strikeOptions.map((st) => ({
+                        value: st,
+                        label: st === atmStrike ? `${st} ★` : String(st),
+                        badge: st === atmStrike ? 'ATM' : undefined,
+                      }))}
+                    />
                   </div>
                   <div className="control-footer">
                     <span>Interval: 50 pts</span>
@@ -1075,7 +996,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                       {saving ? 'Saving…' : 'Apply Strike ↻'}
                     </button>
                   </div>
-                  <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  <small style={{ color: '#69788e', fontSize: '9.5px', marginTop: '4px', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {selected?.contract.instrument_identifier ?? (expiries[0] ? `NIFTY${(selectedExpiry || expiries[0].date).replaceAll('-', '').slice(2)}${selectedStrike}${isPE ? 'PE' : 'CE'}` : `NIFTY ${selectedStrike} ${isPE ? 'PE' : 'CE'}`)}
                   </small>
                 </article>
@@ -1084,7 +1005,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                 <article className="contract-control-card">
                   <div className="control-header">
                     <span className="eyebrow">RATE</span>
-                    <span className="tag lime" style={{ fontSize: '8px', padding: '2px 5px' }}>
+                    <span className="tag lime" style={{ fontSize: '8px', padding: '2px 6px' }}>
                       {feedStatus?.connected || (activeRate && activeRate !== '—') ? '● LIVE LTP' : 'EST. RATE'}
                     </span>
                   </div>
@@ -1097,7 +1018,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                       placeholder="Live Rate"
                       style={{
                         flex: 1,
-                        color: '#bed58b',
+                        color: '#f3f6fa',
                         fontFamily: "'DM Mono', monospace",
                         fontSize: '15px',
                         fontWeight: 700,
@@ -1124,7 +1045,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                         : '—'}
                     </strong>
                   </div>
-                  <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block' }}>
+                  <small style={{ color: '#636f82', fontSize: '9.5px', marginTop: '4px', display: 'block' }}>
                     {isPE ? 'Live PE Market Premium · SmartAPI' : 'Live CE Market Premium · SmartAPI'}
                   </small>
                 </article>
@@ -1171,7 +1092,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                       placeholder="Enter lots"
                       style={{
                         flex: 1,
-                        color: '#bed58b',
+                        color: '#f3f6fa',
                         fontFamily: "'DM Mono', monospace",
                         fontSize: '15px',
                         fontWeight: 700,
@@ -1195,23 +1116,23 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                   </div>
                   <div className="control-footer">
                     <span>Total Qty:</span>
-                    <strong style={{ color: '#e8edf4' }}>{selectedLots * 65} units</strong>
+                    <strong style={{ color: '#f3f6fa' }}>{selectedLots * 65} units</strong>
                   </div>
-                  <small style={{ color: '#586578', fontSize: '9px', marginTop: '4px', display: 'block' }}>1 Lot = 65 units · Manually editable</small>
+                  <small style={{ color: '#636f82', fontSize: '9.5px', marginTop: '4px', display: 'block' }}>1 Lot = 65 units · Manually editable</small>
                 </article>
               </section>
             )
           })()}
           {portfolio?.open_positions && portfolio.open_positions.length > 0 && (
-            <div className="active-position-banner" style={{ marginBottom: '16px', padding: '14px 18px', background: 'rgba(163, 230, 53, 0.08)', border: '1px solid #a3e635', borderRadius: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+            <div className="active-position-banner">
               <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
                 <span className="tag lime" style={{ fontSize: '10px', padding: '3px 8px' }}>● LIVE POSITION ACTIVE</span>
-                <strong style={{ fontSize: '15px', color: '#bed58b' }}>{portfolio.open_positions[0].instrument_identifier}</strong>
-                <span style={{ color: '#9ca3af', fontSize: '12px' }}>Qty: <strong style={{ color: '#fff' }}>{portfolio.open_positions[0].quantity}</strong></span>
-                <span style={{ color: '#9ca3af', fontSize: '12px' }}>Avg Entry: <strong style={{ color: '#fff' }}>{money(portfolio.open_positions[0].average_entry_price)}</strong></span>
-                <span style={{ color: '#9ca3af', fontSize: '12px' }}>SL (C2 Low): <strong style={{ color: '#ef4444' }}>{money(portfolio.open_positions[0].stop_loss_price)}</strong></span>
-                <span style={{ color: '#9ca3af', fontSize: '12px' }}>Target (+80%): <strong style={{ color: '#a3e635' }}>{money(portfolio.open_positions[0].target_price)}</strong></span>
-                <span style={{ color: '#9ca3af', fontSize: '12px' }}>Unrealized P&amp;L: <strong className={Number(portfolio.unrealized_pnl ?? 0) >= 0 ? 'positive' : 'negative'} style={{ fontSize: '14px' }}>{money(portfolio.unrealized_pnl)}</strong></span>
+                <strong style={{ fontSize: '15px', color: '#f3f6fa' }}>{portfolio.open_positions[0].instrument_identifier}</strong>
+                <span style={{ color: '#98a4b6', fontSize: '12px' }}>Qty: <strong style={{ color: '#f3f6fa' }}>{portfolio.open_positions[0].quantity}</strong></span>
+                <span style={{ color: '#98a4b6', fontSize: '12px' }}>Avg Entry: <strong style={{ color: '#f3f6fa' }}>{money(portfolio.open_positions[0].average_entry_price)}</strong></span>
+                <span style={{ color: '#98a4b6', fontSize: '12px' }}>SL (C2 Low): <strong style={{ color: '#f87171' }}>{money(portfolio.open_positions[0].stop_loss_price)}</strong></span>
+                <span style={{ color: '#98a4b6', fontSize: '12px' }}>Target (+80%): <strong style={{ color: '#34d399' }}>{money(portfolio.open_positions[0].target_price)}</strong></span>
+                <span style={{ color: '#98a4b6', fontSize: '12px' }}>Unrealized P&amp;L: <strong className={Number(portfolio.unrealized_pnl ?? 0) >= 0 ? 'positive' : 'negative'} style={{ fontSize: '14px' }}>{money(portfolio.unrealized_pnl)}</strong></span>
               </div>
               <div style={{ display: 'flex', gap: '8px' }}>
                 <button
@@ -1228,12 +1149,16 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                   style={{ padding: '6px 12px', fontSize: '11px', borderRadius: '4px' }}
                   disabled={saving}
                   onClick={() => {
-                    if (window.confirm('Are you sure you want to square off the active position at market price?')) {
-                      void runAction(async () => {
-                        await request('/api/v1/paper/positions/exit', { method: 'POST' })
-                        await refresh()
-                      }, 'Position squared off at market price.')
-                    }
+                    setConfirmDialog({
+                      eyebrow: 'POSITION SQUARE OFF',
+                      title: 'Square Off Active Position?',
+                      message: `Are you sure you want to square off ${portfolio.open_positions[0].instrument_identifier} at current market price?`,
+                      confirmLabel: 'Square Off Now',
+                      tone: 'danger',
+                      onConfirm: () => {
+                        void runAction(() => request('/api/v1/paper/positions/exit', { method: 'POST' }), 'Position squared off at market price.', () => syncExecutionState(true))
+                      },
+                    })
                   }}
                 >
                   Square Off
@@ -1293,7 +1218,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                             <strong>{p.instrument_identifier}</strong>
                             <span className="tag lime">OPEN</span>
-                            <span className="tag" style={{ fontSize: '9px', background: 'rgba(56, 189, 248, 0.1)', color: '#38bdf8' }}>VIRTUAL</span>
+                            <span className="tag" style={{ fontSize: '9px', background: 'rgba(96, 165, 250, 0.1)', borderColor: 'rgba(96, 165, 250, 0.28)', color: '#93c5fd' }}>VIRTUAL</span>
                           </div>
                           <button
                             type="button"
@@ -1301,12 +1226,16 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                             style={{ padding: '4px 10px', fontSize: '10px', borderRadius: '4px' }}
                             disabled={saving}
                             onClick={() => {
-                              if (window.confirm(`Are you sure you want to close position ${p.instrument_identifier} at market price?`)) {
-                                void runAction(async () => {
-                                  await request('/api/v1/paper/positions/exit', { method: 'POST' })
-                                  await refresh()
-                                }, 'Paper position closed successfully at market price.')
-                              }
+                              setConfirmDialog({
+                                eyebrow: 'CLOSE PAPER POSITION',
+                                title: 'Close Position at Market?',
+                                message: `Are you sure you want to close position ${p.instrument_identifier} at market price?`,
+                                confirmLabel: 'Square Off Position',
+                                tone: 'danger',
+                                onConfirm: () => {
+                                  void runAction(() => request('/api/v1/paper/positions/exit', { method: 'POST' }), 'Paper position closed successfully at market price.', () => syncExecutionState(true))
+                                },
+                              })
                             }}
                           >
                             Square Off Position
@@ -1334,69 +1263,76 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px' }}>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">AVAILABLE MARGIN</span>
-                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#bed58b', fontFamily: "'DM Mono', monospace" }}>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#f3f6fa', fontFamily: "'DM Mono', monospace" }}>
                         {money(portfolio?.available_capital ?? '100000.00')}
                       </strong>
-                      <small style={{ color: '#748196', fontSize: '9px' }}>Free trading cash</small>
+                      <small style={{ color: '#636f82', fontSize: '9.5px' }}>Free trading cash</small>
                     </div>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">USED MARGIN</span>
-                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: Number(portfolio?.used_capital ?? 0) > 0 ? '#e2bd78' : '#d0d9e5', fontFamily: "'DM Mono', monospace" }}>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: Number(portfolio?.used_capital ?? 0) > 0 ? '#fbbf24' : '#f3f6fa', fontFamily: "'DM Mono', monospace" }}>
                         {money(portfolio?.used_capital ?? '0.00')}
                       </strong>
-                      <small style={{ color: '#748196', fontSize: '9px' }}>Blocked in open position</small>
+                      <small style={{ color: '#636f82', fontSize: '9.5px' }}>Blocked in open position</small>
                     </div>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">CURRENT EQUITY</span>
-                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#38bdf8', fontFamily: "'DM Mono', monospace" }}>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#93c5fd', fontFamily: "'DM Mono', monospace" }}>
                         {money(portfolio?.current_equity ?? portfolio?.total_capital ?? '100000.00')}
                       </strong>
-                      <small style={{ color: '#748196', fontSize: '9px' }}>Balance + Net P&amp;L</small>
+                      <small style={{ color: '#636f82', fontSize: '9.5px' }}>Balance + Net P&amp;L</small>
                     </div>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">STARTING CAPITAL</span>
-                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#e8edf4', fontFamily: "'DM Mono', monospace" }}>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#f3f6fa', fontFamily: "'DM Mono', monospace" }}>
                         {money(portfolio?.total_capital ?? '100000.00')}
                       </strong>
-                      <small style={{ color: '#748196', fontSize: '9px' }}>Allocated virtual fund</small>
+                      <small style={{ color: '#636f82', fontSize: '9.5px' }}>Allocated virtual fund</small>
                     </div>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">TOTAL CHARGES</span>
-                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#e68a82', fontFamily: "'DM Mono', monospace" }}>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#f87171', fontFamily: "'DM Mono', monospace" }}>
                         {money(portfolio?.total_charges ?? portfolio?.brokerage_and_cost_estimate ?? '0.00')}
                       </strong>
-                      <small style={{ color: '#748196', fontSize: '9px' }}>Statutory F&amp;O taxes + fees</small>
+                      <small style={{ color: '#636f82', fontSize: '9.5px' }}>Statutory F&amp;O taxes + fees</small>
                     </div>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">REALIZED P&amp;L</span>
-                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: Number(portfolio?.realized_pnl ?? 0) >= 0 ? '#bed58b' : '#e68a82', fontFamily: "'DM Mono', monospace" }}>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: Number(portfolio?.realized_pnl ?? 0) >= 0 ? '#34d399' : '#f87171', fontFamily: "'DM Mono', monospace" }}>
                         {money(portfolio?.realized_pnl ?? '0.00')}
                       </strong>
-                      <small style={{ color: '#748196', fontSize: '9px' }}>Net of brokerage &amp; taxes</small>
+                      <small style={{ color: '#636f82', fontSize: '9.5px' }}>Net of brokerage &amp; taxes</small>
                     </div>
                   </div>
-                  <div style={{ marginTop: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#111720', border: '1px solid #242e3a', borderRadius: '5px', padding: '10px 14px', fontSize: '11px' }}>
-                    <div style={{ display: 'flex', gap: '18px' }}>
-                      <span>Mode: <strong style={{ color: '#38bdf8' }}>PAPER TRADING (Virtual Funds)</strong></span>
-                      <span>Execution Route: <strong style={{ color: '#bed58b' }}>{(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</strong></span>
-                      <span>Margin Utilization: <strong style={{ color: '#e8edf4' }}>{portfolio?.total_capital && Number(portfolio.total_capital) > 0 ? `${((Number(portfolio.used_capital) / Number(portfolio.total_capital)) * 100).toFixed(1)}%` : '0.0%'}</strong></span>
-                      <span>Win Rate: <strong style={{ color: '#bed58b' }}>{portfolio?.win_rate_pct ? `${portfolio.win_rate_pct}%` : '—'}</strong></span>
+                  <div className="margin-footer-strip">
+                    <div style={{ display: 'flex', gap: '18px', flexWrap: 'wrap' }}>
+                      <span>Mode: <strong style={{ color: '#93c5fd' }}>PAPER TRADING (Virtual Funds)</strong></span>
+                      <span>Execution Route: <strong style={{ color: '#f3f6fa' }}>{(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</strong></span>
+                      <span>Margin Utilization: <strong style={{ color: '#f3f6fa' }}>{portfolio?.total_capital && Number(portfolio.total_capital) > 0 ? `${((Number(portfolio.used_capital) / Number(portfolio.total_capital)) * 100).toFixed(1)}%` : '0.0%'}</strong></span>
+                      <span>Win Rate: <strong style={{ color: '#f3f6fa' }}>{portfolio?.win_rate_pct ? `${portfolio.win_rate_pct}%` : '—'}</strong></span>
                     </div>
                     <button
                       type="button"
                       className="secondary-button"
-                      style={{ padding: '4px 10px', fontSize: '10px', borderRadius: '4px', border: '1px solid #475569' }}
+                      style={{ padding: '5px 11px', fontSize: '10px', marginTop: 0 }}
                       disabled={saving}
                       onClick={() => {
-                        if (window.confirm('Are you sure you want to reset paper trading capital to ₹1,00,000? All active paper positions and orders will be cleared.')) {
-                          void runAction(async () => {
-                            await request('/api/v1/portfolio/reset-virtual-capital', {
-                              method: 'POST',
-                              body: JSON.stringify({ confirm: true, starting_capital: 100000.00 }),
-                            })
-                            await refresh()
-                          }, 'Paper trading virtual capital reset to ₹1,00,000.')
-                        }
+                        setConfirmDialog({
+                          eyebrow: 'PAPER CAPITAL RESET',
+                          title: 'Reset Virtual Capital to ₹1,00,000?',
+                          message: 'All active paper positions and open orders will be cleared and your virtual trading fund will be reset to ₹1,00,000.',
+                          confirmLabel: 'Reset Capital',
+                          tone: 'warning',
+                          onConfirm: () => {
+                            void runAction(async () => {
+                              const updatedPortfolio = await request<Portfolio>('/api/v1/portfolio/reset-virtual-capital', {
+                                method: 'POST',
+                                body: JSON.stringify({ confirm: true, starting_capital: 100000.00 }),
+                              })
+                              applyPortfolio(updatedPortfolio)
+                            }, 'Paper trading virtual capital reset to ₹1,00,000.', () => syncExecutionState(true))
+                          },
+                        })
                       }}
                     >
                       Reset Capital (₹1,00,000)
@@ -1405,7 +1341,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                 </div>
               )}
             </article>
-            <article className="panel data-panel">
+            <article className="panel data-panel risk-guard-panel">
               <div className="panel-head">
                 <div>
                   <span className="eyebrow">RISK & SAFETY CONTROLS</span>
@@ -1413,39 +1349,49 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                 </div>
                 <span className="tag lime">STRATEGY DYNAMIC</span>
               </div>
-              <form onSubmit={saveRisk} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginTop: '10px' }}>
-                <div className="field">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+
+              <div className="risk-snapshot-grid">
+                <div className="risk-snapshot-tile is-sl">
+                  <div className="risk-snapshot-head">
                     <span>Stop loss</span>
-                    <span style={{ fontSize: '10px', color: '#10b981', fontWeight: 600 }}>C2 LOW</span>
+                    <span className="risk-snapshot-tag" style={{ color: '#f87171' }}>C2 LOW</span>
                   </div>
-                  <input
-                    value={
+                  <div
+                    className="risk-snapshot-value"
+                    style={{ color: '#fca5a5' }}
+                    title={
                       automationStatus?.three_candle_setup?.levels?.c2_low_sl
                         ? `₹${automationStatus.three_candle_setup.levels.c2_low_sl} (C2 Low)`
                         : 'C2 Low (Green Setup Candle Low)'
                     }
-                    readOnly
-                    disabled
-                    style={{ background: 'rgba(255,255,255,0.03)', color: '#38bdf8', fontWeight: 600, cursor: 'default' }}
-                  />
-                </div>
-                <div className="field">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span>Profit target</span>
-                    <span style={{ fontSize: '10px', color: '#10b981', fontWeight: 600 }}>80% C2 RANGE</span>
+                  >
+                    {automationStatus?.three_candle_setup?.levels?.c2_low_sl
+                      ? `₹${automationStatus.three_candle_setup.levels.c2_low_sl}`
+                      : 'C2 Low (Setup)'}
                   </div>
-                  <input
-                    value={
+                </div>
+                <div className="risk-snapshot-tile is-target">
+                  <div className="risk-snapshot-head">
+                    <span>Profit target</span>
+                    <span className="risk-snapshot-tag" style={{ color: '#34d399' }}>80% C2 RANGE</span>
+                  </div>
+                  <div
+                    className="risk-snapshot-value"
+                    style={{ color: '#6ee7b7' }}
+                    title={
                       automationStatus?.three_candle_setup?.levels?.target_level
                         ? `₹${automationStatus.three_candle_setup.levels.target_level} (+${automationStatus.three_candle_setup.levels.target_points} pts)`
                         : '(C2 High − C2 Low) × 80%'
                     }
-                    readOnly
-                    disabled
-                    style={{ background: 'rgba(255,255,255,0.03)', color: '#10b981', fontWeight: 600, cursor: 'default' }}
-                  />
+                  >
+                    {automationStatus?.three_candle_setup?.levels?.target_level
+                      ? `₹${automationStatus.three_candle_setup.levels.target_level} (+${automationStatus.three_candle_setup.levels.target_points})`
+                      : '80% × C2 Range'}
+                  </div>
                 </div>
+              </div>
+
+              <form onSubmit={saveRisk} className="risk-form-grid">
                 <Field
                   label="Daily max loss (₹)"
                   value={riskForm.daily_max_loss}
@@ -1462,36 +1408,25 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                     required
                   />
                 </label>
-                <button className="primary-button" style={{ gridColumn: 'span 1', height: '36px', padding: '0 10px', fontSize: '12px' }} disabled={saving}>
-                  {saving ? 'Saving…' : 'Save Risk Rules'}
-                </button>
-                <button
-                  type="button"
-                  className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'}
-                  style={{ gridColumn: 'span 1', height: '36px', padding: '0 10px', fontSize: '12px' }}
-                  disabled={saving}
-                  onClick={() => void runAction(() => request('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) }), risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.')}
-                >
-                  {risk?.emergency_stop ? 'Reset Emergency' : '⚠ Emergency Stop'}
-                </button>
+                <div className="risk-action-row">
+                  <button className="primary-button" disabled={saving}>
+                    {saving ? 'Saving…' : 'Save Risk Rules'}
+                  </button>
+                  <button
+                    type="button"
+                    className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'}
+                    disabled={saving}
+                    onClick={() => void runAction(async () => {
+                      const updated = await request<Risk>('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) })
+                      applyRisk(updated)
+                    }, risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.', () => undefined)}
+                  >
+                    {risk?.emergency_stop ? 'Reset Emergency' : '⚠ Emergency Stop'}
+                  </button>
+                </div>
               </form>
-              <div className="guardrail-list" style={{ marginTop: '12px' }}>
-                <Guard
-                  label="Active Stop loss"
-                  value={
-                    automationStatus?.three_candle_setup?.levels?.c2_low_sl
-                      ? `₹${automationStatus.three_candle_setup.levels.c2_low_sl} (C2 Low · Setup Green Candle)`
-                      : 'C2 Low (Dynamic · Green Setup Candle Low)'
-                  }
-                />
-                <Guard
-                  label="Active Target"
-                  value={
-                    automationStatus?.three_candle_setup?.levels?.target_level
-                      ? `₹${automationStatus.three_candle_setup.levels.target_level} (+${automationStatus.three_candle_setup.levels.target_points} pts · 80% C2 Range)`
-                      : '(C2 High − C2 Low) × 80% (Dynamic C2 Range)'
-                  }
-                />
+
+              <div className="guardrail-list">
                 <Guard
                   label="Daily max loss"
                   value={risk?.daily_max_loss ? money(risk.daily_max_loss) : (riskForm.daily_max_loss ? `₹${riskForm.daily_max_loss}` : 'Not set')}
@@ -1508,184 +1443,14 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
             </article>
           </section>
         </>}
-        {page === 'chart' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-            {/* Top Control and Global Status Bar */}
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                padding: '12px 16px',
-                background: '#0d131d',
-                border: '1px solid #1e293b',
-                borderRadius: '6px',
-                flexWrap: 'wrap',
-                gap: '12px',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                <span className="eyebrow" style={{ color: '#10b981', fontWeight: 700 }}>
-                  DUAL LIVE TRADINGVIEW CHARTS
-                </span>
-                <span style={{ fontSize: '12px', color: '#64748b' }}>|</span>
-                <span style={{ fontSize: '11px', color: '#94a3b8' }}>
-                  Angel One SmartAPI 5-Minute Strategy Streaming · Asia/Kolkata (IST)
-                </span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                    fontSize: '11px',
-                    padding: '4px 10px',
-                    borderRadius: '4px',
-                    background: '#16202e',
-                    border: '1px solid #28374d',
-                    color: '#e2e8f0',
-                  }}
-                >
-                  <span style={{ color: '#94a3b8' }}>Active Route:</span>
-                  <strong style={{ color: '#10b981' }}>{(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</strong>
-                </div>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                    fontSize: '11px',
-                    padding: '4px 10px',
-                    borderRadius: '4px',
-                    background: '#16202e',
-                    border: '1px solid #28374d',
-                    color: '#e2e8f0',
-                  }}
-                >
-                  <span style={{ color: '#94a3b8' }}>Selected ATM CE:</span>
-                  <strong style={{ color: '#38bdf8' }}>
-                    {selectedOptionIdentifier.includes(':') ? selectedOptionIdentifier.split(':').slice(-2).join(' ') : selectedOptionIdentifier}
-                  </strong>
-                </div>
-                <button
-                  type="button"
-                  className="secondary-button"
-                  style={{ padding: '5px 12px', fontSize: '11px', borderRadius: '4px' }}
-                  onClick={() => {
-                    void fetchChartCandles()
-                    setNotice('Refreshed both charts from Angel One feed.')
-                  }}
-                >
-                  ↻ Refresh Charts
-                </button>
-              </div>
-            </div>
-
-            {/* DUAL CHARTS GRID */}
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(500px, 1fr))',
-                gap: '16px',
-              }}
-            >
-              {/* Chart A: NIFTY Underlying Live Chart */}
-              <LightweightTradingViewChart
-                chartId="nifty-underlying-chart"
-                title="Chart A: NIFTY 50 Underlying Index"
-                subtitle="NSE Spot Index · 5m Strategy Candles"
-                instrumentId="NIFTY 50"
-                candles={niftyCandles}
-                currentBar={niftyCurrentBar}
-                strategyLevels={automationStatus?.three_candle_setup?.levels}
-                strategyStatus={{
-                  state: automationStatus?.three_candle_setup?.state,
-                  status_message: automationStatus?.three_candle_setup?.status_message,
-                }}
-                liveTick={{
-                  ltp: niftyLtp,
-                  timestamp: niftyLastTick,
-                  volume: niftyVolume,
-                }}
-                connectionStatus={niftyConnectionStatus}
-                countdownSeconds={niftyCountdown}
-                height={430}
-                isOption={false}
-              />
-
-              {/* Chart B: Selected ATM CE Live Premium Chart */}
-              <LightweightTradingViewChart
-                chartId="selected-atm-ce-chart"
-                title={`Chart B: Selected ATM CE Option (${selectedOptionIdentifier.includes(':') ? selectedOptionIdentifier.split(':').slice(-2).join(' ') : selectedOptionIdentifier})`}
-                subtitle={`Expiry: ${selected?.contract.expiry ?? (expiries[0]?.label ?? '01 Dec 2026')} · Strike: ₹${selected?.contract.strike_price ?? selectedStrike}`}
-                instrumentId={selectedOptionIdentifier}
-                candles={optionCandles}
-                currentBar={optionCurrentBar}
-                liveTick={{
-                  ltp: optionLtp,
-                  best_bid: optionBid,
-                  best_ask: optionAsk,
-                  volume: optionVolume,
-                  timestamp: optionLastTick,
-                }}
-                connectionStatus={optionConnectionStatus}
-                countdownSeconds={niftyCountdown}
-                isLocked={Boolean(automationStatus?.automation === 'RUNNING')}
-                height={430}
-                isOption={true}
-              />
-            </div>
-
-            {/* Strategy Reference Legend & Footnote */}
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                padding: '10px 16px',
-                background: '#0d131d',
-                border: '1px solid #1e293b',
-                borderRadius: '6px',
-                fontSize: '11px',
-                color: '#64748b',
-                flexWrap: 'wrap',
-                gap: '10px',
-              }}
-            >
-              <div style={{ display: 'flex', gap: '16px', alignItems: 'center' }}>
-                <span style={{ color: '#94a3b8', fontWeight: 600 }}>Strategy Reference Lines:</span>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                  <span style={{ display: 'inline-block', width: '12px', height: '2px', background: '#10b981' }} />
-                  <span style={{ color: '#10b981' }}>C2 High (Breakout Trigger)</span>
-                </span>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                  <span style={{ display: 'inline-block', width: '12px', height: '2px', background: '#ef4444' }} />
-                  <span style={{ color: '#ef4444' }}>C2 Low (Stop Loss)</span>
-                </span>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                  <span style={{ display: 'inline-block', width: '12px', height: '2px', background: '#06b6d4' }} />
-                  <span style={{ color: '#06b6d4' }}>Profit Target (80% C2 Range)</span>
-                </span>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
-                  <span style={{ display: 'inline-block', width: '12px', height: '2px', background: '#f59e0b' }} />
-                  <span style={{ color: '#f59e0b' }}>C1 High (Invalidation Level)</span>
-                </span>
-              </div>
-              <div style={{ fontFamily: "'DM Mono', monospace", color: '#475569' }}>
-                Timezone: Asia/Kolkata (UTC+5:30) · Safe PAPER Mode Active
-              </div>
-            </div>
-          </div>
-        )}
         {page === 'contracts' && <>
           <section className="panel full-panel live-contract-panel">
             <div className="panel-head"><div><span className="eyebrow">LIVE CONTRACT MASTER</span><h2>Manual ATM CE selection</h2><p className="subheading">Expiry, spot and instrument details will come only from the configured live market data API.</p></div><span className="tag disconnected">LIVE DATA NOT CONNECTED</span></div>
-            <div className="live-status-banner"><span className="state-indicator"/><div><strong>LIVE DATA NOT CONNECTED</strong><p>{liveProvider.message}</p></div></div>
+            <div className="live-status-banner"><span className="state-indicator" /><div><strong>LIVE DATA NOT CONNECTED</strong><p>{liveProvider.message}</p></div></div>
             <div className="form-grid live-fields">
               <label className="field"><span>Live NIFTY spot</span><input value="Unavailable" disabled readOnly /></label>
-              <label className="field"><span>Expiry date</span><select disabled defaultValue=""><option value="">Waiting for live API</option></select></label>
-              <label className="field"><span>ATM CE contract</span><select disabled defaultValue=""><option value="">Waiting for expiry selection</option></select></label>
+              <label className="field"><span>Expiry date</span><GlassSelect size="md" disabled value="" onChange={() => undefined} placeholder="Waiting for live API" options={[]} ariaLabel="Expiry date" /></label>
+              <label className="field"><span>ATM CE contract</span><GlassSelect size="md" disabled value="" onChange={() => undefined} placeholder="Waiting for expiry selection" options={[]} ariaLabel="ATM CE contract" /></label>
               <label className="field"><span>Strike step · lot size · token</span><input value="Unavailable" disabled readOnly /></label>
             </div>
             <div className="notice-strip">Live selection is disabled because no supported live market data API adapter is configured. No expiry date, strike, symbol, or token is being guessed or simulated here.</div>
@@ -1704,29 +1469,20 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
         {page === 'daily_scanner' && (
           <div className="daily-scanner-page">
             {/* STRICT GUARDRAIL BANNER */}
-            <div style={{
-              background: '#131b14',
-              border: '1px solid #2d4a22',
-              borderRadius: '8px',
-              padding: '16px 20px',
-              marginBottom: '20px',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-            }}>
+            <div className="scanner-banner">
               <div>
-                <span className="eyebrow" style={{ color: '#a3e635' }}>INDEPENDENT SIGNAL GENERATION ENGINE · STRATEGY: {scannerSummary?.strategy_version ?? 'DAILY_THREE_CANDLE_BREAKOUT_V1'}</span>
-                <h3 style={{ margin: '4px 0', fontSize: '15px', color: '#f3f4f6' }}>
+                <span className="eyebrow" style={{ color: '#60a5fa' }}>INDEPENDENT SIGNAL GENERATION ENGINE · STRATEGY: {scannerSummary?.strategy_version ?? 'DAILY_THREE_CANDLE_BREAKOUT_V1'}</span>
+                <h3 style={{ margin: '4px 0', fontSize: '16px', color: '#f3f6fa' }}>
                   NSE Equity & F&O Daily Chart Pattern Scanner
                 </h3>
-                <p className="subheading" style={{ margin: 0, fontSize: '11px', color: '#9ca3af' }}>
+                <p className="subheading" style={{ margin: 0, fontSize: '11.5px', color: '#98a4b6' }}>
                   Identifies completed 1-Day bullish three-candle setups across eligible NSE stocks. This module is technically isolated from broker execution. <strong>NO TRADES OR BROKER ORDERS WILL EVER BE EXECUTED BY THIS MODULE.</strong>
                 </p>
               </div>
-              <div style={{ display: 'flex', gap: '10px' }}>
+              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
                 <button
                   className="secondary-button"
-                  style={{ padding: '8px 14px', fontSize: '12px' }}
+                  style={{ padding: '8px 14px', fontSize: '12px', marginTop: 0 }}
                   disabled={isSyncingUniverse}
                   onClick={() => void handleSyncUniverse()}
                   title="Download and update universe from Angel One instrument master"
@@ -1745,8 +1501,8 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
               </div>
             </div>
 
-            {/* METRICS ROW */}
-            <div className="metric-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', marginBottom: '20px' }}>
+            {/* METRICS ROWS (4 overview + 3 main signal cards) */}
+            <div className="metric-grid scanner-metrics-top">
               <div className="metric-card">
                 <span className="eyebrow">UNIVERSE</span>
                 <strong>{scannerSummary?.total_eligible_stocks ?? 0}</strong>
@@ -1759,113 +1515,101 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
               </div>
               <div className="metric-card">
                 <span className="eyebrow">VALID SETUPS</span>
-                <strong style={{ color: '#60a5fa' }}>{scannerSummary?.valid_setups_count ?? 0}</strong>
+                <strong style={{ color: '#93c5fd' }}>{scannerSummary?.valid_setups_count ?? 0}</strong>
                 <small>Day 2 Green Close Confirmed</small>
               </div>
               <div className="metric-card">
+                <span className="eyebrow">EXPIRED SETUPS</span>
+                <strong style={{ color: '#636f82' }}>{scannerSummary?.expired_setups_count ?? 0}</strong>
+                <small>No Day 3 Breakout</small>
+              </div>
+            </div>
+            <div className="metric-grid scanner-metrics-bottom">
+              <div className="metric-card">
                 <span className="eyebrow">BUY SIGNALS</span>
-                <strong style={{ color: '#a3e635' }}>{scannerSummary?.buy_signals_count ?? 0}</strong>
+                <strong style={{ color: '#34d399' }}>{scannerSummary?.buy_signals_count ?? 0}</strong>
                 <small>Day 3 Breakout Generated</small>
               </div>
               <div className="metric-card">
                 <span className="eyebrow">ACTIVE SIGNALS</span>
-                <strong style={{ color: '#f59e0b' }}>{scannerSummary?.active_signals_count ?? 0}</strong>
+                <strong style={{ color: '#fbbf24' }}>{scannerSummary?.active_signals_count ?? 0}</strong>
                 <small>Monitoring Day 3 / SL</small>
               </div>
               <div className="metric-card">
                 <span className="eyebrow">SL TRIGGERED</span>
-                <strong style={{ color: '#ef4444' }}>{scannerSummary?.sl_triggered_count ?? 0}</strong>
+                <strong style={{ color: '#f87171' }}>{scannerSummary?.sl_triggered_count ?? 0}</strong>
                 <small>&lt; D2_LOW (Informational)</small>
-              </div>
-              <div className="metric-card">
-                <span className="eyebrow">EXPIRED SETUPS</span>
-                <strong style={{ color: '#6b7280' }}>{scannerSummary?.expired_setups_count ?? 0}</strong>
-                <small>No Day 3 Breakout</small>
               </div>
             </div>
 
             {/* FILTER & SEARCH BAR */}
-            <section className="panel full-panel">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '16px' }}>
+            <section className="panel full-panel scanner-data-panel">
+              <div className="scanner-toolbar">
                 <div style={{ display: 'flex', gap: '8px' }}>
                   <button
                     type="button"
-                    className={`nav-item ${scannerActiveTab === 'signals' ? 'active' : ''}`}
-                    style={{ padding: '6px 14px', borderRadius: '4px', fontSize: '12px' }}
+                    className={`desk-tab-btn ${scannerActiveTab === 'signals' ? 'active' : ''}`}
+                    style={{ padding: '7px 14px', fontSize: '12px' }}
                     onClick={() => setScannerActiveTab('signals')}
                   >
                     Signals & Setups ({scannerSignals.length})
                   </button>
                   <button
                     type="button"
-                    className={`nav-item ${scannerActiveTab === 'universe' ? 'active' : ''}`}
-                    style={{ padding: '6px 14px', borderRadius: '4px', fontSize: '12px' }}
+                    className={`desk-tab-btn ${scannerActiveTab === 'universe' ? 'active' : ''}`}
+                    style={{ padding: '7px 14px', fontSize: '12px' }}
                     onClick={() => setScannerActiveTab('universe')}
                   >
                     Eligible Stocks Universe ({scannerInstruments.length})
                   </button>
                 </div>
 
-                <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+                <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
                   {/* Search box */}
                   <input
                     type="text"
+                    className="glass-input"
                     value={scannerSearch}
                     onChange={(e) => setScannerSearch(e.target.value)}
                     placeholder="Search stock symbol or name…"
                     style={{
-                      height: '32px',
-                      background: '#111820',
-                      border: '1px solid #303a48',
-                      borderRadius: '4px',
-                      color: '#dce3ec',
-                      padding: '0 10px',
+                      height: '34px',
                       fontSize: '12px',
                       minWidth: '220px',
                     }}
                   />
                   {/* Segment filter */}
-                  <select
+                  <GlassSelect
+                    size="sm"
                     value={scannerSegment}
-                    onChange={(e) => setScannerSegment(e.target.value as any)}
-                    style={{
-                      height: '32px',
-                      background: '#111820',
-                      border: '1px solid #303a48',
-                      borderRadius: '4px',
-                      color: '#dce3ec',
-                      padding: '0 8px',
-                      fontSize: '12px',
-                    }}
-                  >
-                    <option value="ALL">All Segments</option>
-                    <option value="NSE_EQ">NSE Equity</option>
-                    <option value="NSE_FNO">NSE F&O Underlyings</option>
-                    <option value="BOTH">Both (EQ + F&O)</option>
-                  </select>
+                    onChange={(val) => setScannerSegment(val as 'ALL' | 'NSE_EQ' | 'NSE_FNO' | 'BOTH')}
+                    ariaLabel="Filter by segment"
+                    minMenuWidth={185}
+                    options={[
+                      { value: 'ALL', label: 'All Segments' },
+                      { value: 'NSE_EQ', label: 'NSE Equity' },
+                      { value: 'NSE_FNO', label: 'NSE F&O Underlyings' },
+                      { value: 'BOTH', label: 'Both (EQ + F&O)' },
+                    ]}
+                  />
 
                   {/* Status filter (only for signals tab) */}
                   {scannerActiveTab === 'signals' && (
-                    <select
+                    <GlassSelect
+                      size="sm"
                       value={scannerStatusFilter}
-                      onChange={(e) => setScannerStatusFilter(e.target.value)}
-                      style={{
-                        height: '32px',
-                        background: '#111820',
-                        border: '1px solid #303a48',
-                        borderRadius: '4px',
-                        color: '#dce3ec',
-                        padding: '0 8px',
-                        fontSize: '12px',
-                      }}
-                    >
-                      <option value="ALL">All Signal Statuses</option>
-                      <option value="BUY_SIGNAL_GENERATED">BUY Signals</option>
-                      <option value="SIGNAL_ACTIVE">Active</option>
-                      <option value="STOP_LOSS_TRIGGERED">Stop Loss Triggered</option>
-                      <option value="EXPIRED">Expired</option>
-                      <option value="INVALIDATED">Invalidated</option>
-                    </select>
+                      onChange={(val) => setScannerStatusFilter(val)}
+                      ariaLabel="Filter by signal status"
+                      minMenuWidth={195}
+                      options={[
+                        { value: 'ALL', label: 'All Signal Statuses' },
+                        { value: 'BUY_SIGNAL_GENERATED', label: 'BUY Signals' },
+                        { value: 'SIGNAL_ACTIVE', label: 'Active' },
+                        { value: 'STOP_LOSS_TRIGGERED', label: 'Stop Loss Triggered' },
+                        { value: 'EXPIRED', label: 'Expired' },
+                        { value: 'INVALIDATED', label: 'Invalidated' },
+                      ]}
+                    />
                   )}
 
                   <button
@@ -1881,9 +1625,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
 
               {/* TAB 1: SIGNALS LIST */}
               {scannerActiveTab === 'signals' && (
-                <div>
+                <div className="scanner-table-shell">
                   {scannerSignals.length > 0 ? (
-                    <div className="table-wrap">
+                    <div className="table-wrap scanner-table-wrap">
                       <table>
                         <thead>
                           <tr>
@@ -1907,7 +1651,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                               <tr key={sig.id}>
                                 <td>
                                   <strong>{sig.symbol}</strong>
-                                  <div style={{ fontSize: '10px', color: '#6b7280' }}>{sig.company_name}</div>
+                                  <div style={{ fontSize: '10px', color: '#636f82' }}>{sig.company_name}</div>
                                 </td>
                                 <td>
                                   <span className={`tag ${sig.segment_category === 'BOTH' ? 'lime' : ''}`}>
@@ -1918,36 +1662,36 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                                   <span
                                     className="tag"
                                     style={{
-                                      background: isBuy ? 'rgba(163, 230, 53, 0.15)' : isSl ? 'rgba(239, 68, 68, 0.15)' : 'rgba(107, 114, 128, 0.15)',
-                                      color: isBuy ? '#a3e635' : isSl ? '#ef4444' : '#9ca3af',
-                                      border: `1px solid ${isBuy ? '#4d7c0f' : isSl ? '#991b1b' : '#374151'}`,
+                                      background: isBuy ? 'rgba(52, 211, 153, 0.12)' : isSl ? 'rgba(248, 113, 113, 0.12)' : 'rgba(255, 255, 255, 0.05)',
+                                      color: isBuy ? '#34d399' : isSl ? '#f87171' : '#98a4b6',
+                                      border: `1px solid ${isBuy ? 'rgba(52, 211, 153, 0.34)' : isSl ? 'rgba(248, 113, 113, 0.34)' : 'rgba(255, 255, 255, 0.12)'}`,
                                       fontWeight: 600,
                                     }}
                                   >
                                     {sig.status.replaceAll('_', ' ')}
                                   </span>
                                 </td>
-                                <td style={{ fontSize: '11px', color: '#9ca3af' }}>{dateTime(sig.signal_timestamp)}</td>
+                                <td style={{ fontSize: '11px', color: '#98a4b6' }}>{dateTime(sig.signal_timestamp)}</td>
                                 <td style={{ fontSize: '11px' }}>
-                                  <span style={{ color: '#ef4444' }}>{sig.d1_date}</span>
-                                  <div style={{ fontSize: '9px', color: '#6b7280' }}>H: {money(sig.d1_high)} · L: {money(sig.d1_low)}</div>
+                                  <span style={{ color: '#f87171' }}>{sig.d1_date}</span>
+                                  <div style={{ fontSize: '9px', color: '#636f82' }}>H: {money(sig.d1_high)} · L: {money(sig.d1_low)}</div>
                                 </td>
                                 <td style={{ fontSize: '11px' }}>
-                                  <span style={{ color: '#10b981' }}>{sig.d2_date}</span>
-                                  <div style={{ fontSize: '9px', color: '#6b7280' }}>H: {money(sig.d2_high)} · L: {money(sig.d2_low)}</div>
+                                  <span style={{ color: '#34d399' }}>{sig.d2_date}</span>
+                                  <div style={{ fontSize: '9px', color: '#636f82' }}>H: {money(sig.d2_high)} · L: {money(sig.d2_low)}</div>
                                 </td>
                                 <td>
-                                  <strong style={{ color: '#10b981' }}>≥ {money(sig.entry_trigger_price)}</strong>
+                                  <strong style={{ color: '#34d399' }}>≥ {money(sig.entry_trigger_price)}</strong>
                                 </td>
                                 <td>
-                                  <strong style={{ color: '#ef4444' }}>&lt; {money(sig.stop_loss_reference)}</strong>
+                                  <strong style={{ color: '#f87171' }}>&lt; {money(sig.stop_loss_reference)}</strong>
                                 </td>
                                 <td>
                                   {sig.current_price ? money(sig.current_price) : '—'}
                                 </td>
                                 <td>
                                   {sig.distance_from_trigger_pct ? (
-                                    <span style={{ color: Number(sig.distance_from_trigger_pct) >= 0 ? '#10b981' : '#f59e0b' }}>
+                                    <span style={{ color: Number(sig.distance_from_trigger_pct) >= 0 ? '#34d399' : '#fbbf24' }}>
                                       {sig.distance_from_trigger_pct}%
                                     </span>
                                   ) : '—'}
@@ -1969,9 +1713,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
 
               {/* TAB 2: UNIVERSE STOCKS */}
               {scannerActiveTab === 'universe' && (
-                <div>
+                <div className="scanner-table-shell">
                   {scannerInstruments.length > 0 ? (
-                    <div className="table-wrap">
+                    <div className="table-wrap scanner-table-wrap">
                       <table>
                         <thead>
                           <tr>
@@ -1998,7 +1742,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                               <td className="mono">{inst.instrument_token}</td>
                               <td>{inst.lot_size}</td>
                               <td>
-                                <span className="tag" style={{ color: '#a3e635' }}>ELIGIBLE</span>
+                                <span className="tag lime">ELIGIBLE</span>
                               </td>
                             </tr>
                           ))}
@@ -2082,7 +1826,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                     {b.broker !== multiBrokers?.selected_broker ? (
                       <button className="secondary-button" style={{ width: '100%' }} onClick={() => void handleSetActiveBroker(b.broker)}>Route Signals to {b.display_name.split(' ')[0]}</button>
                     ) : (
-                      <small style={{ textAlign: 'center', color: '#9bb37d', display: 'block', marginTop: 4 }}>✓ Signals route exclusively to this broker</small>
+                      <small style={{ textAlign: 'center', color: '#93c5fd', display: 'block', marginTop: 4 }}>✓ Signals route exclusively to this broker</small>
                     )}
                   </div>
                   {connectingBroker === b.broker && (
@@ -2093,12 +1837,12 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                       {b.broker === 'ZERODHA' && <>
                         <Field label="API Secret" value={brokerCreds.api_secret} onChange={(v) => setBrokerCreds({ ...brokerCreds, api_secret: v })} placeholder="Enter API Secret" required type="password" />
                         <Field label="Request Token" value={brokerCreds.request_token} onChange={(v) => setBrokerCreds({ ...brokerCreds, request_token: v })} placeholder="From Kite Login Redirect" type="text" />
-                        {brokerCreds.api_key && <div style={{ margin: '8px 0', fontSize: 10 }}><a href={`https://kite.zerodha.com/connect/login?v=3&api_key=${brokerCreds.api_key}`} target="_blank" rel="noreferrer" style={{ color: '#bed58b' }}>🔗 Open Kite Login Page to get Request Token</a></div>}
+                        {brokerCreds.api_key && <div style={{ margin: '8px 0', fontSize: 10 }}><a href={`https://kite.zerodha.com/connect/login?v=3&api_key=${brokerCreds.api_key}`} target="_blank" rel="noreferrer" style={{ color: '#93c5fd' }}>🔗 Open Kite Login Page to get Request Token</a></div>}
                       </>}
                       {b.broker !== 'ZERODHA' && <>
                         <Field label="Trading PIN (4-digit)" value={brokerCreds.password} onChange={(v) => setBrokerCreds({ ...brokerCreds, password: v })} placeholder="Enter 4-digit Angel One MPIN" required type="password" />
                         <Field label="TOTP (6-digit or Secret Key)" value={brokerCreds.totp} onChange={(v) => setBrokerCreds({ ...brokerCreds, totp: v })} placeholder="Enter 6-digit TOTP from Authenticator app" required type="text" />
-                        <small style={{ color: '#9bb37d', display: 'block', fontSize: 11, margin: '-4px 0 10px' }}>
+                        <small style={{ color: '#98a4b6', display: 'block', fontSize: 11, margin: '-4px 0 10px' }}>
                           💡 Required by Angel One SmartAPI for Live Market Data feed & real-time NIFTY ticks.
                         </small>
                       </>}
@@ -2113,20 +1857,20 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
             </div>
 
             {/* ── Angel One Live Feed Panel ── */}
-            <div style={{ marginTop: 24, padding: '16px 20px', background: feedStatus?.connected ? 'rgba(155,179,125,0.08)' : 'rgba(255,255,255,0.03)', border: `1px solid ${feedStatus?.connected ? '#9bb37d' : '#3a3a3a'}`, borderRadius: 10 }}>
+            <div className={`feed-glass-panel ${feedStatus?.connected ? 'is-connected' : ''}`}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
                 <div>
-                  <span className="eyebrow" style={{ color: feedStatus?.connected ? '#9bb37d' : '#888' }}>LIVE MARKET DATA</span>
-                  <h3 style={{ margin: '4px 0 0', fontSize: 15 }}>Angel One WebSocket Feed</h3>
+                  <span className="eyebrow" style={{ color: feedStatus?.connected ? '#34d399' : '#98a4b6' }}>LIVE MARKET DATA</span>
+                  <h3 style={{ margin: '4px 0 0', fontSize: 15, color: '#f3f6fa' }}>Angel One WebSocket Feed</h3>
                 </div>
                 <span className={`status-badge ${feedStatus?.connected ? 'filled' : 'cancelled'}`}>
                   {feedStatus?.connected ? '● LIVE CONNECTED' : feedStatus?.running ? '◌ CONNECTING…' : 'FEED STOPPED'}
                 </span>
               </div>
               <div className="broker-meta-list" style={{ marginBottom: 12 }}>
-                <div className="broker-meta-item"><span>NIFTY LTP:</span><strong style={{ color: feedStatus?.nifty_ltp ? '#bed58b' : '#888', fontSize: 15 }}>{feedStatus?.nifty_ltp ? `₹ ${feedStatus.nifty_ltp}` : '—'}</strong></div>
+                <div className="broker-meta-item"><span>NIFTY LTP:</span><strong style={{ color: feedStatus?.nifty_ltp ? '#f3f6fa' : '#636f82', fontSize: 15 }}>{feedStatus?.nifty_ltp ? `₹ ${feedStatus.nifty_ltp}` : '—'}</strong></div>
                 <div className="broker-meta-item"><span>Ticks Received:</span><strong>{feedStatus?.total_ticks ?? 0}</strong></div>
-                <div className="broker-meta-item"><span>Last Error:</span><strong style={{ color: feedStatus?.last_error ? '#ff6b6b' : '#9bb37d' }}>{feedStatus?.last_error ?? 'None'}</strong></div>
+                <div className="broker-meta-item"><span>Last Error:</span><strong style={{ color: feedStatus?.last_error ? '#f87171' : '#34d399' }}>{feedStatus?.last_error ?? 'None'}</strong></div>
               </div>
               {!feedStatus?.running ? (
                 <button
@@ -2140,17 +1884,17 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                 </button>
               ) : (
                 <div style={{ display: 'flex', gap: 8 }}>
-                  <div style={{ flex: 1, fontSize: 11, color: '#9bb37d', display: 'flex', alignItems: 'center' }}>
+                  <div style={{ flex: 1, fontSize: 11, color: '#34d399', display: 'flex', alignItems: 'center' }}>
                     {feedStatus.connected ? '✓ Receiving live NIFTY ticks — strategy engine active' : '⏳ Connecting to Angel One WebSocket…'}
                   </div>
-                  <button className="secondary-button" style={{ flexShrink: 0 }} onClick={() => void handleStopLiveFeed()}>■ Stop Feed</button>
+                  <button className="secondary-button" style={{ flexShrink: 0, marginTop: 0 }} onClick={() => void handleStopLiveFeed()}>■ Stop Feed</button>
                 </div>
               )}
               {!(multiBrokers?.brokers ?? []).some(b => b.broker === 'ANGEL_ONE' && b.connected) && (
-                <small style={{ display: 'block', marginTop: 8, color: '#888' }}>⚠ Connect Angel One broker first, then start the live feed.</small>
+                <small style={{ display: 'block', marginTop: 8, color: '#636f82' }}>⚠ Connect Angel One broker first, then start the live feed.</small>
               )}
               {(multiBrokers?.brokers ?? []).some(b => b.broker === 'ANGEL_ONE' && b.connected && b.execution_mode !== 'LIVE') && (
-                <small style={{ display: 'block', marginTop: 8, color: '#f59e0b' }}>
+                <small style={{ display: 'block', marginTop: 8, color: '#fbbf24' }}>
                   ℹ Angel One is in Paper mode. Live market data requires real Angel One authentication: click Disconnect above, then enter your 4-digit Trading PIN &amp; 6-digit TOTP.
                 </small>
               )}
@@ -2179,30 +1923,30 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                 Stop loss and Profit target are strictly governed by the 3-candle strategy on the underlying NIFTY chart.
               </p>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', margin: '14px 0', padding: '14px', background: 'rgba(255,255,255,0.02)', borderRadius: '8px', border: '1px solid #1f2937' }}>
+              <div className="risk-rule-box">
                 <div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-                    <span style={{ fontSize: '11px', color: '#9ca3af', fontWeight: 600 }}>STOP LOSS (STRATEGY RULE)</span>
-                    <span className="tag" style={{ color: '#ef4444', borderColor: '#ef4444' }}>C2 LOW</span>
+                    <span style={{ fontSize: '11px', color: '#98a4b6', fontWeight: 600 }}>STOP LOSS (STRATEGY RULE)</span>
+                    <span className="tag red">C2 LOW</span>
                   </div>
                   <div style={{ fontSize: '15px', fontWeight: 700, color: '#f87171' }}>
                     {automationStatus?.three_candle_setup?.levels?.c2_low_sl
                       ? `₹${automationStatus.three_candle_setup.levels.c2_low_sl} (Active Setup C2 Low)`
                       : 'Candle 2 Low (Green setup candle low)'}
                   </div>
-                  <small style={{ color: '#6b7280', fontSize: '10px' }}>Fail-closed exit: triggers immediately if tick &lt; C2_LOW</small>
+                  <small style={{ color: '#636f82', fontSize: '10px' }}>Fail-closed exit: triggers immediately if tick &lt; C2_LOW</small>
                 </div>
                 <div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-                    <span style={{ fontSize: '11px', color: '#9ca3af', fontWeight: 600 }}>PROFIT TARGET (STRATEGY RULE)</span>
-                    <span className="tag" style={{ color: '#10b981', borderColor: '#10b981' }}>80% C2 RANGE</span>
+                    <span style={{ fontSize: '11px', color: '#98a4b6', fontWeight: 600 }}>PROFIT TARGET (STRATEGY RULE)</span>
+                    <span className="tag lime">80% C2 RANGE</span>
                   </div>
                   <div style={{ fontSize: '15px', fontWeight: 700, color: '#34d399' }}>
                     {automationStatus?.three_candle_setup?.levels?.target_level
                       ? `₹${automationStatus.three_candle_setup.levels.target_level} (+${automationStatus.three_candle_setup.levels.target_points} pts)`
                       : '(C2 High − C2 Low) × 80%'}
                   </div>
-                  <small style={{ color: '#6b7280', fontSize: '10px' }}>Dynamic target: 80% of C2 range above entry breakout</small>
+                  <small style={{ color: '#636f82', fontSize: '10px' }}>Dynamic target: 80% of C2 range above entry breakout</small>
                 </div>
               </div>
 
@@ -2221,142 +1965,144 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                 <Guard label="Open positions" value="Maximum 1 · sequential trades allowed" />
                 <Guard label="Emergency stop" value={risk?.emergency_stop ? 'ACTIVE (TRADING BLOCKED)' : 'Inactive'} />
               </div>
-              <button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} style={{ marginTop: '16px' }} disabled={saving} onClick={() => void runAction(() => request('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) }), risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.')}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Activate emergency stop'}</button>
+              <button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} style={{ marginTop: '16px' }} disabled={saving} onClick={() => void runAction(async () => {
+                const updated = await request<Risk>('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) })
+                applyRisk(updated)
+              }, risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.', () => undefined)}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Activate emergency stop'}</button>
             </section>
           </div>
         )}
         {page === 'strategy' && (() => {
           const tc = automationStatus?.three_candle_setup
           return (
-            <div className="settings-grid">
-              <section className="panel full-panel">
-                <div className="panel-head">
+            <section className="panel full-panel">
+              <div className="panel-head">
+                <div>
+                  <span className="eyebrow">EXACT 3-CANDLE BREAKOUT STRATEGY · NO INDICATORS</span>
+                  <h2>NIFTY 5-Minute Breakout & High Invalidation Engine</h2>
+                </div>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                  <span className={`tag ${tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? 'lime' : tc?.state === 'INVALIDATED' ? 'red' : ''}`}>
+                    {tc?.state ?? automationStatus?.setup_state ?? 'IDLE'}
+                  </span>
+                  <button
+                    className="text-action"
+                    style={{ fontSize: '13px' }}
+                    onClick={() => void runAction(() => request('/api/v1/strategy/three-candle/reset', { method: 'POST' }), '3-Candle strategy reset to IDLE.', () => syncExecutionState(false))}
+                  >
+                    Reset Setup ↻
+                  </button>
+                </div>
+              </div>
+
+              <div className="strategy-warning" style={{ background: tc?.state === 'INVALIDATED' ? 'rgba(248, 113, 113, 0.12)' : tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? 'rgba(52, 211, 153, 0.12)' : undefined, borderColor: tc?.state === 'INVALIDATED' ? 'rgba(248, 113, 113, 0.42)' : tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? 'rgba(52, 211, 153, 0.42)' : undefined }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                   <div>
-                    <span className="eyebrow">EXACT 3-CANDLE BREAKOUT STRATEGY · NO INDICATORS</span>
-                    <h2>NIFTY 5-Minute Breakout & High Invalidation Engine</h2>
+                    <strong style={{ fontSize: '15px' }}>
+                      {tc?.status_message ?? automationStatus?.status_message ?? 'Waiting for first red candle'}
+                    </strong>
+                    <p style={{ marginTop: '4px', fontSize: '13px' }}>
+                      Deterministic 5-minute candle structure: C1 must be red, C2 must break C1 low, close green, and strictly never exceed C1 high at any point. Breakout occurs intrabar when Candle 3 crosses above C2 high. Stop loss is strictly C2 low.
+                    </p>
                   </div>
-                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                    <span className={`tag ${tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? 'lime' : tc?.state === 'INVALIDATED' ? 'red' : ''}`}>
-                      {tc?.state ?? automationStatus?.setup_state ?? 'IDLE'}
+                </div>
+              </div>
+
+              <div className="strategy-cards-grid">
+                {/* CARD 1: CANDLE 1 */}
+                <div className="glass-subcard strategy-candle-card">
+                  <div className="strategy-card-top">
+                    <span className="strategy-card-label" style={{ color: '#f87171' }}>CANDLE 1 · BEARISH</span>
+                    <span className="tag" style={{ fontSize: '9.5px' }}>{tc?.candle_1 ? 'CONFIRMED' : 'WAITING'}</span>
+                  </div>
+                  <div className="strategy-card-headline">
+                    {tc?.candle_1 ? `O: ${money(tc.candle_1.open)} · C: ${money(tc.candle_1.close)}` : 'Awaiting Red 5m'}
+                  </div>
+                  <div className="guardrail-list">
+                    <Guard label="Reference High (C1_HIGH)" value={tc?.candle_1?.high ? money(tc.candle_1.high) : '—'} />
+                    <Guard label="Reference Low (C1_LOW)" value={tc?.candle_1?.low ? money(tc.candle_1.low) : '—'} />
+                    <Guard label="Volume" value={tc?.candle_1?.volume ? tc.candle_1.volume.toLocaleString('en-IN') : '—'} />
+                    <Guard label="Timestamp" value={tc?.candle_1?.timestamp ? dateTime(tc.candle_1.timestamp) : '—'} />
+                  </div>
+                </div>
+
+                {/* CARD 2: CANDLE 2 */}
+                <div className="glass-subcard strategy-candle-card" style={{ borderColor: tc?.candle_2?.c1_high_breached ? 'rgba(248, 113, 113, 0.42)' : tc?.candle_2?.validation_result === 'VALID' ? 'rgba(52, 211, 153, 0.42)' : undefined }}>
+                  <div className="strategy-card-top">
+                    <span className="strategy-card-label" style={{ color: '#93c5fd' }}>CANDLE 2 · SETUP GREEN</span>
+                    <span className={`tag ${tc?.candle_2?.validation_result === 'VALID' ? 'lime' : tc?.candle_2?.c1_high_breached ? 'red' : ''}`} style={{ fontSize: '9.5px' }}>
+                      {tc?.candle_2?.validation_result ?? 'MONITORING'}
                     </span>
-                    <button
-                      className="text-action"
-                      style={{ fontSize: '13px' }}
-                      onClick={() => void runAction(() => request('/api/v1/strategy/three-candle/reset', { method: 'POST' }), '3-Candle strategy reset to IDLE.')}
-                    >
-                      Reset Setup ↻
-                    </button>
+                  </div>
+                  <div className="strategy-card-headline">
+                    {tc?.candle_2 ? `H: ${money(tc.candle_2.high)} · L: ${money(tc.candle_2.low)}` : 'Forming / Awaiting'}
+                  </div>
+                  <div className="guardrail-list">
+                    <Guard label="Broke C1 Low?" value={tc?.candle_2?.c1_low_broken ? 'YES (Confirmed)' : 'NO'} />
+                    <Guard label="Never Breached C1 High?" value={tc?.candle_2?.c1_high_breached ? 'BREACHED (INVALID)' : 'VERIFIED (Clean)'} />
+                    <Guard label="Closed Green?" value={tc?.candle_2?.color === 'GREEN' ? 'YES (Green)' : tc?.candle_2 ? 'NO (Red/Doji)' : 'Pending'} />
+                    <Guard label="Setup Green Result" value={tc?.candle_2?.validation_result ?? 'AWAITING'} />
                   </div>
                 </div>
 
-                <div className="strategy-warning" style={{ background: tc?.state === 'INVALIDATED' ? 'rgba(239, 68, 68, 0.15)' : tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? 'rgba(163, 230, 53, 0.15)' : undefined, borderColor: tc?.state === 'INVALIDATED' ? '#ef4444' : tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? '#a3e635' : undefined }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <div>
-                      <strong style={{ fontSize: '15px' }}>
-                        {tc?.status_message ?? automationStatus?.status_message ?? 'Waiting for first red candle'}
-                      </strong>
-                      <p style={{ marginTop: '4px', fontSize: '13px' }}>
-                        Deterministic 5-minute candle structure: C1 must be red, C2 must break C1 low, close green, and strictly never exceed C1 high at any point. Breakout occurs intrabar when Candle 3 crosses above C2 high. Stop loss is strictly C2 low.
-                      </p>
-                    </div>
+                {/* CARD 3: CANDLE 3 BREAKOUT */}
+                <div className="glass-subcard strategy-candle-card" style={{ borderColor: tc?.candle_3_entry?.breakout_status === 'TRIGGERED' ? 'rgba(52, 211, 153, 0.42)' : undefined }}>
+                  <div className="strategy-card-top">
+                    <span className="strategy-card-label" style={{ color: '#60a5fa' }}>CANDLE 3 · INTRABAR ENTRY</span>
+                    <span className={`tag ${tc?.candle_3_entry?.breakout_status === 'TRIGGERED' ? 'lime' : ''}`} style={{ fontSize: '9.5px' }}>
+                      {tc?.candle_3_entry?.breakout_status ?? 'NOT_READY'}
+                    </span>
+                  </div>
+                  <div className="strategy-card-headline">
+                    {tc?.candle_3_entry?.c2_high_breakout_level ? `Trigger: > ${money(tc.candle_3_entry.c2_high_breakout_level)}` : 'Trigger: > C2_HIGH'}
+                  </div>
+                  <div className="guardrail-list">
+                    <Guard label="Breakout Level (C2_HIGH)" value={tc?.candle_3_entry?.c2_high_breakout_level ? money(tc.candle_3_entry.c2_high_breakout_level) : 'Awaiting C2 High'} />
+                    <Guard label="Current Live Price" value={tc?.candle_3_entry?.current_live_price ? money(tc.candle_3_entry.current_live_price) : 'Awaiting tick'} />
+                    <Guard label="Trigger Condition" value="Live Tick strictly > C2_HIGH" />
+                    <Guard label="Expiration Rule" value="Expires if 5m ends without breakout" />
                   </div>
                 </div>
 
-                <div className="cards-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '16px', marginTop: '16px' }}>
-                  {/* CARD 1: CANDLE 1 */}
-                  <div className="metric-card" style={{ border: '1px solid #1f2937', padding: '16px', borderRadius: '8px', background: '#0b0f17' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#ef4444', letterSpacing: '0.05em' }}>CANDLE 1 · BEARISH</span>
-                      <span className="tag" style={{ fontSize: '10px' }}>{tc?.candle_1 ? 'CONFIRMED' : 'WAITING'}</span>
-                    </div>
-                    <div style={{ fontSize: '20px', fontWeight: 700, marginBottom: '8px' }}>
-                      {tc?.candle_1 ? `O: ${money(tc.candle_1.open)} · C: ${money(tc.candle_1.close)}` : 'Awaiting Red 5m'}
-                    </div>
-                    <div className="guardrail-list" style={{ fontSize: '12px' }}>
-                      <Guard label="Reference High (C1_HIGH)" value={tc?.candle_1?.high ? money(tc.candle_1.high) : '—'} />
-                      <Guard label="Reference Low (C1_LOW)" value={tc?.candle_1?.low ? money(tc.candle_1.low) : '—'} />
-                      <Guard label="Volume" value={tc?.candle_1?.volume ? tc.candle_1.volume.toLocaleString('en-IN') : '—'} />
-                      <Guard label="Timestamp" value={tc?.candle_1?.timestamp ? dateTime(tc.candle_1.timestamp) : '—'} />
-                    </div>
+                {/* CARD 4: STOP LOSS, TARGET & EXECUTION */}
+                <div className="glass-subcard strategy-candle-card">
+                  <div className="strategy-card-top">
+                    <span className="strategy-card-label" style={{ color: '#98a4b6' }}>SL & PROFIT TARGET</span>
+                    <span className="tag" style={{ fontSize: '9.5px' }}>{tc?.position?.exit_status ?? 'STANDBY'}</span>
                   </div>
-
-                  {/* CARD 2: CANDLE 2 */}
-                  <div className="metric-card" style={{ border: `1px solid ${tc?.candle_2?.c1_high_breached ? '#ef4444' : tc?.candle_2?.validation_result === 'VALID' ? '#a3e635' : '#1f2937'}`, padding: '16px', borderRadius: '8px', background: '#0b0f17' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#38bdf8', letterSpacing: '0.05em' }}>CANDLE 2 · SETUP GREEN</span>
-                      <span className={`tag ${tc?.candle_2?.validation_result === 'VALID' ? 'lime' : tc?.candle_2?.c1_high_breached ? 'red' : ''}`} style={{ fontSize: '10px' }}>
-                        {tc?.candle_2?.validation_result ?? 'MONITORING'}
-                      </span>
-                    </div>
-                    <div style={{ fontSize: '20px', fontWeight: 700, marginBottom: '8px' }}>
-                      {tc?.candle_2 ? `H: ${money(tc.candle_2.high)} · L: ${money(tc.candle_2.low)}` : 'Forming / Awaiting'}
-                    </div>
-                    <div className="guardrail-list" style={{ fontSize: '12px' }}>
-                      <Guard label="Broke C1 Low?" value={tc?.candle_2?.c1_low_broken ? 'YES (Confirmed)' : 'NO'} />
-                      <Guard label="Never Breached C1 High?" value={tc?.candle_2?.c1_high_breached ? 'BREACHED (INVALID)' : 'VERIFIED (Clean)'} />
-                      <Guard label="Closed Green?" value={tc?.candle_2?.color === 'GREEN' ? 'YES (Green)' : tc?.candle_2 ? 'NO (Red/Doji)' : 'Pending'} />
-                      <Guard label="Setup Green Result" value={tc?.candle_2?.validation_result ?? 'AWAITING'} />
-                    </div>
+                  <div className="strategy-sl-target-row">
+                    <span style={{ color: '#f87171' }}>
+                      {tc?.levels?.c2_low_sl ?? tc?.stop_loss_level ? `SL: < ${money(tc?.levels?.c2_low_sl ?? tc?.stop_loss_level)}` : 'SL: < C2_LOW'}
+                    </span>
+                    <span style={{ color: '#34d399' }}>
+                      {tc?.levels?.target_level ? `Target: ≥ ${money(tc.levels.target_level)}` : 'Target: +80% Range'}
+                    </span>
                   </div>
-
-                  {/* CARD 3: CANDLE 3 BREAKOUT */}
-                  <div className="metric-card" style={{ border: `1px solid ${tc?.candle_3_entry?.breakout_status === 'TRIGGERED' ? '#a3e635' : '#1f2937'}`, padding: '16px', borderRadius: '8px', background: '#0b0f17' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#a3e635', letterSpacing: '0.05em' }}>CANDLE 3 · INTRABAR ENTRY</span>
-                      <span className={`tag ${tc?.candle_3_entry?.breakout_status === 'TRIGGERED' ? 'lime' : ''}`} style={{ fontSize: '10px' }}>
-                        {tc?.candle_3_entry?.breakout_status ?? 'NOT_READY'}
-                      </span>
-                    </div>
-                    <div style={{ fontSize: '20px', fontWeight: 700, marginBottom: '8px', color: '#a3e635' }}>
-                      {tc?.candle_3_entry?.c2_high_breakout_level ? `Trigger: > ${money(tc.candle_3_entry.c2_high_breakout_level)}` : 'Trigger: > C2_HIGH'}
-                    </div>
-                    <div className="guardrail-list" style={{ fontSize: '12px' }}>
-                      <Guard label="Breakout Level (C2_HIGH)" value={tc?.candle_3_entry?.c2_high_breakout_level ? money(tc.candle_3_entry.c2_high_breakout_level) : 'Awaiting C2 High'} />
-                      <Guard label="Current Live Price" value={tc?.candle_3_entry?.current_live_price ? money(tc.candle_3_entry.current_live_price) : 'Awaiting tick'} />
-                      <Guard label="Trigger Condition" value="Live Tick strictly > C2_HIGH" />
-                      <Guard label="Expiration Rule" value="Expires if 5m ends without breakout" />
-                    </div>
-                  </div>
-
-                  {/* CARD 4: STOP LOSS, TARGET & EXECUTION */}
-                  <div className="metric-card" style={{ border: '1px solid #1f2937', padding: '16px', borderRadius: '8px', background: '#0b0f17' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#f59e0b', letterSpacing: '0.05em' }}>SL & PROFIT TARGET</span>
-                      <span className="tag" style={{ fontSize: '10px' }}>{tc?.position?.exit_status ?? 'STANDBY'}</span>
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '8px' }}>
-                      <div style={{ fontSize: '16px', fontWeight: 700, color: '#ef4444' }}>
-                        {tc?.levels?.c2_low_sl ?? tc?.stop_loss_level ? `SL: < ${money(tc?.levels?.c2_low_sl ?? tc?.stop_loss_level)}` : 'SL: < C2_LOW'}
-                      </div>
-                      <div style={{ fontSize: '16px', fontWeight: 700, color: '#10b981' }}>
-                        {tc?.levels?.target_level ? `Target: ≥ ${money(tc.levels.target_level)}` : 'Target: +80% Range'}
-                      </div>
-                    </div>
-                    <div className="guardrail-list" style={{ fontSize: '12px' }}>
-                      <Guard label="Underlying SL (C2_LOW)" value={tc?.levels?.c2_low_sl ?? tc?.stop_loss_level ? money(tc?.levels?.c2_low_sl ?? tc?.stop_loss_level) : 'C2_LOW (Setup Green Low)'} />
-                      <Guard label="Profit Target (80% Range)" value={tc?.levels?.target_level ? `${money(tc.levels.target_level)} (+${tc?.levels?.target_points ?? '—'} pts)` : '(C2_High − C2_Low) × 80%'} />
-                      <Guard label="Selected Option" value={tc?.position?.selected_ce_contract ?? tc?.position?.selected_contract ?? selected?.contract?.instrument_identifier ?? 'None selected'} />
-                      <Guard label="Option Fill / Premium" value={tc?.position?.actual_entry_avg_fill ?? tc?.position?.entry_fill_price ? `${money(tc?.position?.actual_entry_avg_fill ?? tc?.position?.entry_fill_price)} / ${tc?.position?.live_option_premium ? money(tc.position.live_option_premium) : '—'}` : 'No active trade'} />
-                    </div>
+                  <div className="guardrail-list">
+                    <Guard label="Underlying SL (C2_LOW)" value={tc?.levels?.c2_low_sl ?? tc?.stop_loss_level ? money(tc?.levels?.c2_low_sl ?? tc?.stop_loss_level) : 'C2_LOW (Setup Green Low)'} />
+                    <Guard label="Profit Target (80% Range)" value={tc?.levels?.target_level ? `${money(tc.levels.target_level)} (+${tc?.levels?.target_points ?? '—'} pts)` : '(C2_High − C2_Low) × 80%'} />
+                    <Guard label="Selected Option" value={tc?.position?.selected_ce_contract ?? tc?.position?.selected_contract ?? selected?.contract?.instrument_identifier ?? 'None selected'} />
+                    <Guard label="Option Fill / Premium" value={tc?.position?.actual_entry_avg_fill ?? tc?.position?.entry_fill_price ? `${money(tc?.position?.actual_entry_avg_fill ?? tc?.position?.entry_fill_price)} / ${tc?.position?.live_option_premium ? money(tc.position.live_option_premium) : '—'}` : 'No active trade'} />
                   </div>
                 </div>
+              </div>
 
-                <div className="guardrail-list" style={{ marginTop: '20px' }}>
-                  <Guard label="Timeframe" value="5-minute candles exclusively (IST exchange-aligned 09:15 - 15:30)" />
-                  <Guard label="Data Source" value="Angel One SmartAPI live feeds & live ticks" />
-                  <Guard label="High Invalidation Guardrail" value="If live tick exceeds C1_HIGH at any point during Candle 2 formation, setup is permanently invalidated" />
-                  <Guard label="Stop Loss Guardrail" value="Stop loss is strictly C2_LOW on the underlying index chart. No percentage SL, no indicators." />
-                  <Guard label="Profit Target Guardrail" value="Profit target is strictly (C2_HIGH - C2_LOW) * 80% on the underlying index chart (dynamic for every setup)." />
-                  <Guard label="Fail-Closed Architecture" value="Feed disconnects, missing candles or emergency stop immediately invalidate setup." />
-                </div>
-              </section>
-            </div>
+              <div className="guardrail-list" style={{ marginTop: '20px' }}>
+                <Guard label="Timeframe" value="5-minute candles exclusively (IST exchange-aligned 09:15 - 15:30)" />
+                <Guard label="Data Source" value="Angel One SmartAPI live feeds & live ticks" />
+                <Guard label="High Invalidation Guardrail" value="If live tick exceeds C1_HIGH at any point during Candle 2 formation, setup is permanently invalidated" />
+                <Guard label="Stop Loss Guardrail" value="Stop loss is strictly C2_LOW on the underlying index chart. No percentage SL, no indicators." />
+                <Guard label="Profit Target Guardrail" value="Profit target is strictly (C2_HIGH - C2_LOW) * 80% on the underlying index chart (dynamic for every setup)." />
+                <Guard label="Fail-Closed Architecture" value="Feed disconnects, missing candles or emergency stop immediately invalidate setup." />
+              </div>
+            </section>
           )
         })()}
-        {page === 'system' && <div className="settings-grid"><section className="panel full-panel"><span className="eyebrow">SYSTEM CONNECTIONS</span><h2>Service status</h2><div className="guardrail-list"><Guard label="API" value={health?.status === 'ok' ? 'Connected' : error ? 'Unavailable' : 'Checking'} /><Guard label="Database" value={health?.database ?? 'Checking'} /><Guard label="Execution mode" value={multiBrokers?.execution_mode ?? 'PAPER'} /><Guard label="Algorithm" value="Stopped" /><Guard label="Market data" value={liveProvider.connected ? 'Connected' : 'LIVE DATA NOT CONNECTED'} /></div><button className="secondary-button" onClick={() => void refresh()} disabled={loading}>{loading ? 'Checking…' : 'Refresh connections'}</button></section><section className="panel full-panel"><span className="eyebrow">ORDER SAFETY</span><h2>Live execution safeguards</h2><div className="guardrail-list"><Guard label="Mode" value="PAPER only" /><Guard label="Live broker requests" value="Disabled" /><Guard label="Emergency stop" value={risk?.emergency_stop ? 'Active' : 'Inactive'} /></div><button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} disabled={saving} onClick={() => void runAction(() => request('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) }), risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.')}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Emergency Stop'}</button></section><section className="panel full-panel log-panel"><div className="panel-head"><div><span className="eyebrow">PERSISTED AUDIT EVENTS</span><h2>System logs</h2></div><button className="text-action" onClick={() => void request<LogEntry[]>('/api/v1/system/logs?limit=200').then(setLogs).catch((reason) => setError(reason instanceof Error ? reason.message : 'Could not load system logs'))}>Refresh logs ↻</button></div>{logs.length ? <div className="log-list">{logs.map((log) => <article className="log-entry" key={log.id}><span className={`log-level ${log.severity.toLowerCase()}`}>{log.severity}</span><div className="log-copy"><div><strong>{log.event.replaceAll('_', ' ')}</strong><span>{log.category}</span></div><p>{log.message}</p>{log.instrument_identifier && <small>{log.instrument_identifier}</small>}</div><time>{dateTime(log.created_at)}</time></article>)}</div> : <Empty title="No audit events recorded" detail="User settings, market data imports, contract selection, and paper execution activity will appear here." />}</section></div>}
+        {page === 'system' && <div className="settings-grid"><section className="panel full-panel"><span className="eyebrow">SYSTEM CONNECTIONS</span><h2>Service status</h2><div className="guardrail-list"><Guard label="API" value={health?.status === 'ok' ? 'Connected' : error ? 'Unavailable' : 'Checking'} /><Guard label="Database" value={health?.database ?? 'Checking'} /><Guard label="Execution mode" value={multiBrokers?.execution_mode ?? 'PAPER'} /><Guard label="Algorithm" value="Stopped" /><Guard label="Market data" value={liveProvider.connected ? 'Connected' : 'LIVE DATA NOT CONNECTED'} /></div><button className="secondary-button" onClick={() => void refresh()} disabled={loading}>{loading ? 'Checking…' : 'Refresh connections'}</button></section><section className="panel full-panel"><span className="eyebrow">ORDER SAFETY</span><h2>Live execution safeguards</h2><div className="guardrail-list"><Guard label="Mode" value="PAPER only" /><Guard label="Live broker requests" value="Disabled" /><Guard label="Emergency stop" value={risk?.emergency_stop ? 'Active' : 'Inactive'} /></div><button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} disabled={saving} onClick={() => void runAction(async () => { const updated = await request<Risk>('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) }); applyRisk(updated); }, risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.', () => undefined)}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Emergency Stop'}</button></section><section className="panel full-panel log-panel"><div className="panel-head"><div><span className="eyebrow">PERSISTED AUDIT EVENTS</span><h2>System logs</h2></div><button className="text-action" onClick={() => void request<LogEntry[]>('/api/v1/system/logs?limit=200').then(setLogs).catch((reason) => setError(reason instanceof Error ? reason.message : 'Could not load system logs'))}>Refresh logs ↻</button></div>{logs.length ? <div className="log-list">{logs.map((log) => <article className="log-entry" key={log.id}><span className={`log-level ${log.severity.toLowerCase()}`}>{log.severity}</span><div className="log-copy"><div><strong>{log.event.replaceAll('_', ' ')}</strong><span>{log.category}</span></div><p>{log.message}</p>{log.instrument_identifier && <small>{log.instrument_identifier}</small>}</div><time>{dateTime(log.created_at)}</time></article>)}</div> : <Empty title="No audit events recorded" detail="User settings, market data imports, contract selection, and paper execution activity will appear here." />}</section></div>}
         <footer className="page-footer"><span>Paper environment · live order execution disabled</span><span>{loading ? 'Updating…' : `Updated ${new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}`}</span></footer>
       </section>
     </main>
+    <GlassConfirmModal dialog={confirmDialog} busy={saving} onClose={() => setConfirmDialog(null)} />
   </div>
 }
 
@@ -2386,17 +2132,17 @@ function OrdersTable({ rows, broker = 'ANGEL_ONE', expanded = false }: { rows: O
         <tbody>
           {rows.map((r) => (
             <tr key={r.order_id}>
-              <td className="mono" style={{ fontSize: '10px', color: '#748196' }}>{r.order_id.length > 20 ? `${r.order_id.slice(0, 16)}...` : r.order_id}</td>
+              <td className="mono" style={{ fontSize: '10px', color: '#636f82' }}>{r.order_id.length > 20 ? `${r.order_id.slice(0, 16)}...` : r.order_id}</td>
               <td className="mono" style={{ fontWeight: 600 }}>{r.instrument_identifier}</td>
               <td><span className="tag lime" style={{ fontSize: '9px' }}>{broker.replace('_', ' ')}</span></td>
               <td><span className="tag" style={{ fontSize: '9px' }}>{r.order_type ?? 'MARKET'}</span></td>
               <td><span className={`side ${r.side.toLowerCase()}`}>{r.side}</span></td>
               <td>{r.filled_quantity > 0 ? `${r.filled_quantity} / ${r.requested_quantity}` : r.requested_quantity}</td>
-              <td style={{ fontWeight: 600, color: '#bed58b' }}>{money(r.average_fill_price ?? r.reference_price)}</td>
+              <td style={{ fontWeight: 600, color: '#f3f6fa' }}>{money(r.average_fill_price ?? r.reference_price)}</td>
               <td><Status value={r.status} /></td>
               {expanded && <td>{r.trigger_price ? `₹${r.trigger_price}` : '—'}</td>}
               {expanded && <td>{money(r.charges ?? '0.00')}</td>}
-              <td style={{ fontSize: '10px', color: '#748196' }}>{dateTime(r.created_at)}</td>
+              <td style={{ fontSize: '10px', color: '#636f82' }}>{dateTime(r.created_at)}</td>
             </tr>
           ))}
         </tbody>

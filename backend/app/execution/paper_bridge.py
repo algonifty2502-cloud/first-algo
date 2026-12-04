@@ -224,6 +224,7 @@ def _execute_paper_entry(
             message=setup.status_message,
             instrument_identifier=selected_contract.instrument_identifier,
         )
+        db.commit()
         return
 
     # Generate Paper BUY order
@@ -251,7 +252,13 @@ def _execute_paper_entry(
         )
         order = apply_paper_fill(db, order.order_id, fill_req)
 
-    # Sync strategy engine
+    if order.status == "REJECTED":
+        setup.status_message = f"Paper BUY order rejected: {order.rejection_reason or 'rejected'}"
+        logger.warning("PAPER BUY REJECTED for %s: %s", selected_contract.instrument_identifier, order.rejection_reason)
+        persist_strategy_setup(db, setup)
+        return
+
+    # Sync strategy engine only when order was accepted/filled
     setup.selected_contract_id = selected_contract.instrument_identifier
     engine.record_entry_order_submitted(order.order_id)
     engine.record_entry_fill(simulated_fill_price, quantity)
@@ -284,6 +291,7 @@ def _execute_paper_exit(
         logger.warning("No open paper position found to exit for setup %s", setup.setup_id)
         setup.has_active_position = False
         setup.state = ThreeCandleState.POSITION_CLOSED
+        persist_strategy_setup(db, setup)
         return
 
     # Determine simulated option exit price:
@@ -326,6 +334,12 @@ def _execute_paper_exit(
             price=simulated_exit_price,
         )
         order = apply_paper_fill(db, order.order_id, fill_req)
+
+    if order.status == "REJECTED":
+        setup.status_message = f"Paper SELL exit rejected: {order.rejection_reason or 'rejected'}"
+        logger.warning("PAPER SELL REJECTED for %s: %s", position.instrument_identifier, order.rejection_reason)
+        persist_strategy_setup(db, setup)
+        return
 
     # Sync strategy engine
     engine.record_exit_order_submitted(order.order_id)
@@ -371,21 +385,23 @@ def _execute_live_entry(
     simulated_fill_price = (fill_price + slippage).quantize(Decimal("0.0001"))
 
     from app.broker.base import BrokerOrderRequest, OrderSide, OrderType, OrderProduct
+    from app.broker.registry import get_user_broker_registry
     req = BrokerOrderRequest(
         trading_symbol=selected_contract.instrument_identifier,
-        exchange=selected_contract.segment or "NFO",
+        exchange="NFO",
         side=OrderSide.BUY,
         quantity=quantity,
         price=simulated_fill_price,
         order_type=OrderType.MARKET,
-        product_type=OrderProduct.INTRADAY,
+        product_type=OrderProduct.MIS,
     )
     try:
-        resp = multi_broker_registry.route_strategy_order(req)
+        user_id = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
+        broker_reg = get_user_broker_registry(user_id)
+        resp = broker_reg.route_strategy_order(req)
         setup.selected_contract_id = selected_contract.instrument_identifier
         engine.record_entry_order_submitted(resp.order_id)
-        engine.record_entry_fill(resp.average_price or simulated_fill_price, quantity)
-        persist_strategy_setup(db, setup)
+        engine.record_entry_fill(resp.average_fill_price or simulated_fill_price, quantity)
         record_event(
             db,
             category="live_execution",
@@ -394,6 +410,7 @@ def _execute_live_entry(
             instrument_identifier=selected_contract.instrument_identifier,
             details={"order_id": resp.order_id, "quantity": quantity, "price": str(simulated_fill_price)},
         )
+        persist_strategy_setup(db, setup)
         logger.info(
             "LIVE BUY PLACED: %s @ ₹%s via %s (Order ID: %s)",
             selected_contract.instrument_identifier,
@@ -412,12 +429,19 @@ def _execute_live_exit(
     tick: Optional[LiveTick],
     exit_reason: str = "MANUAL_EXIT",
 ) -> None:
-    """Submits a real SELL exit order to the connected broker via MultiBrokerRegistry."""
+    """Submits a real SELL exit order to the user's connected broker via MultiBrokerRegistry."""
     setup = engine.setup
     from app.broker.base import BrokerOrderRequest, OrderSide, OrderType, OrderProduct
-    symbol = setup.selected_contract_id or "NIFTY_ATM_CE"
-    quantity = 65
-    exit_price = setup.option_live_premium or Decimal("125.00")
+    from app.broker.registry import get_user_broker_registry
+    selected = get_selected_contract(db)
+    symbol = setup.selected_contract_id or (selected[2].instrument_identifier if selected else "NIFTY_ATM_CE")
+    lot_meta = selected[3] if selected else None
+    quantity = lot_meta.lot_size if lot_meta else 65
+    exit_price = (
+        Decimal(str(tick.best_bid))
+        if tick and tick.token != "26000" and tick.best_bid is not None and tick.best_bid > 0
+        else (setup.option_live_premium or setup.option_entry_avg_price or Decimal("125.00"))
+    )
     req = BrokerOrderRequest(
         trading_symbol=symbol,
         exchange="NFO",
@@ -425,13 +449,14 @@ def _execute_live_exit(
         quantity=quantity,
         price=exit_price,
         order_type=OrderType.MARKET,
-        product_type=OrderProduct.INTRADAY,
+        product_type=OrderProduct.MIS,
     )
     try:
-        resp = multi_broker_registry.route_strategy_order(req)
+        user_id = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
+        broker_reg = get_user_broker_registry(user_id)
+        resp = broker_reg.route_strategy_order(req)
         engine.record_exit_order_submitted(resp.order_id)
-        engine.record_exit_fill(resp.average_price or exit_price)
-        persist_strategy_setup(db, setup)
+        engine.record_exit_fill(resp.average_fill_price or exit_price)
         record_event(
             db,
             category="live_execution",
@@ -440,6 +465,7 @@ def _execute_live_exit(
             instrument_identifier=symbol,
             details={"order_id": resp.order_id, "exit_reason": exit_reason},
         )
+        persist_strategy_setup(db, setup)
         logger.info("LIVE SELL PLACED (%s): %s via %s (Order ID: %s)", exit_reason, symbol, resp.broker.value, resp.order_id)
     except Exception as exc:
         logger.error("Live exit submission failed: %s", exc)

@@ -2,28 +2,18 @@ from __future__ import annotations
 
 import logging
 from typing import Any
-from fastapi import APIRouter, Depends, HTTPException, Query
+
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.broker.base import BrokerType
+from app.broker.models import BrokerAccountConfigRecord
+from app.broker.registry import get_user_broker_registry, multi_broker_registry
 from app.db import get_db
 
 logger = logging.getLogger(__name__)
-
-from app.broker.base import (
-    BrokerFunds,
-    BrokerOrderModifyRequest,
-    BrokerOrderRequest,
-    BrokerOrderResponse,
-    BrokerPosition,
-    BrokerProfile,
-    BrokerTrade,
-    BrokerType,
-)
-from app.broker.models import BrokerAccountConfigRecord
-from app.broker.registry import get_user_broker_registry, multi_broker_registry
-from sqlalchemy import select
-
 router = APIRouter(prefix="/api/v1/brokers", tags=["multi-broker"])
 
 
@@ -63,16 +53,24 @@ def set_active_broker(body: SetActiveBrokerRequest, db: Session = Depends(get_db
     registry = get_user_broker_registry(user_id)
     try:
         res = registry.set_selected_broker(body.broker)
-        # Persist active route preference in DB
+        # Persist active route preference in DB (ensure only 1 broker is active route for this user)
         if user_id:
-            cfg = db.scalar(select(BrokerAccountConfigRecord).where(BrokerAccountConfigRecord.broker == body.broker.value))
-            if cfg is None:
-                cfg = BrokerAccountConfigRecord(broker=body.broker.value, is_active_route=True)
-                db.add(cfg)
-            else:
-                cfg.is_active_route = True
+            all_cfgs = list(db.scalars(select(BrokerAccountConfigRecord)))
+            target_cfg = None
+            for existing in all_cfgs:
+                if existing.broker == body.broker.value:
+                    existing.is_active_route = True
+                    target_cfg = existing
+                elif existing.is_active_route:
+                    existing.is_active_route = False
+            if target_cfg is None:
+                db.add(BrokerAccountConfigRecord(
+                    user_id=user_id,
+                    broker=body.broker.value,
+                    is_active_route=True,
+                ))
             db.commit()
-        return res
+        return {**res, "summary": registry.get_summary()}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -97,13 +95,16 @@ def enable_live_trading(
                 cfg.execution_mode = "LIVE"
                 cfg.live_trading_enabled = True
                 db.commit()
-        return res
+        return {**res, "summary": registry.get_summary()}
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
 
 @router.put("/live/disable")
-def disable_live_trading(db: Session = Depends(get_db)) -> dict[str, Any]:
+def disable_live_trading(
+    include_summary: bool = False,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     """Revert authenticated user's execution mode back to safe PAPER trading."""
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
     registry = get_user_broker_registry(user_id)
@@ -115,7 +116,7 @@ def disable_live_trading(db: Session = Depends(get_db)) -> dict[str, Any]:
             cfg.execution_mode = "PAPER"
             cfg.live_trading_enabled = False
             db.commit()
-    return res
+    return {**res, "summary": registry.get_summary()} if include_summary else res
 
 
 # -------------------------------------------------------------
@@ -135,7 +136,7 @@ def connect_broker(
         adapter = registry.get_adapter(broker_type)
         credentials = {
             "api_key": body.api_key,
-            "client_code": body.client_code or body.api_key,
+            "client_code": body.client_code,
             "client_id": body.client_code,
             "user_id": body.client_code,
             "password": body.password,
@@ -172,11 +173,11 @@ def connect_broker(
         if broker_type == BrokerType.ANGEL_ONE and result.success:
             try:
                 from app.market_data.routes import start_angel_one_feed_from_broker
-                feed_res = start_angel_one_feed_from_broker()
+                feed_res = start_angel_one_feed_from_broker(user_id=user_id, adapter=adapter)
                 logger.info("Auto-started Angel One feed on connect: %s", feed_res)
             except Exception as exc:
                 logger.warning("Could not auto-start Angel One feed: %s", exc)
-        return result.model_dump()
+        return {**result.model_dump(), "summary": registry.get_summary()}
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Unsupported broker: {broker_type}")
 
@@ -204,7 +205,12 @@ def disconnect_broker(broker_type: BrokerType, db: Session = Depends(get_db)) ->
                 angel_one_feed.stop()
             except Exception:
                 pass
-        return {"broker": broker_type.value, "disconnected": True, "message": f"{adapter.display_name} disconnected."}
+        return {
+            "broker": broker_type.value,
+            "disconnected": True,
+            "message": f"{adapter.display_name} disconnected.",
+            "summary": registry.get_summary(),
+        }
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Unsupported broker: {broker_type}")
 
@@ -319,8 +325,10 @@ def connect() -> dict:
 
 
 @legacy_motilal_router.post("/test-connection")
-def legacy_motilal_test_connection() -> dict[str, Any]:
-    return multi_broker_registry.get_adapter(BrokerType.MOTILAL_OSWAL).test_connection()
+def legacy_motilal_test_connection(db: Session = Depends(get_db)) -> dict[str, Any]:
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    registry = get_user_broker_registry(user_id)
+    return registry.get_adapter(BrokerType.MOTILAL_OSWAL).test_connection()
 
 
 @legacy_motilal_router.post("/live/enable")

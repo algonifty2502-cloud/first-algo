@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import logging
 import re
 import secrets
 import smtplib
+import threading
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from typing import Annotated
@@ -30,6 +32,24 @@ router = APIRouter(prefix="/api/v1/auth", tags=["authentication"])
 settings = get_settings()
 hasher = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=2, type=Type.ID)
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+_AUTH_CACHE_TTL_SECONDS = 3.0
+_AUTH_CACHE_LOCK = threading.Lock()
+# Maps (sid, sub) -> (cached_at_monotonic, expires_at, user_snapshot_dict)
+_AUTH_CACHE: dict[tuple[str, str], tuple[float, datetime, dict[str, object]]] = {}
+
+
+def _evict_auth_cache(sid: str | None = None, user_id: str | None = None) -> None:
+    with _AUTH_CACHE_LOCK:
+        if sid is None and user_id is None:
+            _AUTH_CACHE.clear()
+            return
+        stale = [
+            key
+            for key in _AUTH_CACHE
+            if (sid is not None and key[0] == sid) or (user_id is not None and key[1] == user_id)
+        ]
+        for key in stale:
+            _AUTH_CACHE.pop(key, None)
 
 
 class SignUpBody(BaseModel):
@@ -204,10 +224,52 @@ async def require_authenticated_user(request: Request, db: Session = Depends(get
     if not sid or not sub:
         raise HTTPException(status_code=401, detail="Authentication required")
 
-    session_row = db.get(AuthSessionRecord, sid)
-    user = db.get(UserRecord, sub)
+    use_cache = bool(db.bind and db.bind.dialect.name != "sqlite")
+    cache_key = (sid, sub)
+    if use_cache:
+        now_mono = time.monotonic()
+        with _AUTH_CACHE_LOCK:
+            cached = _AUTH_CACHE.get(cache_key)
+        if cached and (now_mono - cached[0]) <= _AUTH_CACHE_TTL_SECONDS:
+            _, exp_dt, snap = cached
+            if not _expired(exp_dt) and snap["is_active"]:
+                user_obj = UserRecord(
+                    id=str(snap["id"]),
+                    full_name=str(snap["full_name"]),
+                    client_id=str(snap["client_id"]),
+                    email=str(snap["email"]),
+                    password_hash="",
+                    role=str(snap["role"]),
+                    is_active=True,
+                )
+                request.state.user_id = user_obj.id
+                db.info["user_id"] = user_obj.id
+                return user_obj
+
+    row = db.execute(
+        select(AuthSessionRecord, UserRecord)
+        .join(UserRecord, AuthSessionRecord.user_id == UserRecord.id)
+        .where(AuthSessionRecord.id == sid, UserRecord.id == sub)
+    ).first()
+    session_row, user = row if row else (None, None)
     if not session_row or session_row.revoked_at or _expired(session_row.expires_at) or not user or not user.is_active:
+        _evict_auth_cache(sid=sid, user_id=sub)
         raise HTTPException(status_code=401, detail="Authentication required")
+
+    if use_cache:
+        with _AUTH_CACHE_LOCK:
+            _AUTH_CACHE[cache_key] = (
+                time.monotonic(),
+                session_row.expires_at,
+                {
+                    "id": user.id,
+                    "full_name": user.full_name,
+                    "client_id": user.client_id,
+                    "email": user.email,
+                    "role": user.role,
+                    "is_active": user.is_active,
+                },
+            )
     request.state.user_id = user.id
     db.info["user_id"] = user.id
     return user
@@ -276,23 +338,37 @@ def refresh(request: Request, response: Response, db: Session = Depends(get_db))
     access, new_refresh = _session_pair(db, user)
     _cookies(response, access, new_refresh, secrets.token_urlsafe(32))
     db.commit()
+    _evict_auth_cache(sid=claims["sid"])
     return {"user": _public_user(user)}
 
 
 @router.post("/logout")
 def logout(request: Request, response: Response, db: Session = Depends(get_db)) -> dict:
-    raw = request.cookies.get("nifty_refresh")
+    raw_refresh = request.cookies.get("nifty_refresh")
+    raw_access = request.cookies.get("nifty_access")
+    if not raw_access:
+        auth_header = request.headers.get("authorization", "")
+        if auth_header.startswith("Bearer "):
+            raw_access = auth_header.removeprefix("Bearer ").strip()
+
     user_id = None
-    if raw:
+    session_id = None
+    for token, kind in ((raw_refresh, "refresh"), (raw_access, "access")):
+        if not token:
+            continue
         try:
-            claims = _decode(raw, "refresh")
-            user_id = claims.get("sub")
-            row = db.get(AuthSessionRecord, claims["sid"])
-            if row:
-                row.revoked_at = _now()
-                db.commit()
+            claims = _decode(token, kind)
+            user_id = user_id or claims.get("sub")
+            session_id = session_id or claims.get("sid")
         except HTTPException:
-            pass
+            continue
+
+    if session_id:
+        _evict_auth_cache(sid=session_id, user_id=user_id)
+        row = db.get(AuthSessionRecord, session_id)
+        if row and not row.revoked_at:
+            row.revoked_at = _now()
+            db.commit()
 
     # Clear user-scoped in-memory state on logout
     if user_id:
@@ -334,10 +410,11 @@ def forgot_password(body: EmailBody, request: Request, db: Session = Depends(get
         f"The link expires in 15 minutes and can be used once.\n\n"
         f"If you did not request this, you can safely ignore this email."
     )
+    escaped_name = html.escape(user.full_name)
     html_body = (
         f"<div style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;max-width:540px;margin:0 auto;padding:24px;border:1px solid #1f2937;border-radius:10px;background:#0d1117;color:#e2e8f0;'>"
         f"<h2 style='color:#a3e635;margin-top:0;'>Reset Your Password</h2>"
-        f"<p>Hello <strong>{user.full_name}</strong>,</p>"
+        f"<p>Hello <strong>{escaped_name}</strong>,</p>"
         f"<p>We received a request to reset your password for your <strong>NIFTY System Desk</strong> account.</p>"
         f"<div style='margin:28px 0;text-align:center;'>"
         f"<a href='{link}' style='background-color:#a3e635;color:#0f172a;font-weight:700;text-decoration:none;padding:12px 28px;border-radius:6px;display:inline-block;font-size:15px;'>Reset Password</a>"
@@ -348,12 +425,18 @@ def forgot_password(body: EmailBody, request: Request, db: Session = Depends(get
     )
 
     email_sent = _send_email(user.email, "Reset your NIFTY dashboard password", text_body, html_body)
-    logger.info("Password reset token generated for %s (email_sent=%s, link=%s)", user.email, email_sent, link)
+    logger.info("Password reset token generated for user_id=%s (email_sent=%s)", user.id, email_sent)
 
     if email_sent:
         return {
             "message": "Password reset instructions have been sent to your email. Please check your inbox and spam folder.",
             "email_sent": True,
+        }
+
+    if settings.app_env == "production":
+        return {
+            "message": "If an account exists for that email, password reset instructions will be sent.",
+            "email_sent": False,
         }
 
     return {
@@ -376,6 +459,7 @@ def reset_password(body: ResetBody, response: Response, db: Session = Depends(ge
     user.password_hash = hasher.hash(body.password)
     db.query(AuthSessionRecord).filter(AuthSessionRecord.user_id == user.id, AuthSessionRecord.revoked_at.is_(None)).update({"revoked_at": _now()})
     db.commit()
+    _evict_auth_cache(user_id=user.id)
     _clear_cookies(response)
     return {"message": "Password updated. Sign in with your new password."}
 
@@ -394,14 +478,18 @@ def verify_email(body: TokenBody, db: Session = Depends(get_db)) -> dict:
 
 @router.post("/change-password")
 def change_password(body: PasswordChangeBody, response: Response, user: UserRecord = Depends(require_authenticated_user), db: Session = Depends(get_db)) -> dict:
+    db_user = db.get(UserRecord, user.id)
+    if not db_user:
+        raise HTTPException(status_code=401, detail="Authentication required")
     try:
-        valid = hasher.verify(user.password_hash, body.current_password)
+        valid = hasher.verify(db_user.password_hash, body.current_password)
     except (VerifyMismatchError, VerificationError):
         valid = False
     if not valid:
         raise HTTPException(status_code=400, detail="Current password is incorrect")
-    user.password_hash = hasher.hash(body.new_password)
-    db.query(AuthSessionRecord).filter(AuthSessionRecord.user_id == user.id, AuthSessionRecord.revoked_at.is_(None)).update({"revoked_at": _now()})
+    db_user.password_hash = hasher.hash(body.new_password)
+    db.query(AuthSessionRecord).filter(AuthSessionRecord.user_id == db_user.id, AuthSessionRecord.revoked_at.is_(None)).update({"revoked_at": _now()})
     db.commit()
+    _evict_auth_cache(user_id=db_user.id)
     _clear_cookies(response)
     return {"message": "Password updated. Sign in again."}

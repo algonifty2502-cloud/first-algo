@@ -116,4 +116,5 @@ def square_off_due(now: datetime, square_off_time: time | None) -> bool:
         raise RiskRejected("intraday square-off time must be configured before automation starts")
     if now.tzinfo is None or now.utcoffset() is None:
         raise RiskRejected("square-off check requires a timezone-aware timestamp")
-    return now.astimezone(MARKET_TZ).time().replace(tzinfo=None) >= square_off_time
+    cutoff = square_off_time.replace(tzinfo=None) if square_off_time.tzinfo is not None else square_off_time
+    return now.astimezone(MARKET_TZ).time().replace(tzinfo=None) >= cutoff

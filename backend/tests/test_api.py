@@ -1,8 +1,9 @@
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from app.api.routes import health, root
+from app.api.routes import dashboard_snapshot, health, root
 from app.core.config import Settings
+from app.db import Base
 from app.main import app
 from app.market_data.routes import live_data_provider_status
 from app.strategy.routes import automation_status, start_automation
@@ -102,3 +103,22 @@ def test_postgres_url_uses_installed_psycopg_driver() -> None:
     )
 
     assert settings.database_url.startswith("postgresql+psycopg://")
+
+
+def test_dashboard_snapshot_returns_all_sections() -> None:
+    engine = create_engine("sqlite+pysqlite://")
+    Base.metadata.create_all(bind=engine)
+    try:
+        with Session(engine) as session:
+            snap = dashboard_snapshot(session)
+    finally:
+        engine.dispose()
+
+    assert snap["health"] == {"status": "ok", "database": "connected"}
+    assert "portfolio" in snap
+    assert "account" in snap
+    assert "risk" in snap
+    assert "brokers" in snap
+    assert "automation" in snap
+    assert "feed_status" in snap
+    assert isinstance(snap["expiries"], list) and len(snap["expiries"]) > 0

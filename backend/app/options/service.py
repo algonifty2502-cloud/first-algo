@@ -69,10 +69,14 @@ def build_simulated_master(
     contract_rows: list[dict] = []
     entry_rows: list[dict] = []
     opt_type = request.option_type if getattr(request, "option_type", None) in ("CE", "PE") else "CE"
-    for offset in (-2, -1, 0, 1, 2):
+    seen_identifiers: set[str] = set()
+    # Process ATM (offset 0) first so any nearest-contract collision always preserves is_atm=True
+    for offset in (0, -2, -1, 1, 2):
         strike = atm_strike + request.strike_step * offset
         if strike <= 0:
             continue
+        matched_strike = strike
+        matched_expiry = request.expiry
         if request.expiry.year > 2050:
             identifier = f"SIM:NIFTY:{request.expiry:%Y%m%d}:{format(strike.normalize(), 'f')}:{opt_type}"
             source = "simulated"
@@ -83,25 +87,31 @@ def build_simulated_master(
             )
             if real_inst:
                 identifier = real_inst["symbol"]
+                matched_strike = Decimal(str(real_inst["strike"]))
+                matched_expiry = datetime.strptime(real_inst["expiry_date"], "%Y-%m-%d").date()
                 source = "angel_one"
             else:
                 identifier = f"NIFTY{request.expiry:%d%b%y}{int(strike)}{opt_type}".upper()
                 source = "angel_one"
+
+        if identifier in seen_identifiers:
+            continue
+        seen_identifiers.add(identifier)
 
         contract_rows.append({
             "instrument_identifier": identifier,
             "underlying": "NIFTY",
             "segment": "OPTIONS",
             "option_type": opt_type,
-            "strike_price": strike,
-            "expiry": request.expiry,
+            "strike_price": matched_strike,
+            "expiry": matched_expiry,
             "source": source,
         })
         entry_rows.append({
             "user_id": db.info.get("user_id"),
             "snapshot_id": snapshot_id,
             "instrument_identifier": identifier,
-            "is_atm": strike == atm_strike,
+            "is_atm": offset == 0,
         })
 
     try:
@@ -112,13 +122,18 @@ def build_simulated_master(
         db.rollback()
         raise
 
-    entries = list(db.scalars(
+    raw_entries = list(db.scalars(
         select(OptionMasterEntryRecord)
         .where(OptionMasterEntryRecord.snapshot_id == snapshot_id)
         .order_by(OptionMasterEntryRecord.instrument_identifier)
     ))
-    contracts = [db.get(OptionContractRecord, entry.instrument_identifier) for entry in entries]
-    contracts = [contract for contract in contracts if contract is not None]
+    entries: list[OptionMasterEntryRecord] = []
+    contracts: list[OptionContractRecord] = []
+    for entry in raw_entries:
+        contract = db.get(OptionContractRecord, entry.instrument_identifier)
+        if contract is not None:
+            entries.append(entry)
+            contracts.append(contract)
     return snapshot_id, contracts, snapshot, entries
 
 
@@ -144,18 +159,37 @@ def get_selected_contract(
     OptionMasterSnapshotRecord,
 ] | None:
     session_date = session_date or current_session_date()
-    selected = _selected_for_session(db, session_date)
-    if selected is None:
-        return None
-    entry = db.get(
-        OptionMasterEntryRecord,
-        (selected.snapshot_id, selected.instrument_identifier),
+    user_id = db.info.get("user_id")
+    user_filter = (
+        SelectedInstrumentRecord.user_id == user_id
+        if user_id
+        else SelectedInstrumentRecord.user_id.is_(None)
     )
-    contract = db.get(OptionContractRecord, selected.instrument_identifier)
-    snapshot = db.get(OptionMasterSnapshotRecord, selected.snapshot_id)
-    if entry is None or contract is None or snapshot is None:
+    row = db.execute(
+        select(
+            SelectedInstrumentRecord,
+            OptionMasterEntryRecord,
+            OptionContractRecord,
+            OptionMasterSnapshotRecord,
+        )
+        .join(
+            OptionMasterEntryRecord,
+            (OptionMasterEntryRecord.snapshot_id == SelectedInstrumentRecord.snapshot_id)
+            & (OptionMasterEntryRecord.instrument_identifier == SelectedInstrumentRecord.instrument_identifier),
+        )
+        .join(
+            OptionContractRecord,
+            OptionContractRecord.instrument_identifier == SelectedInstrumentRecord.instrument_identifier,
+        )
+        .join(
+            OptionMasterSnapshotRecord,
+            OptionMasterSnapshotRecord.snapshot_id == SelectedInstrumentRecord.snapshot_id,
+        )
+        .where(SelectedInstrumentRecord.session_date == session_date, user_filter)
+    ).first()
+    if row is None:
         return None
-    return selected, entry, contract, snapshot
+    return row[0], row[1], row[2], row[3]
 
 
 def select_contract(
@@ -203,6 +237,119 @@ def select_contract(
                  details={"snapshot_id": snapshot_id, "session_date": str(session_date)})
     db.commit()
     db.refresh(selected)
+    return selected, entry, contract, snapshot
+
+
+def select_contract_quick(
+    db: Session,
+    request: SimulatedMasterRequest,
+    session_date: date | None = None,
+) -> tuple[
+    SelectedInstrumentRecord,
+    OptionMasterEntryRecord,
+    OptionContractRecord,
+    OptionMasterSnapshotRecord,
+]:
+    """Single-round-trip contract selection used by Overview controls (Expiry/Index/Strike/Lot)."""
+    today = current_session_date()
+    session_date = session_date or today
+    if request.expiry < today:
+        raise ContractSelectionError("expiry must not be in the past")
+
+    selected = _selected_for_session(db, session_date)
+    if selected and selected.algo_locked:
+        raise ContractLockedError("selected contract is locked while the algorithm is running")
+
+    atm_strike = (request.reference_spot / request.strike_step).quantize(
+        Decimal("1"), rounding=ROUND_HALF_UP
+    ) * request.strike_step
+    opt_type = request.option_type if getattr(request, "option_type", None) in ("CE", "PE") else "CE"
+
+    matched_strike = atm_strike
+    matched_expiry = request.expiry
+    if request.expiry.year > 2050:
+        identifier = f"SIM:NIFTY:{request.expiry:%Y%m%d}:{format(atm_strike.normalize(), 'f')}:{opt_type}"
+        source = "simulated"
+    else:
+        from app.options.live_market_service import live_option_service
+        real_inst = live_option_service.find_nearest_contract(
+            float(atm_strike), request.expiry.strftime("%Y-%m-%d"), opt_type
+        )
+        if real_inst:
+            identifier = real_inst["symbol"]
+            matched_strike = Decimal(str(real_inst["strike"]))
+            matched_expiry = datetime.strptime(real_inst["expiry_date"], "%Y-%m-%d").date()
+            source = "angel_one"
+        else:
+            identifier = f"NIFTY{request.expiry:%d%b%y}{int(atm_strike)}{opt_type}".upper()
+            source = "angel_one"
+
+    snapshot_id = uuid4().hex
+    snapshot = OptionMasterSnapshotRecord(
+        snapshot_id=snapshot_id,
+        reference_spot=request.reference_spot,
+        strike_step=request.strike_step,
+        lot_size=request.lot_size,
+        expiry=request.expiry,
+    )
+    db.add(snapshot)
+    db.flush()
+
+    _insert_do_nothing(
+        db,
+        OptionContractRecord,
+        [{
+            "instrument_identifier": identifier,
+            "underlying": "NIFTY",
+            "segment": "OPTIONS",
+            "option_type": opt_type,
+            "strike_price": matched_strike,
+            "expiry": matched_expiry,
+            "source": source,
+        }],
+        ["instrument_identifier"],
+    )
+    entry = OptionMasterEntryRecord(
+        user_id=db.info.get("user_id"),
+        snapshot_id=snapshot_id,
+        instrument_identifier=identifier,
+        is_atm=True,
+    )
+    db.add(entry)
+
+    now_market = datetime.now(MARKET_TZ)
+    if selected is None:
+        selected = SelectedInstrumentRecord(
+            session_date=session_date,
+            snapshot_id=snapshot_id,
+            instrument_identifier=identifier,
+            selected_at=now_market,
+        )
+        db.add(selected)
+    else:
+        selected.snapshot_id = snapshot_id
+        selected.instrument_identifier = identifier
+        selected.selected_at = now_market
+        selected.unlocked_at = None
+
+    record_event(
+        db,
+        category="options",
+        event="contract_selected",
+        message="User selected the active NIFTY options contract",
+        instrument_identifier=identifier,
+        details={"snapshot_id": snapshot_id, "session_date": str(session_date)},
+    )
+    db.commit()
+    contract = OptionContractRecord(
+        instrument_identifier=identifier,
+        underlying="NIFTY",
+        segment="OPTIONS",
+        option_type=opt_type,
+        strike_price=matched_strike,
+        expiry=matched_expiry,
+        source=source,
+    )
     return selected, entry, contract, snapshot
 
 

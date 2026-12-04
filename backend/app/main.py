@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse
 from fastapi import Depends
 from sqlalchemy import text
 
-from app.api.routes import router
+from app.api.routes import dashboard_router, router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.db import engine
@@ -49,6 +49,25 @@ async def lifespan(_: FastAPI):
         import app.daily_scanner.models  # register scanner models
         Base.metadata.create_all(bind=engine)
         logger.info("Database connectivity and schema verified")
+        # Pre-warm additional pooled DB connections in background so initial requests avoid cold TLS handshakes
+        if engine.dialect.name != "sqlite":
+            import threading
+
+            def _warm_pool() -> None:
+                conns = []
+                try:
+                    for _ in range(3):
+                        conns.append(engine.connect())
+                except Exception:
+                    pass
+                finally:
+                    for c in conns:
+                        try:
+                            c.close()
+                        except Exception:
+                            pass
+
+            threading.Thread(target=_warm_pool, daemon=True).start()
         try:
             from app.market_data.routes import start_angel_one_feed_from_broker
             start_angel_one_feed_from_broker()
@@ -89,7 +108,7 @@ async def enforce_cookie_csrf(request: Request, call_next):
 app.include_router(router)
 app.include_router(auth_router)
 app.include_router(market_data_ws_router)
-for protected_router in (market_data_router, strategy_router, options_router, risk_router, paper_router, portfolio_router, system_router, broker_router, legacy_motilal_router, daily_scanner_router):
+for protected_router in (dashboard_router, market_data_router, strategy_router, options_router, risk_router, paper_router, portfolio_router, system_router, broker_router, legacy_motilal_router, daily_scanner_router):
     app.include_router(protected_router, dependencies=[Depends(require_authenticated_user)])
 
 

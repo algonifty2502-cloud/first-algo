@@ -102,6 +102,7 @@ class CandleData:
 
 @dataclass
 class ThreeCandleSetup:
+    user_id: Optional[str] = None
     setup_id: str = field(default_factory=lambda: str(uuid4()))
     instrument_id: str = "NIFTY"
     timeframe_minutes: int = 5
@@ -184,8 +185,8 @@ class ThreeCandleStrategyEngine:
         if not s.data_feed_valid:
             return s
 
-        # Guard: Existing position already open -> block new setup
-        if s.has_active_position and s.state in (ThreeCandleState.IDLE, ThreeCandleState.FIRST_RED_CANDLE_DETECTED):
+        # Guard: Existing position already open -> block starting any new setup
+        if s.has_active_position:
             return s
 
         # State: IDLE or previous setup ended -> Look for Candle 1
@@ -207,7 +208,12 @@ class ThreeCandleStrategyEngine:
 
             # Check if this completed candle is indeed Candle 2
             expected_time = s.c1.timestamp + timedelta(minutes=5)
-            if candle.timestamp != expected_time and candle.timestamp <= s.c1.timestamp:
+            if candle.timestamp < expected_time:
+                return s
+            if candle.timestamp > expected_time:
+                self._invalidate("Candle 2 skipped consecutive 5-minute bar.")
+                if candle.is_red:
+                    self._start_new_setup(candle)
                 return s
 
             # Rule 6.4: Check if high was breached (even if tick was missed)
@@ -244,14 +250,15 @@ class ThreeCandleStrategyEngine:
 
         # State: WAITING_FOR_THIRD_CANDLE_BREAKOUT -> Candle 3 completed
         if s.state == ThreeCandleState.WAITING_FOR_THIRD_CANDLE_BREAKOUT:
-            # If Candle 3 completed its full 5m duration without intrabar breakout
-            if candle.timestamp >= s.c3_timestamp:
-                # If high was not strictly greater than C2_HIGH, setup expires
-                if candle.high <= s.entry_trigger_level:
+            if s.c3_timestamp is not None and s.entry_trigger_level is not None and candle.timestamp >= s.c3_timestamp:
+                if candle.timestamp > s.c3_timestamp or candle.high <= s.entry_trigger_level:
                     self._expire("The next 5-minute breakout candle expired without breaking C2_HIGH.")
-                    # Check if this expiring candle itself can be a new Candle 1
                     if candle.is_red:
                         self._start_new_setup(candle)
+                elif not s.c3_breakout_triggered and not s.has_active_position:
+                    s.c3_breakout_triggered = True
+                    s.state = ThreeCandleState.ENTRY_TRIGGERED
+                    s.status_message = STATUS_MESSAGES[ThreeCandleState.ENTRY_TRIGGERED]
                 return s
 
         return s
@@ -296,6 +303,9 @@ class ThreeCandleStrategyEngine:
         # Tick processing during CANDLE 3 formation (BREAKOUT ENTRY)
         # -------------------------------------------------------------
         elif s.state == ThreeCandleState.WAITING_FOR_THIRD_CANDLE_BREAKOUT:
+            if s.c3_timestamp is not None and timestamp >= s.c3_timestamp + timedelta(minutes=5):
+                self._expire("The 5-minute breakout window expired without breaking C2_HIGH.")
+                return s
             if s.entry_trigger_level is not None:
                 # Rule: Strictly crosses above C2_HIGH
                 if price > s.entry_trigger_level:
@@ -349,6 +359,7 @@ class ThreeCandleStrategyEngine:
 
     def _start_new_setup(self, c1_candle: CandleData) -> None:
         self.setup = ThreeCandleSetup(
+            user_id=self.setup.user_id,
             instrument_id=self.instrument_id,
             state=ThreeCandleState.WAITING_FOR_SECOND_CANDLE,
             status_message=STATUS_MESSAGES[ThreeCandleState.FIRST_RED_CANDLE_DETECTED],
@@ -356,6 +367,9 @@ class ThreeCandleStrategyEngine:
             selected_contract_id=self.setup.selected_contract_id,
             has_active_position=self.setup.has_active_position,
             data_feed_valid=self.setup.data_feed_valid,
+            last_tick_price=self.setup.last_tick_price,
+            last_tick_time=self.setup.last_tick_time,
+            option_live_premium=self.setup.option_live_premium,
         )
         logger.info("Candle 1 detected (Red): High=%s, Low=%s, Open=%s, Close=%s",
                     c1_candle.high, c1_candle.low, c1_candle.open, c1_candle.close)

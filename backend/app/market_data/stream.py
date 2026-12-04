@@ -11,8 +11,10 @@ class CandleStream:
     def __init__(self) -> None:
         self._subscribers: dict[str, set[WebSocket]] = defaultdict(set)
         self._lock = asyncio.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     async def subscribe(self, instrument_id: str, websocket: WebSocket) -> None:
+        self._loop = asyncio.get_running_loop()
         async with self._lock:
             self._subscribers[instrument_id].add(websocket)
 

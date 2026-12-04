@@ -186,7 +186,7 @@ class AngelOneFeed:
         Starts a realistic real-time simulation thread for paper trading mode.
         Emits live ticks for NIFTY and the active option contract every 2s.
         """
-        if self._running and self.connected:
+        if self._running:
             return True
         self._running = True
         self.connected = True
@@ -268,7 +268,14 @@ class AngelOneFeed:
         self._running = False
         self.connected = False
         if self._loop and not self._loop.is_closed():
-            self._loop.call_soon_threadsafe(self._loop.stop)
+            def _cancel_loop_tasks() -> None:
+                for task in asyncio.all_tasks(self._loop):
+                    task.cancel()
+
+            try:
+                self._loop.call_soon_threadsafe(_cancel_loop_tasks)
+            except Exception:
+                pass
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5)
         logger.info("AngelOneFeed: stopped")
@@ -294,8 +301,11 @@ class AngelOneFeed:
         asyncio.set_event_loop(self._loop)
         try:
             self._loop.run_until_complete(self._connect_loop())
+        except asyncio.CancelledError:
+            pass
         except Exception:
-            logger.exception("AngelOneFeed: event loop crashed")
+            if self._running:
+                logger.exception("AngelOneFeed: event loop crashed")
         finally:
             self._loop.close()
             self.connected = False
@@ -445,7 +455,9 @@ class AngelOneFeed:
         # LTP is in paise (multiply by 0.01 to get rupees) OR already in rupees
         raw_ltp = data.get("last_traded_price", data.get("ltp", data.get("lp", 0)))
         raw_dec = Decimal(str(raw_ltp or 0))
-        if raw_dec > Decimal("100000") and token == "26000":
+        if data.get("_in_paise"):
+            ltp_rupees = raw_dec / Decimal("100")
+        elif raw_dec > Decimal("100000") and token == "26000":
             ltp_rupees = raw_dec / Decimal("100")
         elif raw_dec > Decimal("5000") and token != "26000":
             ltp_rupees = raw_dec / Decimal("100")
@@ -462,14 +474,16 @@ class AngelOneFeed:
         best_bid = Decimal(str(raw_bid)) / Decimal("100") if raw_bid else None
         best_ask = Decimal(str(raw_ask)) / Decimal("100") if raw_ask else None
 
-        # Timestamp
+        # Timestamp (always normalize to UTC-aware)
         raw_ts = data.get("exchange_timestamp", data.get("ft", None))
         if raw_ts:
             try:
                 if isinstance(raw_ts, (int, float)):
                     ex_ts = datetime.fromtimestamp(raw_ts / 1000.0, tz=timezone.utc)
                 else:
-                    ex_ts = datetime.fromisoformat(str(raw_ts))
+                    ex_ts = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                    if ex_ts.tzinfo is None:
+                        ex_ts = ex_ts.replace(tzinfo=timezone.utc)
             except Exception:
                 ex_ts = datetime.now(timezone.utc)
         else:
@@ -549,6 +563,7 @@ class AngelOneFeed:
                 "exchange_type": exchange_type,
                 "last_traded_price": ltp_paise,
                 "exchange_timestamp": ex_ts_ms,
+                "_in_paise": True,
             }
         except Exception:
             logger.debug("AngelOneFeed: failed to parse binary tick (len=%d)", len(raw))

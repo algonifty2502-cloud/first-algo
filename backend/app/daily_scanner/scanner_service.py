@@ -38,31 +38,22 @@ class DailyScannerService:
 
     def __init__(self, user_id: str | None = None) -> None:
         self.user_id = user_id
-        # In-memory registry of active stock engines for real-time tick evaluation
-        self._active_engines: Dict[str, DailyThreeCandleEngine] = {}
+        # In-memory registry of active stock engines keyed by (user_id, symbol)
+        self._active_engines: Dict[Tuple[str, str], DailyThreeCandleEngine] = {}
 
     def _uid(self, db: Session) -> Optional[str]:
-        if self.user_id:
-            return self.user_id
-        uid = db.info.get("user_id")
-        if not uid:
-            from app.auth.models import UserRecord
-            u = db.query(UserRecord).filter(UserRecord.client_id == "VBB2502").first()
-            if u:
-                uid = u.id
-        if uid:
-            self.user_id = uid
-        return uid
+        return db.info.get("user_id") or self.user_id
 
     def get_or_create_engine(self, symbol: str, instrument_token: str, db: Optional[Session] = None) -> DailyThreeCandleEngine:
-        uid = self._uid(db) if db else self.user_id
-        if symbol not in self._active_engines:
-            self._active_engines[symbol] = DailyThreeCandleEngine(
+        uid = self._uid(db) if db is not None else self.user_id
+        key = (uid or "", symbol)
+        if key not in self._active_engines:
+            self._active_engines[key] = DailyThreeCandleEngine(
                 symbol=symbol,
                 instrument_token=instrument_token,
                 user_id=uid,
             )
-        return self._active_engines[symbol]
+        return self._active_engines[key]
 
     def record_daily_candle(
         self,
@@ -194,7 +185,7 @@ class DailyScannerService:
                     scanned += 1
                     continue
 
-                engine = self.get_or_create_engine(inst.symbol, inst.instrument_token)
+                engine = self.get_or_create_engine(inst.symbol, inst.instrument_token, db=db)
                 engine.reset()
 
                 # Process completed candles
@@ -601,24 +592,23 @@ class DailyScannerService:
             setup.fingerprint = engine.fingerprint
             setup.state = engine.state.value
             setup.status_message = engine.status_message
-            if engine.d1:
-                setup.d1_date = engine.d1.candle_date
-                setup.d1_open = engine.d1.open
-                setup.d1_high = engine.d1.high
-                setup.d1_low = engine.d1.low
-                setup.d1_close = engine.d1.close
-                setup.d1_volume = engine.d1.volume
-            if engine.d2:
-                setup.d2_date = engine.d2.candle_date
-                setup.d2_open = engine.d2.open
-                setup.d2_high = engine.d2.high
-                setup.d2_low = engine.d2.low
-                setup.d2_close = engine.d2.close
-                setup.d2_volume = engine.d2.volume
+            setup.d1_date = engine.d1.candle_date if engine.d1 else None
+            setup.d1_open = engine.d1.open if engine.d1 else None
+            setup.d1_high = engine.d1.high if engine.d1 else None
+            setup.d1_low = engine.d1.low if engine.d1 else None
+            setup.d1_close = engine.d1.close if engine.d1 else None
+            setup.d1_volume = engine.d1.volume if engine.d1 else None
+            setup.d2_date = engine.d2.candle_date if engine.d2 else None
+            setup.d2_open = engine.d2.open if engine.d2 else None
+            setup.d2_high = engine.d2.high if engine.d2 else None
+            setup.d2_low = engine.d2.low if engine.d2 else None
+            setup.d2_close = engine.d2.close if engine.d2 else None
+            setup.d2_volume = engine.d2.volume if engine.d2 else None
             setup.d2_low_broken = engine.d2_low_broken
             setup.d2_high_breached = engine.d2_high_breached
             setup.entry_trigger_level = engine.entry_trigger_level
             setup.stop_loss_level = engine.stop_loss_level
+            setup.d3_date = engine.d3_date
             setup.d3_breakout_triggered = engine.d3_breakout_triggered
             setup.last_verified_at = now
 
@@ -665,24 +655,23 @@ class DailyScannerService:
             setup.fingerprint = engine.fingerprint
             setup.state = engine.state.value
             setup.status_message = engine.status_message
-            if engine.d1:
-                setup.d1_date = engine.d1.candle_date
-                setup.d1_open = engine.d1.open
-                setup.d1_high = engine.d1.high
-                setup.d1_low = engine.d1.low
-                setup.d1_close = engine.d1.close
-                setup.d1_volume = engine.d1.volume
-            if engine.d2:
-                setup.d2_date = engine.d2.candle_date
-                setup.d2_open = engine.d2.open
-                setup.d2_high = engine.d2.high
-                setup.d2_low = engine.d2.low
-                setup.d2_close = engine.d2.close
-                setup.d2_volume = engine.d2.volume
+            setup.d1_date = engine.d1.candle_date if engine.d1 else None
+            setup.d1_open = engine.d1.open if engine.d1 else None
+            setup.d1_high = engine.d1.high if engine.d1 else None
+            setup.d1_low = engine.d1.low if engine.d1 else None
+            setup.d1_close = engine.d1.close if engine.d1 else None
+            setup.d1_volume = engine.d1.volume if engine.d1 else None
+            setup.d2_date = engine.d2.candle_date if engine.d2 else None
+            setup.d2_open = engine.d2.open if engine.d2 else None
+            setup.d2_high = engine.d2.high if engine.d2 else None
+            setup.d2_low = engine.d2.low if engine.d2 else None
+            setup.d2_close = engine.d2.close if engine.d2 else None
+            setup.d2_volume = engine.d2.volume if engine.d2 else None
             setup.d2_low_broken = engine.d2_low_broken
             setup.d2_high_breached = engine.d2_high_breached
             setup.entry_trigger_level = engine.entry_trigger_level
             setup.stop_loss_level = engine.stop_loss_level
+            setup.d3_date = engine.d3_date
             setup.d3_breakout_triggered = engine.d3_breakout_triggered
             setup.last_verified_at = now
         db.commit()

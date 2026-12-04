@@ -208,6 +208,12 @@ def persist_candles(
     return inserted
 
 
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def get_candles(
     db: Session,
     instrument_id: str,
@@ -221,9 +227,9 @@ def get_candles(
         CandleRecord.timeframe_minutes == timeframe_minutes,
     )
     if start:
-        direct_statement = direct_statement.where(CandleRecord.timestamp >= start.astimezone(timezone.utc))
+        direct_statement = direct_statement.where(CandleRecord.timestamp >= _as_utc(start))
     if end:
-        direct_statement = direct_statement.where(CandleRecord.timestamp < end.astimezone(timezone.utc))
+        direct_statement = direct_statement.where(CandleRecord.timestamp < _as_utc(end))
     direct = list(db.scalars(direct_statement.order_by(CandleRecord.timestamp).limit(limit)))
     if direct or timeframe_minutes == 1:
         return direct
@@ -233,9 +239,9 @@ def get_candles(
         CandleRecord.timeframe_minutes == 1,
     )
     if start:
-        statement = statement.where(CandleRecord.timestamp >= start.astimezone(timezone.utc))
+        statement = statement.where(CandleRecord.timestamp >= _as_utc(start))
     if end:
-        statement = statement.where(CandleRecord.timestamp < end.astimezone(timezone.utc))
+        statement = statement.where(CandleRecord.timestamp < _as_utc(end))
     return list(db.scalars(statement.order_by(CandleRecord.timestamp).limit(limit)))
 
 

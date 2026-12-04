@@ -120,6 +120,8 @@ def compute_5m_bar_start(dt: datetime) -> datetime:
 def compute_candle_countdown(dt: Optional[datetime] = None) -> int:
     """Returns seconds remaining in the current 5-minute candle."""
     now_utc = dt or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
     bar_start = compute_5m_bar_start(now_utc)
     bar_end = bar_start + timedelta(minutes=BAR_TIMEFRAME_MINUTES)
     rem = int((bar_end - now_utc).total_seconds())
@@ -158,6 +160,8 @@ class LiveCandleAggregator:
         inst_id = instrument_override or self.get_instrument_id_for_token(tick.token)
         price = tick.last_traded_price
         ex_time = tick.exchange_timestamp or datetime.now(timezone.utc)
+        if ex_time.tzinfo is None:
+            ex_time = ex_time.replace(tzinfo=timezone.utc)
         bar_start = compute_5m_bar_start(ex_time)
 
         self._last_tick_time[inst_id] = tick.received_at
@@ -234,12 +238,14 @@ class LiveCandleAggregator:
                 "volume": finalized_candle.volume,
             }
 
-        # Dispatch async broadcast to WebSocket stream
+        # Dispatch async broadcast to WebSocket stream on FastAPI's main event loop
         try:
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
+            loop = getattr(candle_stream, "_loop", None)
+            if loop is None or not loop.is_running():
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
             if loop and loop.is_running():
                 asyncio.run_coroutine_threadsafe(
                     candle_stream.publish(inst_id, payload), loop
@@ -250,11 +256,20 @@ class LiveCandleAggregator:
         return payload
 
     def _persist_completed_candle(self, instrument_id: str, candle: Candle) -> None:
-        """Saves finalized 5-minute candle into database."""
+        """Saves finalized 5-minute candle into database for active users and shared history."""
         try:
+            from app.strategy.user_strategy_registry import get_active_user_strategy_engines
+
+            user_ids = list(get_active_user_strategy_engines().keys())
+            target_uids: list[Optional[str]] = user_ids if user_ids else [None]
             db = SessionLocal()
             try:
-                persist_candles(db, instrument_id, [candle], timeframe_minutes=5, source="simulated")
+                for uid in target_uids:
+                    if uid:
+                        db.info["user_id"] = uid
+                    else:
+                        db.info.pop("user_id", None)
+                    persist_candles(db, instrument_id, [candle], timeframe_minutes=5, source="angel_one")
                 logger.info(
                     "Aggregator: persisted completed 5m candle for %s at %s (O=%s, H=%s, L=%s, C=%s)",
                     instrument_id, candle.timestamp.isoformat(), candle.open, candle.high, candle.low, candle.close

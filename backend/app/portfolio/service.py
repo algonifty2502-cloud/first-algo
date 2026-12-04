@@ -162,13 +162,18 @@ def reset_virtual_capital(db: Session, starting_capital: Decimal = Decimal("1000
     else:
         record.total_capital = starting_capital
 
-    # 5. Reset strategy active state
+    # 5. Reset strategy active state for the authenticated user
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
     try:
         from app.strategy.three_candle_engine import three_candle_engine, ThreeCandleState
-        if three_candle_engine.setup.has_active_position:
-            three_candle_engine.setup.has_active_position = False
-            three_candle_engine.setup.state = ThreeCandleState.IDLE
-            three_candle_engine.setup.status_message = "Strategy reset due to virtual capital reset"
+        from app.strategy.user_strategy_registry import get_user_strategy_engine
+        from app.strategy.three_candle_service import persist_strategy_setup
+        user_engine = get_user_strategy_engine(user_id, db=db) if user_id else three_candle_engine
+        if user_engine.setup.has_active_position:
+            user_engine.setup.has_active_position = False
+            user_engine.setup.state = ThreeCandleState.IDLE
+            user_engine.setup.status_message = "Strategy reset due to virtual capital reset"
+            persist_strategy_setup(db, user_engine.setup)
     except Exception:
         pass
 
@@ -215,23 +220,43 @@ def portfolio_summary(db: Session) -> PortfolioSummary:
         if account.total_capital is not None else None
     )
 
-    total_gross = Decimal(db.scalar(select(func.coalesce(func.sum(PaperTradeRecord.gross_realized_pnl), 0))) or 0)
-    total_costs = Decimal(db.scalar(select(func.coalesce(func.sum(PaperTradeRecord.transaction_costs), 0))) or 0)
+    start = datetime.combine(datetime.now(MARKET_TZ).date(), time.min, tzinfo=MARKET_TZ).astimezone(timezone.utc)
+    trade_rows = db.execute(
+        select(
+            PaperTradeRecord.status,
+            PaperTradeRecord.gross_realized_pnl,
+            PaperTradeRecord.transaction_costs,
+            PaperTradeRecord.net_realized_pnl,
+            PaperTradeRecord.closed_at,
+        )
+    ).all()
+    total_gross = Decimal("0")
+    total_costs = Decimal("0")
+    wins = 0
+    losses = 0
+    break_even = 0
+    daily_realized = Decimal("0")
+    for tr_status, tr_gross, tr_costs, tr_net, tr_closed_at in trade_rows:
+        total_gross += Decimal(tr_gross or 0)
+        total_costs += Decimal(tr_costs or 0)
+        if tr_status == "CLOSED":
+            net_val = Decimal(tr_net or 0)
+            if net_val > 0:
+                wins += 1
+            elif net_val < 0:
+                losses += 1
+            else:
+                break_even += 1
+            if tr_closed_at is not None:
+                closed_utc = tr_closed_at if tr_closed_at.tzinfo else tr_closed_at.replace(tzinfo=timezone.utc)
+                if closed_utc >= start:
+                    daily_realized += net_val
     total_net = total_gross - total_costs
-    closed_trades = list(db.scalars(select(PaperTradeRecord).where(PaperTradeRecord.status == "CLOSED")))
-    wins = sum(trade.net_realized_pnl > 0 for trade in closed_trades)
-    losses = sum(trade.net_realized_pnl < 0 for trade in closed_trades)
-    break_even = sum(trade.net_realized_pnl == 0 for trade in closed_trades)
     decided = wins + losses
     win_rate = (
         (Decimal(wins) * 100 / Decimal(decided)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         if decided else None
     )
-
-    start = datetime.combine(datetime.now(MARKET_TZ).date(), time.min, tzinfo=MARKET_TZ).astimezone(timezone.utc)
-    daily_realized = Decimal(db.scalar(select(func.coalesce(func.sum(PaperTradeRecord.net_realized_pnl), 0)).where(
-        PaperTradeRecord.opened_at >= start
-    )) or 0)
     mark_price = None
     mark_at = None
     unrealized = None

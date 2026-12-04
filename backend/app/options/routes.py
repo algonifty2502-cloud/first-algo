@@ -22,6 +22,7 @@ from app.options.service import (
     get_selected_contract,
     list_contracts,
     select_contract,
+    select_contract_quick,
 )
 
 router = APIRouter(prefix="/api/v1/options", tags=["options"])
@@ -65,6 +66,27 @@ def choose_session_contract(
         session, entry, contract, snapshot = select_contract(
             db, request.snapshot_id, request.instrument_identifier
         )
+    except ContractLockedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ContractSelectionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return ContractSession(
+        session_date=session.session_date,
+        snapshot_id=session.snapshot_id,
+        contract=contract_to_schema(entry, contract, snapshot),
+        algo_locked=session.algo_locked,
+        selected_at=session.selected_at,
+        locked_at=session.locked_at,
+    )
+
+
+@router.post("/session/select-quick", response_model=ContractSession)
+def quick_select_session_contract(
+    request: SimulatedMasterRequest,
+    db: Session = Depends(get_db),
+) -> ContractSession:
+    try:
+        session, entry, contract, snapshot = select_contract_quick(db, request)
     except ContractLockedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ContractSelectionError as exc:

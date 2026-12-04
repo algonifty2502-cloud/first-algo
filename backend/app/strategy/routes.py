@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Annotated, Optional
 
@@ -80,7 +80,9 @@ def process_live_tick(body: TickInput, db: Session = Depends(get_db)) -> dict:
     """Process a live intrabar tick against the authenticated user's 3-candle state machine."""
     user_id = db.info.get("user_id")
     engine = get_user_strategy_engine(user_id, db)
-    ts = body.timestamp or datetime.now()
+    ts = body.timestamp or datetime.now(timezone.utc)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
     setup = engine.process_tick(body.price, ts, is_option_tick=body.is_option_tick)
     persist_strategy_setup(db, setup)
     return engine.get_dashboard_summary()
@@ -91,12 +93,13 @@ def process_completed_candle(body: CandleInput, db: Session = Depends(get_db)) -
     """Process a completed 5-minute candle against the authenticated user's 3-candle state machine."""
     user_id = db.info.get("user_id")
     engine = get_user_strategy_engine(user_id, db)
+    ts = body.timestamp if body.timestamp.tzinfo is not None else body.timestamp.replace(tzinfo=timezone.utc)
     c = CandleData(
         open=body.open,
         high=body.high,
         low=body.low,
         close=body.close,
-        timestamp=body.timestamp,
+        timestamp=ts,
         volume=body.volume,
     )
     setup = engine.process_candle(c)
@@ -107,10 +110,31 @@ def process_completed_candle(body: CandleInput, db: Session = Depends(get_db)) -
 @router.post("/three-candle/reset")
 def reset_strategy_engine(db: Session = Depends(get_db)) -> dict:
     """Reset the authenticated user's 3-candle strategy state to IDLE."""
+    from sqlalchemy import select
+    from app.execution.models import PaperPositionRecord
+    from app.strategy.models import StrategySetupRecord
+
     user_id = db.info.get("user_id")
     engine = get_user_strategy_engine(user_id, db)
+    # Mark previous unclosed non-terminal setup rows as INVALIDATED so stale setups do not re-hydrate
+    if engine.setup.setup_id and engine.setup.state not in (
+        ThreeCandleState.IDLE,
+        ThreeCandleState.POSITION_CLOSED,
+        ThreeCandleState.INVALIDATED,
+        ThreeCandleState.EXPIRED,
+    ):
+        old_rec = db.scalar(select(StrategySetupRecord).where(StrategySetupRecord.setup_id == engine.setup.setup_id))
+        if old_rec is not None:
+            old_rec.state = ThreeCandleState.INVALIDATED.value
+            old_rec.invalidation_reason = "Reset by user"
+            db.commit()
+
+    has_open_pos = bool(
+        db.scalar(select(PaperPositionRecord.id).where(PaperPositionRecord.status == "OPEN").limit(1))
+    )
     engine.setup = ThreeCandleSetup(instrument_id="NIFTY")
     engine.setup.user_id = user_id
+    engine.setup.has_active_position = has_open_pos
     persist_strategy_setup(db, engine.setup)
     return {"message": "3-candle strategy engine reset to IDLE", "summary": engine.get_dashboard_summary()}
 
@@ -207,7 +231,7 @@ def automation_status(db: Session = Depends(get_db)) -> dict:
         if broker_connected and not getattr(angel_one_feed, "_running", False):
             from app.market_data.routes import start_angel_one_feed_from_broker
             try:
-                start_angel_one_feed_from_broker()
+                start_angel_one_feed_from_broker(user_id=user_id, adapter=ao_adapter)
                 live_connected = bool(getattr(angel_one_feed, "connected", False))
             except Exception:
                 pass
@@ -283,7 +307,7 @@ def start_automation(db: Session = Depends(get_db)) -> dict:
     engine = get_user_strategy_engine(user_id, db if hasattr(db, "info") else None)
 
     if not angel_one_feed.connected:
-        res = start_angel_one_feed_from_broker()
+        res = start_angel_one_feed_from_broker(user_id=user_id)
         if not res.get("success") and not res.get("already_running"):
             err_msg = res.get("error")
             detail_msg = f"LIVE DATA NOT CONNECTED. {err_msg}" if err_msg else "LIVE DATA NOT CONNECTED. Connect Angel One broker before starting automation."

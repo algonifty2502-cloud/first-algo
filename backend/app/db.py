@@ -1,5 +1,5 @@
-from sqlalchemy import create_engine
-from sqlalchemy import event
+import time
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker, with_loader_criteria
 from fastapi import Request
 from sqlalchemy import ForeignKey, String
@@ -22,13 +22,35 @@ class TenantScopedMixin:
 
 engine = create_engine(
     get_settings().database_url,
-    pool_size=10,
-    max_overflow=10,
+    pool_size=15,
+    max_overflow=15,
     pool_timeout=15,
-    pool_recycle=60,
-    pool_pre_ping=True,
+    pool_recycle=180,
+    pool_pre_ping=False,
 )
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+
+@event.listens_for(engine, "checkout")
+def _ping_stale_connection(dbapi_connection, connection_record, _connection_proxy) -> None:
+    if engine.dialect.name == "sqlite":
+        return
+    last_used = connection_record.info.get("last_used")
+    if last_used is not None and (time.monotonic() - last_used) < 45.0:
+        return
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("SELECT 1")
+    except Exception:
+        raise
+    finally:
+        cursor.close()
+    connection_record.info["last_used"] = time.monotonic()
+
+
+@event.listens_for(engine, "checkin")
+def _mark_connection_used(_dbapi_connection, connection_record) -> None:
+    connection_record.info["last_used"] = time.monotonic()
 
 
 @event.listens_for(Session, "do_orm_execute")

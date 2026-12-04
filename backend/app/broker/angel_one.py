@@ -40,7 +40,8 @@ def compute_totp(secret: str) -> str:
     if cleaned.isdigit() and len(cleaned) == 6:
         return cleaned
     try:
-        key = base64.b32decode(cleaned)
+        padded = cleaned + "=" * (-len(cleaned) % 8)
+        key = base64.b32decode(padded, casefold=True)
         counter = int(time.time() // 30)
         msg = struct.pack(">Q", counter)
         digest = hmac.new(key, msg, hashlib.sha1).digest()
@@ -64,6 +65,7 @@ class AngelOneAdapter(BrokerAdapter):
 
     def __init__(self, sandbox: bool = True) -> None:
         self._sandbox = sandbox
+        self._live_authenticated = False
         self._connected = False
         self._jwt_token: Optional[str] = None
         self._refresh_token: Optional[str] = None
@@ -91,12 +93,16 @@ class AngelOneAdapter(BrokerAdapter):
 
     def authenticate(self, credentials: dict[str, Any] | None = None) -> BrokerAuthResult:
         settings = get_settings()
-        creds = credentials or {}
-
-        api_key = str(creds.get("api_key") or settings.angel_one_api_key or "").strip()
-        client_code = str(creds.get("client_code") or settings.angel_one_client_code or "").strip().upper()
-        password = str(creds.get("password") or settings.angel_one_pin or "").strip()
-        totp_raw = str(creds.get("totp") or settings.angel_one_totp_key or "").strip()
+        if credentials is None:
+            api_key = str(settings.angel_one_api_key or "").strip()
+            client_code = str(settings.angel_one_client_code or "").strip().upper()
+            password = str(settings.angel_one_pin or "").strip()
+            totp_raw = str(settings.angel_one_totp_key or "").strip()
+        else:
+            api_key = str(credentials.get("api_key") or "").strip()
+            client_code = str(credentials.get("client_code") or "").strip().upper()
+            password = str(credentials.get("password") or "").strip()
+            totp_raw = str(credentials.get("totp") or "").strip()
 
         if not api_key or not client_code:
             return BrokerAuthResult(
@@ -139,21 +145,26 @@ class AngelOneAdapter(BrokerAdapter):
                         self._feed_token = tokens.get("feedToken")
                         self._token_expiry = datetime.now(timezone.utc) + timedelta(hours=24)
                         self._connected = True
-                        self._sandbox = False
+                        self._live_authenticated = True
                         masked = f"{client_code[:2]}***{client_code[-2:]}" if len(client_code) > 4 else client_code
                         logger.info("Angel One SmartAPI authenticated successfully for %s", masked)
-                        # Attempt to populate profile
-                        try:
-                            prof = self.fetch_profile()
-                            if prof.get("data") and prof["data"].get("name"):
-                                self._client_name = prof["data"]["name"]
-                        except Exception:
-                            pass
+                        # Populate client profile in background so connect returns immediately
+                        import threading
+
+                        def _bg_fetch_profile() -> None:
+                            try:
+                                prof = self.fetch_profile()
+                                if prof.get("data") and prof["data"].get("name"):
+                                    self._client_name = prof["data"]["name"]
+                            except Exception:
+                                pass
+
+                        threading.Thread(target=_bg_fetch_profile, daemon=True).start()
 
                         # Auto-start live WebSocket feed on successful authentication
                         try:
                             from app.market_data.routes import start_angel_one_feed_from_broker
-                            feed_res = start_angel_one_feed_from_broker()
+                            feed_res = start_angel_one_feed_from_broker(adapter=self)
                             logger.info("Angel One feed auto-start result: %s", feed_res)
                         except Exception as feed_err:
                             logger.warning("Could not auto-start feed on broker connect: %s", feed_err)
@@ -321,6 +332,7 @@ class AngelOneAdapter(BrokerAdapter):
 
     def disconnect(self) -> bool:
         self._connected = False
+        self._live_authenticated = False
         self._jwt_token = None
         self._refresh_token = None
         self._feed_token = None
@@ -439,6 +451,8 @@ class AngelOneAdapter(BrokerAdapter):
         return response
 
     def modify_order(self, order_id: str, updates: BrokerOrderModifyRequest) -> BrokerOrderResponse:
+        if not self._connected:
+            raise PermissionError("Angel One adapter is not authenticated")
         order = self._orders.get(order_id)
         if not order:
             raise KeyError(f"Order {order_id} not found in Angel One order book")
@@ -448,6 +462,8 @@ class AngelOneAdapter(BrokerAdapter):
         return order
 
     def cancel_order(self, order_id: str) -> BrokerOrderResponse:
+        if not self._connected:
+            raise PermissionError("Angel One adapter is not authenticated")
         order = self._orders.get(order_id)
         if not order:
             raise KeyError(f"Order {order_id} not found in Angel One order book")
@@ -456,6 +472,8 @@ class AngelOneAdapter(BrokerAdapter):
         return order
 
     def get_order_status(self, order_id: str) -> BrokerOrderResponse:
+        if not self._connected:
+            raise PermissionError("Angel One adapter is not authenticated")
         order = self._orders.get(order_id)
         if not order:
             raise KeyError(f"Order {order_id} not found in Angel One order book")
@@ -484,5 +502,5 @@ class AngelOneAdapter(BrokerAdapter):
             positions_count=len(self._positions),
             orders_count=len(self._orders),
             blockers=[] if self._connected else ["Angel One SmartAPI credentials (api_key, client_code, totp) not authenticated."],
-            message="CONNECTED (LIVE AUTHENTICATED)" if self._connected and not self._sandbox else "CONNECTED (PAPER READY)" if self._connected else "NOT CONNECTED · LIVE TRADING DISABLED",
+            message="CONNECTED (LIVE FEED AUTHENTICATED)" if self._connected and self._live_authenticated else "CONNECTED (PAPER READY)" if self._connected else "NOT CONNECTED · LIVE TRADING DISABLED",
         )

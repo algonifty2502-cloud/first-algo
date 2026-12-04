@@ -148,22 +148,18 @@ class MultiBrokerRegistry:
         if not status.connected:
             raise PermissionError(f"Selected execution broker {active_adapter.display_name} is not connected.")
 
-        # Single Open Position Check
+        # Single Open Position Check across all connected broker adapters
         if order.side.value == "BUY":
-            positions = active_adapter.get_positions()
-            open_positions = [p for p in positions if p.quantity > 0]
-            if open_positions:
-                raise ValueError(
-                    f"One-open-position rule violated: Already hold open position in {open_positions[0].trading_symbol}."
-                )
+            for b_adapter in self._adapters.values():
+                if not b_adapter.get_status().connected:
+                    continue
+                open_positions = [p for p in b_adapter.get_positions() if p.quantity > 0]
+                if open_positions:
+                    raise ValueError(
+                        f"One-open-position rule violated: Already hold open position in {open_positions[0].trading_symbol}."
+                    )
 
         is_live = self._execution_mode == ExecutionMode.LIVE and self._live_trading_enabled
-        if is_live and order.side.value == "BUY":
-            # Continuous live readiness check before new entries
-            if not status.connected:
-                raise PermissionError("Live order submission blocked: Active broker session disconnected.")
-            if not self._live_trading_enabled:
-                raise PermissionError("Live order submission blocked: Live trading gate is not armed.")
 
         logger.info(
             "Routing %s %d %s to %s (Mode: %s)",
