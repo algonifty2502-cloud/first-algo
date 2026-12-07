@@ -95,10 +95,21 @@ app.add_middleware(
 )
 
 
+CSRF_EXEMPT_PATHS = {
+    "/api/v1/auth/login",
+    "/api/v1/auth/signup",
+    "/api/v1/auth/forgot-password",
+    "/api/v1/auth/reset-password",
+    "/api/v1/auth/verify-email",
+}
+
+
 @app.middleware("http")
 async def enforce_cookie_csrf(request: Request, call_next):
-    if request.method not in {"GET", "HEAD", "OPTIONS"} and (
-        request.cookies.get("nifty_access") or request.cookies.get("nifty_refresh")
+    if (
+        request.method not in {"GET", "HEAD", "OPTIONS"}
+        and request.url.path not in CSRF_EXEMPT_PATHS
+        and (request.cookies.get("nifty_access") or request.cookies.get("nifty_refresh"))
     ):
         cookie_token = request.cookies.get("nifty_csrf", "")
         header_token = request.headers.get("x-csrf-token", "")

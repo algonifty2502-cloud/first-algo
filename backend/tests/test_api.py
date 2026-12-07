@@ -155,3 +155,35 @@ def test_angel_one_feed_status_resolves_simultaneous_ce_and_pe() -> None:
     assert st.pe_symbol.endswith("PE")
     assert st.ce_ltp == "142.35"
     assert st.pe_ltp == "118.80"
+
+
+def test_login_with_stale_session_cookie_is_not_blocked_by_csrf() -> None:
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.db import get_db
+
+    sqlite_engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(sqlite_engine)
+    factory = sessionmaker(bind=sqlite_engine, autoflush=False)
+
+    def _override_db():
+        session = factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_db] = _override_db
+    try:
+        client = TestClient(app, cookies={"nifty_access": "stale-token", "nifty_refresh": "stale-refresh"})
+        login_res = client.post("/api/v1/auth/login", json={"client_id": "UNKNOWN", "password": "wrong-password-123"})
+        # Must reach auth login handler (401 invalid creds), never 403 CSRF lockout
+        assert login_res.status_code == 401
+        # Protected mutating endpoint with stale cookies and no matching X-CSRF-Token must still fail CSRF (403)
+        protected_res = client.put("/api/v1/brokers/live/disable")
+        assert protected_res.status_code == 403
+        assert protected_res.json()["detail"] == "CSRF validation failed"
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        sqlite_engine.dispose()

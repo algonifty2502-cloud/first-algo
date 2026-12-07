@@ -204,11 +204,22 @@ class SessionExpiredError extends Error {
   constructor() { super('Your session has expired. Please sign in again.') }
 }
 
+function getCookie(name: string): string {
+  if (!document.cookie) return ''
+  for (const part of document.cookie.split(';')) {
+    const trimmed = part.trim()
+    if (trimmed.startsWith(`${name}=`)) {
+      return decodeURIComponent(trimmed.slice(name.length + 1))
+    }
+  }
+  return ''
+}
+
 async function request<T>(path: string, init?: RequestInit, timeoutMs = 25000): Promise<T> {
   const headers = new Headers(init?.headers)
   if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
-  const csrf = document.cookie.split('; ').find((item) => item.startsWith('nifty_csrf='))?.split('=').slice(1).join('=')
-  if (csrf && !['GET', 'HEAD', 'OPTIONS'].includes((init?.method ?? 'GET').toUpperCase())) headers.set('X-CSRF-Token', decodeURIComponent(csrf))
+  const csrf = getCookie('nifty_csrf')
+  if (csrf && !['GET', 'HEAD', 'OPTIONS'].includes((init?.method ?? 'GET').toUpperCase())) headers.set('X-CSRF-Token', csrf)
 
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -235,8 +246,8 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs = 25000): 
       if (reason instanceof SessionExpiredError) window.dispatchEvent(new Event('nifty-auth-expired'))
       throw reason
     }
-    const newCsrf = document.cookie.split('; ').find((item) => item.startsWith('nifty_csrf='))?.split('=').slice(1).join('=')
-    if (newCsrf && !['GET', 'HEAD', 'OPTIONS'].includes((init?.method ?? 'GET').toUpperCase())) headers.set('X-CSRF-Token', decodeURIComponent(newCsrf))
+    const newCsrf = getCookie('nifty_csrf')
+    if (newCsrf && !['GET', 'HEAD', 'OPTIONS'].includes((init?.method ?? 'GET').toUpperCase())) headers.set('X-CSRF-Token', newCsrf)
 
     const retryController = new AbortController()
     const retryTimer = setTimeout(() => retryController.abort(), 12000)
@@ -267,8 +278,8 @@ let refreshPromise: Promise<void> | null = null
 async function refreshSession(): Promise<void> {
   if (!refreshPromise) {
     const headers = new Headers({ 'Content-Type': 'application/json' })
-    const csrf = document.cookie.split('; ').find((item) => item.startsWith('nifty_csrf='))?.split('=').slice(1).join('=')
-    if (csrf) headers.set('X-CSRF-Token', decodeURIComponent(csrf))
+    const csrf = getCookie('nifty_csrf')
+    if (csrf) headers.set('X-CSRF-Token', csrf)
     const ctrl = new AbortController()
     const t = setTimeout(() => ctrl.abort(), 8000)
     refreshPromise = fetch(`${apiBase}/api/v1/auth/refresh`, { method: 'POST', headers, credentials: 'include', signal: ctrl.signal })
