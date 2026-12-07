@@ -187,3 +187,238 @@ def test_login_with_stale_session_cookie_is_not_blocked_by_csrf() -> None:
     finally:
         app.dependency_overrides.pop(get_db, None)
         sqlite_engine.dispose()
+
+
+def test_list_orders_filters_by_ist_order_date(monkeypatch) -> None:
+    from datetime import datetime, timezone
+    from decimal import Decimal
+    from fastapi import Request
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.auth import routes as auth_routes
+    from app.db import get_db
+    from app.execution.models import PaperOrderRecord
+
+    monkeypatch.setattr(auth_routes.settings, "auth_cookie_secure", False)
+    sqlite_engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(sqlite_engine)
+    factory = sessionmaker(bind=sqlite_engine, autoflush=False)
+
+    def _override_db(request: Request = None):
+        session = factory()
+        if request is not None and getattr(getattr(request, "state", None), "user_id", None):
+            session.info["user_id"] = request.state.user_id
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_db] = _override_db
+    try:
+        client = TestClient(app, base_url="http://testserver")
+        signup_res = client.post(
+            "/api/v1/auth/signup",
+            json={
+                "full_name": "Date Filter User",
+                "client_id": "DF1001",
+                "email": "df@example.com",
+                "password": "Strong-Password-123!",
+            },
+        )
+        assert signup_res.status_code == 201
+        login_res = client.post(
+            "/api/v1/auth/login",
+            json={"client_id": "DF1001", "password": "Strong-Password-123!"},
+        )
+        assert login_res.status_code == 200
+        user_id = login_res.json()["user"]["id"]
+
+        with factory() as session:
+            session.info["user_id"] = user_id
+            # 2026-12-06 18:29:59 UTC == 2026-12-06 23:59:59 IST (belongs to 2026-12-06)
+            # 2026-12-06 18:30:00 UTC == 2026-12-07 00:00:00 IST (belongs to 2026-12-07)
+            session.add_all([
+                PaperOrderRecord(
+                    order_id="ord-dec06",
+                    user_id=user_id,
+                    client_order_id="cid-dec06",
+                    instrument_identifier="NIFTY08DEC2625850CE",
+                    side="BUY",
+                    requested_quantity=65,
+                    filled_quantity=65,
+                    average_fill_price=Decimal("125.00"),
+                    reference_price=Decimal("125.00"),
+                    status="FILLED",
+                    created_at=datetime(2026, 12, 6, 18, 29, 59, tzinfo=timezone.utc),
+                ),
+                PaperOrderRecord(
+                    order_id="ord-dec07",
+                    user_id=user_id,
+                    client_order_id="cid-dec07",
+                    instrument_identifier="NIFTY08DEC2625900CE",
+                    side="BUY",
+                    requested_quantity=65,
+                    filled_quantity=65,
+                    average_fill_price=Decimal("130.00"),
+                    reference_price=Decimal("130.00"),
+                    status="FILLED",
+                    created_at=datetime(2026, 12, 6, 18, 30, 0, tzinfo=timezone.utc),
+                ),
+            ])
+            session.commit()
+
+        dec06 = client.get("/api/v1/paper/orders?order_date=2026-12-06")
+        assert dec06.status_code == 200
+        assert [row["order_id"] for row in dec06.json()] == ["ord-dec06"]
+
+        dec07 = client.get("/api/v1/paper/orders?order_date=2026-12-07")
+        assert dec07.status_code == 200
+        assert [row["order_id"] for row in dec07.json()] == ["ord-dec07"]
+
+        empty_day = client.get("/api/v1/paper/orders?order_date=2026-12-05")
+        assert empty_day.status_code == 200
+        assert empty_day.json() == []
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        sqlite_engine.dispose()
+
+
+def test_list_trades_filters_by_ist_trade_date(monkeypatch) -> None:
+    from datetime import datetime, timezone
+    from decimal import Decimal
+    from fastapi import Request
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.auth import routes as auth_routes
+    from app.db import get_db
+    from app.execution.models import PaperOrderRecord, PaperPositionRecord, PaperTradeRecord
+
+    monkeypatch.setattr(auth_routes.settings, "auth_cookie_secure", False)
+    sqlite_engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(sqlite_engine)
+    factory = sessionmaker(bind=sqlite_engine, autoflush=False)
+
+    def _override_db(request: Request = None):
+        session = factory()
+        if request is not None and getattr(getattr(request, "state", None), "user_id", None):
+            session.info["user_id"] = request.state.user_id
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_db] = _override_db
+    try:
+        client = TestClient(app, base_url="http://testserver")
+        signup_res = client.post(
+            "/api/v1/auth/signup",
+            json={
+                "full_name": "Margin Filter User",
+                "client_id": "MF1001",
+                "email": "mf@example.com",
+                "password": "Strong-Password-123!",
+            },
+        )
+        assert signup_res.status_code == 201
+        login_res = client.post(
+            "/api/v1/auth/login",
+            json={"client_id": "MF1001", "password": "Strong-Password-123!"},
+        )
+        assert login_res.status_code == 200
+        user_id = login_res.json()["user"]["id"]
+
+        with factory() as session:
+            session.info["user_id"] = user_id
+            ord1 = PaperOrderRecord(
+                order_id="mf-ord-06",
+                user_id=user_id,
+                client_order_id="mf-cid-06",
+                instrument_identifier="NIFTY08DEC2625850CE",
+                side="BUY",
+                requested_quantity=65,
+                filled_quantity=65,
+                average_fill_price=Decimal("125.00"),
+                reference_price=Decimal("125.00"),
+                status="FILLED",
+            )
+            ord2 = PaperOrderRecord(
+                order_id="mf-ord-07",
+                user_id=user_id,
+                client_order_id="mf-cid-07",
+                instrument_identifier="NIFTY08DEC2625900CE",
+                side="BUY",
+                requested_quantity=65,
+                filled_quantity=65,
+                average_fill_price=Decimal("130.00"),
+                reference_price=Decimal("130.00"),
+                status="FILLED",
+            )
+            session.add_all([ord1, ord2])
+            session.flush()
+            pos1 = PaperPositionRecord(
+                user_id=user_id,
+                instrument_identifier="NIFTY08DEC2625850CE",
+                opening_order_id=ord1.order_id,
+                quantity=65,
+                average_entry_price=Decimal("125.00"),
+                stop_loss_price=Decimal("110.00"),
+                target_price=Decimal("150.00"),
+                status="CLOSED",
+            )
+            pos2 = PaperPositionRecord(
+                user_id=user_id,
+                instrument_identifier="NIFTY08DEC2625900CE",
+                opening_order_id=ord2.order_id,
+                quantity=65,
+                average_entry_price=Decimal("130.00"),
+                stop_loss_price=Decimal("115.00"),
+                target_price=Decimal("160.00"),
+                status="OPEN",
+            )
+            session.add_all([pos1, pos2])
+            session.flush()
+            session.add_all([
+                PaperTradeRecord(
+                    user_id=user_id,
+                    position_id=pos1.id,
+                    instrument_identifier="NIFTY08DEC2625850CE",
+                    entry_quantity=65,
+                    exit_quantity=65,
+                    average_entry_price=Decimal("125.00"),
+                    average_exit_price=Decimal("140.00"),
+                    gross_realized_pnl=Decimal("975.00"),
+                    transaction_costs=Decimal("48.00"),
+                    net_realized_pnl=Decimal("927.00"),
+                    status="CLOSED",
+                    opened_at=datetime(2026, 12, 6, 18, 29, 59, tzinfo=timezone.utc),
+                    closed_at=datetime(2026, 12, 6, 18, 29, 59, tzinfo=timezone.utc),
+                ),
+                PaperTradeRecord(
+                    user_id=user_id,
+                    position_id=pos2.id,
+                    instrument_identifier="NIFTY08DEC2625900CE",
+                    entry_quantity=65,
+                    exit_quantity=0,
+                    average_entry_price=Decimal("130.00"),
+                    status="OPEN",
+                    opened_at=datetime(2026, 12, 6, 18, 30, 0, tzinfo=timezone.utc),
+                ),
+            ])
+            session.commit()
+
+        dec06 = client.get("/api/v1/paper/trades?trade_date=2026-12-06")
+        assert dec06.status_code == 200
+        assert [row["instrument_identifier"] for row in dec06.json()] == ["NIFTY08DEC2625850CE"]
+
+        dec07 = client.get("/api/v1/paper/trades?trade_date=2026-12-07")
+        assert dec07.status_code == 200
+        assert [row["instrument_identifier"] for row in dec07.json()] == ["NIFTY08DEC2625900CE"]
+
+        empty_day = client.get("/api/v1/paper/trades?trade_date=2026-12-05")
+        assert empty_day.status_code == 200
+        assert empty_day.json() == []
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        sqlite_engine.dispose()

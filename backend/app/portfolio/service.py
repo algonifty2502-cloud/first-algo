@@ -220,7 +220,9 @@ def portfolio_summary(db: Session) -> PortfolioSummary:
         if account.total_capital is not None else None
     )
 
-    start = datetime.combine(datetime.now(MARKET_TZ).date(), time.min, tzinfo=MARKET_TZ).astimezone(timezone.utc)
+    now_ist = datetime.now(MARKET_TZ)
+    start = datetime.combine(now_ist.date(), time.min, tzinfo=MARKET_TZ).astimezone(timezone.utc)
+    month_start = datetime.combine(now_ist.date().replace(day=1), time.min, tzinfo=MARKET_TZ).astimezone(timezone.utc)
     trade_rows = db.execute(
         select(
             PaperTradeRecord.status,
@@ -241,14 +243,15 @@ def portfolio_summary(db: Session) -> PortfolioSummary:
         total_costs += Decimal(tr_costs or 0)
         if tr_status == "CLOSED":
             net_val = Decimal(tr_net or 0)
-            if net_val > 0:
-                wins += 1
-            elif net_val < 0:
-                losses += 1
-            else:
-                break_even += 1
             if tr_closed_at is not None:
                 closed_utc = tr_closed_at if tr_closed_at.tzinfo else tr_closed_at.replace(tzinfo=timezone.utc)
+                if closed_utc >= month_start:
+                    if net_val > 0:
+                        wins += 1
+                    elif net_val < 0:
+                        losses += 1
+                    else:
+                        break_even += 1
                 if closed_utc >= start:
                     daily_realized += net_val
     total_net = total_gross - total_costs
@@ -262,17 +265,57 @@ def portfolio_summary(db: Session) -> PortfolioSummary:
     unrealized = None
     daily_unrealized = None
     if positions:
-        position = positions[0]
-        mark = db.scalar(select(CandleRecord).where(
-            CandleRecord.instrument_id == position.instrument_identifier,
-            CandleRecord.timeframe_minutes == 1,
-        ).order_by(CandleRecord.timestamp.desc()).limit(1))
-        if mark:
-            mark_price = Decimal(mark.close)
-            mark_at = mark.timestamp
-            if mark_at.tzinfo is None or mark_at.utcoffset() is None:
-                mark_at = mark_at.replace(tzinfo=timezone.utc)
-            unrealized = (mark_price - position.average_entry_price) * position.quantity
+        total_unrealized = Decimal("0")
+        has_any_mark = False
+        try:
+            from app.market_data.angel_one_feed import angel_one_feed
+            from app.market_data.candle_aggregator import candle_aggregator
+            from app.options.live_market_service import live_option_service
+        except Exception:
+            angel_one_feed = None  # type: ignore[assignment]
+            candle_aggregator = None  # type: ignore[assignment]
+            live_option_service = None  # type: ignore[assignment]
+
+        for idx, position in enumerate(positions):
+            pos_mark: Decimal | None = None
+            pos_mark_at: datetime | None = None
+
+            # Check live in-memory tick LTP first for real-time sub-second unrealized P&L
+            if candle_aggregator is not None:
+                agg_ltp = candle_aggregator._last_ltp.get(position.instrument_identifier)
+                if agg_ltp is not None and agg_ltp > 0:
+                    pos_mark = Decimal(agg_ltp)
+                    pos_mark_at = candle_aggregator._last_tick_time.get(position.instrument_identifier)
+            if pos_mark is None and angel_one_feed is not None:
+                sym_ltp = angel_one_feed.last_ltp.get(position.instrument_identifier)
+                if sym_ltp is None and live_option_service is not None:
+                    inst = live_option_service.get_instrument_by_symbol(position.instrument_identifier)
+                    if inst and inst.get("token"):
+                        sym_ltp = angel_one_feed.last_ltp.get(str(inst["token"]))
+                if sym_ltp is not None and sym_ltp > 0:
+                    pos_mark = Decimal(sym_ltp)
+                    pos_mark_at = angel_one_feed.last_tick_at
+
+            if pos_mark is None:
+                mark = db.scalar(select(CandleRecord).where(
+                    CandleRecord.instrument_id == position.instrument_identifier,
+                    CandleRecord.timeframe_minutes.in_([1, 5]),
+                ).order_by(CandleRecord.timestamp.desc()).limit(1))
+                if mark:
+                    pos_mark = Decimal(mark.close)
+                    pos_mark_at = mark.timestamp
+
+            if pos_mark is not None:
+                if pos_mark_at is not None and (pos_mark_at.tzinfo is None or pos_mark_at.utcoffset() is None):
+                    pos_mark_at = pos_mark_at.replace(tzinfo=timezone.utc)
+                total_unrealized += (pos_mark - position.average_entry_price) * position.quantity
+                has_any_mark = True
+                if idx == 0:
+                    mark_price = pos_mark
+                    mark_at = pos_mark_at
+
+        if has_any_mark:
+            unrealized = total_unrealized
             daily_unrealized = unrealized
     daily_pnl = daily_realized + (daily_unrealized or Decimal("0"))
     current_equity = (

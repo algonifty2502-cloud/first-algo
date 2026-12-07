@@ -110,3 +110,123 @@ def test_capital_reservation_and_cost_adjusted_trade_pnl() -> None:
     assert closed.losing_trades == 0
     assert closed.win_rate_pct == Decimal("100.00")
     assert closed.cost_estimate_configured is True
+
+
+def test_win_rate_resets_on_first_day_of_month_ist(monkeypatch) -> None:
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    import app.portfolio.service as portfolio_service
+    from app.execution.models import PaperOrderRecord, PaperPositionRecord, PaperTradeRecord
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            fixed = datetime(2026, 12, 7, 10, 0, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+            return fixed.astimezone(tz) if tz is not None else fixed.replace(tzinfo=None)
+
+    monkeypatch.setattr(portfolio_service, "datetime", _FixedDatetime)
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+
+    try:
+        with Session(engine) as session:
+            ord1 = PaperOrderRecord(
+                order_id="winrate-ord-1",
+                client_order_id="winrate-cid-1",
+                instrument_identifier="NIFTY03DEC2625800CE",
+                side="BUY",
+                requested_quantity=65,
+                filled_quantity=65,
+                average_fill_price=Decimal("100"),
+                reference_price=Decimal("100"),
+                status="FILLED",
+            )
+            ord2 = PaperOrderRecord(
+                order_id="winrate-ord-2",
+                client_order_id="winrate-cid-2",
+                instrument_identifier="NIFTY08DEC2625900CE",
+                side="BUY",
+                requested_quantity=65,
+                filled_quantity=65,
+                average_fill_price=Decimal("100"),
+                reference_price=Decimal("100"),
+                status="FILLED",
+            )
+            session.add_all([ord1, ord2])
+            session.flush()
+
+            pos1 = PaperPositionRecord(
+                instrument_identifier="NIFTY03DEC2625800CE",
+                opening_order_id=ord1.order_id,
+                quantity=65,
+                average_entry_price=Decimal("100"),
+                stop_loss_price=Decimal("90"),
+                target_price=Decimal("120"),
+                status="CLOSED",
+            )
+            pos2 = PaperPositionRecord(
+                instrument_identifier="NIFTY08DEC2625900CE",
+                opening_order_id=ord2.order_id,
+                quantity=65,
+                average_entry_price=Decimal("100"),
+                stop_loss_price=Decimal("90"),
+                target_price=Decimal("120"),
+                status="CLOSED",
+            )
+            session.add_all([pos1, pos2])
+            session.flush()
+
+            # Closed on 2026-11-30 23:59:59 IST (18:29:59 UTC) -> prior month, must NOT affect Dec win rate
+            # Closed on 2026-12-01 00:00:00 IST (18:30:00 UTC) -> Dec 1st, must be counted
+            session.add_all([
+                PaperTradeRecord(
+                    position_id=pos1.id,
+                    instrument_identifier="NIFTY03DEC2625800CE",
+                    entry_quantity=65,
+                    exit_quantity=65,
+                    average_entry_price=Decimal("100"),
+                    average_exit_price=Decimal("80"),
+                    gross_realized_pnl=Decimal("-1300"),
+                    transaction_costs=Decimal("50"),
+                    net_realized_pnl=Decimal("-1350"),
+                    status="CLOSED",
+                    closed_at=datetime(2026, 11, 30, 18, 29, 59, tzinfo=timezone.utc),
+                ),
+                PaperTradeRecord(
+                    position_id=pos2.id,
+                    instrument_identifier="NIFTY08DEC2625900CE",
+                    entry_quantity=65,
+                    exit_quantity=65,
+                    average_entry_price=Decimal("100"),
+                    average_exit_price=Decimal("120"),
+                    gross_realized_pnl=Decimal("1300"),
+                    transaction_costs=Decimal("50"),
+                    net_realized_pnl=Decimal("1250"),
+                    status="CLOSED",
+                    closed_at=datetime(2026, 11, 30, 18, 30, 0, tzinfo=timezone.utc),
+                ),
+            ])
+            session.commit()
+
+            summary = portfolio_summary(session)
+            assert summary.winning_trades == 1
+            assert summary.losing_trades == 0
+            assert summary.win_rate_pct == Decimal("100.00")
+
+        # Simulate rolling to Jan 1st 2027 00:00:01 IST -> Win rate resets cleanly
+        class _JanFirstDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                fixed = datetime(2027, 1, 1, 0, 0, 1, tzinfo=ZoneInfo("Asia/Kolkata"))
+                return fixed.astimezone(tz) if tz is not None else fixed.replace(tzinfo=None)
+
+        monkeypatch.setattr(portfolio_service, "datetime", _JanFirstDatetime)
+        with Session(engine) as session:
+            jan_summary = portfolio_summary(session)
+            assert jan_summary.winning_trades == 0
+            assert jan_summary.losing_trades == 0
+            assert jan_summary.break_even_trades == 0
+            assert jan_summary.win_rate_pct is None
+    finally:
+        engine.dispose()

@@ -48,6 +48,14 @@ async def lifespan(_: FastAPI):
         import app.broker.models  # register broker config models
         import app.daily_scanner.models  # register scanner models
         Base.metadata.create_all(bind=engine)
+        if engine.dialect.name == "postgresql":
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE paper_positions DROP CONSTRAINT IF EXISTS ck_paper_position_single_slot"))
+                has_new_ck = conn.execute(
+                    text("SELECT 1 FROM pg_constraint WHERE conname = 'ck_paper_position_slot_valid'")
+                ).scalar()
+                if not has_new_ck:
+                    conn.execute(text("ALTER TABLE paper_positions ADD CONSTRAINT ck_paper_position_slot_valid CHECK (slot_id IN (1, 2))"))
         logger.info("Database connectivity and schema verified")
         # Pre-warm additional pooled DB connections in background so initial requests avoid cold TLS handshakes
         if engine.dialect.name != "sqlite":

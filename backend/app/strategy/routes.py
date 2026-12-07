@@ -1,7 +1,7 @@
 import logging
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -23,8 +23,11 @@ from app.strategy.three_candle_service import (
     recover_active_strategy_engine,
 )
 from app.strategy.user_strategy_registry import (
-    get_user_strategy_engine,
+    bind_user_dual_contracts,
     clear_user_strategy_engine,
+    get_user_dual_bindings,
+    get_user_dual_strategy_engines,
+    get_user_strategy_engine,
 )
 from app.broker.registry import get_user_broker_registry
 
@@ -48,6 +51,14 @@ class CandleInput(BaseModel):
     volume: int = Field(default=0, ge=0)
 
 
+class AutomationStartRequest(BaseModel):
+    ce_strike: Optional[float] = None
+    pe_strike: Optional[float] = None
+    expiry: Optional[str] = None
+    ce_lots: int = Field(default=1, ge=1, le=100)
+    pe_lots: int = Field(default=1, ge=1, le=100)
+
+
 @router.get("/patterns", response_model=list[LLHLEvent])
 def pattern_history(
     instrument_id: Annotated[str, Query(min_length=1, max_length=100)],
@@ -63,7 +74,12 @@ def three_candle_status(db: Session = Depends(get_db)) -> dict:
     """Return comprehensive 3-candle strategy state and dashboard summary for the authenticated user."""
     user_id = db.info.get("user_id")
     engine = get_user_strategy_engine(user_id, db)
+    dual = get_user_dual_strategy_engines(user_id, db) if user_id else {}
     summary = engine.get_dashboard_summary()
+    if dual:
+        summary["ce_setup"] = dual["CE"].get_dashboard_summary()
+        summary["pe_setup"] = dual["PE"].get_dashboard_summary()
+        summary["dual_bindings"] = get_user_dual_bindings(user_id)
     summary["strategy_rules"] = {
         "timeframe": "5-minute exclusively",
         "candle_1": "Must be bearish (C1_CLOSE < C1_OPEN). Sets reference HIGH and LOW.",
@@ -107,9 +123,16 @@ def process_completed_candle(body: CandleInput, db: Session = Depends(get_db)) -
     return engine.get_dashboard_summary()
 
 
+class SimulationEntryRequest(BaseModel):
+    ce_strike: Optional[float] = None
+    pe_strike: Optional[float] = None
+    expiry: Optional[str] = None
+    side: Literal["CE", "PE"] = "CE"
+
+
 @router.post("/three-candle/reset")
 def reset_strategy_engine(db: Session = Depends(get_db)) -> dict:
-    """Reset the authenticated user's 3-candle strategy state to IDLE."""
+    """Reset the authenticated user's 3-candle strategy state to IDLE across CE, PE, and legacy engines."""
     from sqlalchemy import select
     from app.execution.models import PaperPositionRecord
     from app.strategy.models import StrategySetupRecord
@@ -136,33 +159,137 @@ def reset_strategy_engine(db: Session = Depends(get_db)) -> dict:
     engine.setup.user_id = user_id
     engine.setup.has_active_position = has_open_pos
     persist_strategy_setup(db, engine.setup)
+
+    if user_id:
+        dual = get_user_dual_strategy_engines(user_id, db)
+        for side, side_engine in dual.items():
+            if side_engine.setup.has_active_position:
+                continue
+            sym = side_engine.setup.selected_contract_id or f"NIFTY_{side}"
+            was_valid = side_engine.setup.data_feed_valid
+            live_prem = side_engine.setup.option_live_premium
+            side_engine.setup = ThreeCandleSetup(
+                instrument_id=sym,
+                selected_contract_id=sym,
+                data_feed_valid=was_valid,
+                option_live_premium=live_prem,
+            )
+            side_engine.setup.user_id = user_id
+            persist_strategy_setup(db, side_engine.setup)
+
     return {"message": "3-candle strategy engine reset to IDLE", "summary": engine.get_dashboard_summary()}
 
 
 @router.post("/three-candle/simulate-entry")
-def simulate_strategy_entry(db: Session = Depends(get_db)) -> dict:
+def simulate_strategy_entry(
+    body: Optional[SimulationEntryRequest] = None,
+    db: Session = Depends(get_db),
+) -> dict:
     """
-    Simulates the exact approved 3-candle breakout sequence on NIFTY for the authenticated user:
-    1. C1: 5m Red Candle (Open 25880, High 25890, Low 25840, Close 25850)
-    2. C2: 5m Green Candle (Open 25845, High 25875, Low 25830, Close 25870)
-           (Breaks C1 Low 25840, Closes Green 25870 > 25845, C2 High 25875 <= C1 High 25890)
-    3. C3: Intrabar tick breaking C2 High (Price 25878 > C2_HIGH 25875)
-    Executes paper BUY entry and creates open position in database.
+    Tests the approved 3-candle breakout entry on the user's selected NIFTY CE/PE strike
+    using that strike's live option rate (never fixed prices when a live strike quote exists).
     """
     from datetime import datetime, timezone, timedelta
     from app.strategy.three_candle_engine import CandleData
-    from app.execution.paper_bridge import handle_strategy_signals
+    from app.execution.paper_bridge import handle_strategy_signals, resolve_live_option_price
     from app.market_data.angel_one_feed import LiveTick
 
     user_id = db.info.get("user_id")
+    target_side = body.side if body else "CE"
+
+    base_time = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    if user_id:
+        bindings = bind_user_dual_contracts(
+            user_id=user_id,
+            db=db,
+            ce_strike=body.ce_strike if body else None,
+            pe_strike=body.pe_strike if body else None,
+            expiry=body.expiry if body else None,
+        )
+        dual = get_user_dual_strategy_engines(user_id, db)
+        target_engine = dual[target_side]
+        meta = bindings.get(target_side, {})
+        target_symbol = meta.get("symbol") or target_engine.setup.selected_contract_id or f"NIFTY_{target_side}"
+        tok = str(meta.get("token") or "SIM_OPT")
+        lots = max(1, int(meta.get("lots", 1)))
+
+        live_rate, is_live_broker = resolve_live_option_price(
+            target_symbol,
+            user_id=user_id,
+            setup_premium=target_engine.setup.option_live_premium,
+            db=db,
+        )
+        if live_rate is None or live_rate <= 0:
+            if is_live_broker:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Live quote for {target_symbol} is not available yet. Refresh market quotes first.",
+                )
+            live_rate = Decimal("125.00")
+
+        step = max(Decimal("1.00"), (live_rate * Decimal("0.04")).quantize(Decimal("0.05")))
+        prev_valid = target_engine.setup.data_feed_valid
+        target_engine.setup = ThreeCandleSetup(
+            instrument_id=target_symbol,
+            selected_contract_id=target_symbol,
+            option_live_premium=live_rate,
+            data_feed_valid=True,
+        )
+        target_engine.setup.user_id = user_id
+
+        # C1 Red around selected strike rate
+        c1 = CandleData(
+            open=live_rate,
+            high=live_rate + step,
+            low=max(Decimal("1.00"), live_rate - step * 2),
+            close=max(Decimal("1.05"), live_rate - step),
+            timestamp=base_time - timedelta(minutes=10),
+            volume=1200,
+        )
+        target_engine.process_candle(c1)
+
+        # C2 Green breaking C1 Low without breaching C1 High
+        c2_low = max(Decimal("0.50"), c1.low - (step * Decimal("0.5")).quantize(Decimal("0.05")))
+        c2_high = (c1.high - (step * Decimal("0.3")).quantize(Decimal("0.05"))).quantize(Decimal("0.05"))
+        c2 = CandleData(
+            open=c2_low + Decimal("0.20"),
+            high=c2_high,
+            low=c2_low,
+            close=max(c2_low + Decimal("0.40"), c2_high - Decimal("0.25")),
+            timestamp=base_time - timedelta(minutes=5),
+            volume=1500,
+        )
+        target_engine.process_candle(c2)
+
+        # C3 Live tick strictly crossing C2_HIGH using selected strike's rate
+        breakout_price = max(live_rate, c2.high + Decimal("0.25"))
+        target_engine.process_tick(breakout_price, base_time)
+        tick = LiveTick(
+            token=tok,
+            exchange_type=2,
+            last_traded_price=breakout_price,
+            best_bid=max(Decimal("0.05"), breakout_price - Decimal("0.10")),
+            best_ask=breakout_price,
+            volume=2000,
+            exchange_timestamp=base_time,
+        )
+        handle_strategy_signals(target_engine, tick, user_id=user_id, db=db, side=target_side, lots=lots)
+        target_engine.setup.data_feed_valid = prev_valid
+        persist_strategy_setup(db, target_engine.setup)
+
+        return {
+            "success": True,
+            "message": f"Strategy breakout BUY executed on {target_symbol} @ ₹{target_engine.setup.option_entry_avg_price or breakout_price}.",
+            "setup_state": target_engine.setup.state.value,
+            "position_open": target_engine.setup.has_active_position,
+            "summary": target_engine.get_dashboard_summary(),
+        }
+
+    # Offline unauthenticated fallback (for isolated unit tests)
     engine = get_user_strategy_engine(user_id, db)
     engine.setup = ThreeCandleSetup(instrument_id="NIFTY")
     engine.setup.user_id = user_id
     engine.setup.data_feed_valid = True
-
-    base_time = datetime.now(timezone.utc).replace(second=0, microsecond=0)
-
-    # Candle 1: Completed Red
     c1 = CandleData(
         open=Decimal("25880.00"),
         high=Decimal("25890.00"),
@@ -172,8 +299,6 @@ def simulate_strategy_entry(db: Session = Depends(get_db)) -> dict:
         volume=1200,
     )
     engine.process_candle(c1)
-
-    # Candle 2: Completed Green, breaks C1 low (25830 < 25840), never breaks C1 high (25875 <= 25890)
     c2 = CandleData(
         open=Decimal("25845.00"),
         high=Decimal("25875.00"),
@@ -183,12 +308,8 @@ def simulate_strategy_entry(db: Session = Depends(get_db)) -> dict:
         volume=1500,
     )
     engine.process_candle(c2)
-
-    # Candle 3: Intrabar tick breaking C2 high (25878 > 25875)
     breakout_price = Decimal("25878.00")
     engine.process_tick(breakout_price, base_time)
-
-    # Dispatch to execution bridge
     tick = LiveTick(
         token="26000",
         exchange_type=1,
@@ -219,9 +340,14 @@ def automation_status(db: Session = Depends(get_db)) -> dict:
 
         user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
         engine = get_user_strategy_engine(user_id, db if hasattr(db, "info") else None)
+        dual = get_user_dual_strategy_engines(user_id, db if hasattr(db, "info") else None) if user_id else {}
         broker_reg = get_user_broker_registry(user_id)
 
         dash = engine.get_dashboard_summary()
+        if dual:
+            dash["ce_setup"] = dual["CE"].get_dashboard_summary()
+            dash["pe_setup"] = dual["PE"].get_dashboard_summary()
+            dash["dual_bindings"] = get_user_dual_bindings(user_id)
         ao_adapter = broker_reg.get_adapter(BrokerType.ANGEL_ONE)
         broker_connected = bool(getattr(ao_adapter, "_connected", False))
         live_connected = bool(getattr(angel_one_feed, "connected", False))
@@ -239,12 +365,15 @@ def automation_status(db: Session = Depends(get_db)) -> dict:
         is_live_mode = broker_reg.is_live_trading_enabled()
         execution_label = "LIVE TRADING" if is_live_mode else "PAPER TRADING"
 
+        is_algo_active = bool(engine.setup.data_feed_valid) or any(
+            getattr(d.setup, "data_feed_valid", False) for d in dual.values()
+        )
         if live_connected:
-            reason = f"Angel One live feed connected ({execution_label}). Strategy engine ready."
+            reason = f"Angel One live feed connected ({execution_label}). Dual CE & PE strategy monitoring ready."
             start_enabled = True
-            automation_state = "active" if engine.setup.data_feed_valid else "ready"
+            automation_state = "active" if is_algo_active else "ready"
         elif broker_connected:
-            reason = f"Angel One authenticated ({execution_label}). Click 'Start Algo' to stream ticks and execute."
+            reason = f"Angel One authenticated ({execution_label}). Click 'Start Algo' to stream CE & PE ticks and execute."
             start_enabled = True
             automation_state = "ready"
         else:
@@ -260,6 +389,9 @@ def automation_status(db: Session = Depends(get_db)) -> dict:
             "entry_mapping": "C1 Red -> C2 breaks C1 low & closes green without high breach -> C3 live break of C2 high",
             "entry_mapping_approved": True,
             "three_candle_setup": dash,
+            "ce_setup": dash.get("ce_setup"),
+            "pe_setup": dash.get("pe_setup"),
+            "dual_bindings": dash.get("dual_bindings"),
             "volume_rule": {
                 "lookback_completed_candles": VolumeRule().lookback,
                 "multiplier": str(VolumeRule().multiplier),
@@ -298,9 +430,12 @@ def automation_status(db: Session = Depends(get_db)) -> dict:
 
 
 @router.post("/automation/start")
-def start_automation(db: Session = Depends(get_db)) -> dict:
-    """Start automation with live Angel One data feed for the authenticated user."""
-    from app.market_data.angel_one_feed import angel_one_feed
+def start_automation(
+    body: Optional[AutomationStartRequest] = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Start simultaneous dual NIFTY CE & NIFTY PE automation with live Angel One data feed."""
+    from app.market_data.angel_one_feed import angel_one_feed, MODE_LTP
     from app.market_data.routes import start_angel_one_feed_from_broker
 
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
@@ -315,18 +450,57 @@ def start_automation(db: Session = Depends(get_db)) -> dict:
                 status_code=409,
                 detail=detail_msg,
             )
+
+    bindings = bind_user_dual_contracts(
+        user_id=user_id,
+        db=db if hasattr(db, "info") else None,
+        ce_strike=body.ce_strike if body else None,
+        pe_strike=body.pe_strike if body else None,
+        expiry=body.expiry if body else None,
+        ce_lots=body.ce_lots if body else None,
+        pe_lots=body.pe_lots if body else None,
+        activate=True,
+    )
+
+    # Ensure both CE & PE NFO option tokens are subscribed immediately for sub-second ticks
+    for side in ("CE", "PE"):
+        tok = bindings.get(side, {}).get("token")
+        if tok:
+            try:
+                angel_one_feed.subscribe(str(tok), exchange_type=2, mode=MODE_LTP)
+            except Exception:
+                pass
+
     engine.setup.data_feed_valid = True
+    dual = get_user_dual_strategy_engines(user_id, db if hasattr(db, "info") else None)
+    for side_engine in dual.values():
+        side_engine.setup.data_feed_valid = True
+
     if hasattr(db, "info"):
         persist_strategy_setup(db, engine.setup)
-    return {"success": True, "message": "Automation started successfully with live Angel One market feed."}
+        for side_engine in dual.values():
+            persist_strategy_setup(db, side_engine.setup)
+
+    ce_sym = bindings.get("CE", {}).get("symbol", "NIFTY CE")
+    pe_sym = bindings.get("PE", {}).get("symbol", "NIFTY PE")
+    return {
+        "success": True,
+        "message": f"Dual Algo started! Monitoring {ce_sym} and {pe_sym} simultaneously on live feed.",
+        "bindings": bindings,
+    }
 
 
 @router.post("/automation/stop")
 def stop_automation(db: Session = Depends(get_db)) -> dict:
-    """Stop the automated strategy execution for the authenticated user."""
+    """Stop the automated strategy execution for the authenticated user across CE, PE, and legacy engines."""
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
     engine = get_user_strategy_engine(user_id, db if hasattr(db, "info") else None)
     engine.setup.data_feed_valid = False
+    dual = get_user_dual_strategy_engines(user_id, db if hasattr(db, "info") else None) if user_id else {}
+    for side_engine in dual.values():
+        side_engine.setup.data_feed_valid = False
     if hasattr(db, "info"):
         persist_strategy_setup(db, engine.setup)
-    return {"success": True, "message": "Automation stopped."}
+        for side_engine in dual.values():
+            persist_strategy_setup(db, side_engine.setup)
+    return {"success": True, "message": "Automation stopped for NIFTY CE & NIFTY PE."}

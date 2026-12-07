@@ -1,6 +1,7 @@
-import { FormEvent, useCallback, useEffect, useState } from 'react'
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import { GlassConfirmModal, GlassConfirmOptions } from './components/GlassConfirmModal'
 import { GlassSelect } from './components/GlassSelect'
+import { GlassToastViewport, ToastItem, ToastTone, getToastDurationMs } from './components/GlassToastViewport'
 
 const configuredApiBase = import.meta.env.VITE_API_BASE_URL?.trim()
 const apiBase = configuredApiBase || ''
@@ -102,6 +103,9 @@ type AutomationStatus = {
   entry_mapping_approved: boolean
   strategy_name?: string
   three_candle_setup?: ThreeCandleSetupSummary
+  ce_setup?: ThreeCandleSetupSummary
+  pe_setup?: ThreeCandleSetupSummary
+  dual_bindings?: Record<'CE' | 'PE', { symbol?: string; token?: string | null; strike?: number; expiry_date?: string; lot_size?: number; lots?: number }>
   volume_rule: { lookback_completed_candles: number; multiplier: string; comparison: string; approval: string }
   live_data_connected: boolean
   start_enabled: boolean
@@ -112,7 +116,7 @@ type AutomationStatus = {
 type BrokerType = 'ANGEL_ONE' | 'ZERODHA' | 'MOTILAL_OSWAL'
 type BrokerConnection = { broker: BrokerType; display_name: string; connected: boolean; account_id_masked: string | null; token_expiry: string | null; execution_mode: string; live_trading_enabled: boolean; is_selected_for_execution: boolean; available_funds: string | null; used_margin: string | null; positions_count: number; orders_count: number; blockers: string[]; message: string }
 type MultiBrokerSummary = { selected_broker: BrokerType; execution_mode: string; live_trading_enabled: boolean; brokers: BrokerConnection[] }
-type Page = 'overview' | 'contracts' | 'positions' | 'orders' | 'trades' | 'brokers' | 'risk' | 'strategy' | 'system' | 'daily_scanner'
+type Page = 'overview' | 'contracts' | 'positions' | 'orders' | 'margins' | 'trades' | 'brokers' | 'risk' | 'strategy' | 'system' | 'daily_scanner'
 
 type DailyScannerSignalItem = {
   id: number
@@ -297,6 +301,20 @@ async function refreshSession(): Promise<void> {
 
 const money = (value: string | null | undefined) => value == null ? '—' : `₹${Number(value).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 const dateTime = (value: string | null | undefined) => value ? new Date(value).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'
+const getTodayDateString = (): string => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
+const toIstDateKey = (value: string | null | undefined): string => value ? new Date(value).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }) : ''
+const msUntilNextIstMidnight = (): number => {
+  const istNowMs = Date.now() + 330 * 60 * 1000
+  const msInDay = 24 * 60 * 60 * 1000
+  return Math.max(250, msInDay - (istNowMs % msInDay) + 250)
+}
+const formatFilterDate = (dateStr: string): string => {
+  if (!dateStr) return 'selected date'
+  const parts = dateStr.split('-').map(Number)
+  if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) return dateStr
+  const [y, m, d] = parts
+  return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-IN', { timeZone: 'UTC', day: 'numeric', month: 'short', year: 'numeric' })
+}
 const MONTH_SHORT = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC']
 const formatNiftyOptionSymbol = (expiryDate: string, strike: string, side: 'CE' | 'PE'): string => {
   const parts = expiryDate.split('-')
@@ -463,10 +481,52 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const [selected, setSelected] = useState<Selected | null>(null)
   const [contracts, setContracts] = useState<Contract[]>([])
   const [orders, setOrders] = useState<Order[]>([])
+  const [todayIstDate, setTodayIstDate] = useState<string>(() => getTodayDateString())
+  const [orderHistoryDate, setOrderHistoryDate] = useState<string>(() => getTodayDateString())
+  const [orderHistoryResult, setOrderHistoryResult] = useState<{ date: string; rows: Order[] } | null>(null)
+  const [orderHistoryLoading, setOrderHistoryLoading] = useState(false)
+  const [orderHistoryError, setOrderHistoryError] = useState('')
+  const [marginHistoryDate, setMarginHistoryDate] = useState<string>(() => getTodayDateString())
+  const [marginHistoryResult, setMarginHistoryResult] = useState<{ date: string; rows: Trade[] } | null>(null)
+  const [marginHistoryLoading, setMarginHistoryLoading] = useState(false)
+  const [marginHistoryError, setMarginHistoryError] = useState('')
+  const [toasts, setToasts] = useState<ToastItem[]>([])
+  const notifiedPositionIdsRef = useRef<Set<number>>(new Set())
   const [trades, setTrades] = useState<Trade[]>([])
   const [logs, setLogs] = useState<LogEntry[]>([])
-  const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
+  const [error, setErrorState] = useState('')
+  const [notice, setNoticeState] = useState('')
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((item) => item.id !== id))
+  }, [])
+
+  const pushToast = useCallback((message: string, tone: ToastTone = 'info', dedupeKey?: string) => {
+    const trimmed = message.trim()
+    if (!trimmed) return
+    const durationMs = getToastDurationMs(trimmed)
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    setToasts((prev) => {
+      if (dedupeKey && prev.some((item) => item.dedupeKey === dedupeKey)) {
+        return prev
+      }
+      const last = prev[prev.length - 1]
+      if (last && last.message === trimmed && last.tone === tone) {
+        return prev
+      }
+      return [...prev.slice(-4), { id, message: trimmed, tone, durationMs, dedupeKey }]
+    })
+  }, [])
+
+  const setError = useCallback((message: string) => {
+    setErrorState(message)
+    if (message.trim()) pushToast(message, 'error')
+  }, [pushToast])
+
+  const setNotice = useCallback((message: string) => {
+    setNoticeState(message)
+    if (message.trim()) pushToast(message, 'success')
+  }, [pushToast])
   const [loading, setLoading] = useState(true)
   const [form, setForm] = useState({ spot: '', step: '', lot: '', expiry: '' })
   const [capitalForm, setCapitalForm] = useState({ total_capital: '', brokerage_per_order: '', transaction_cost_pct: '' })
@@ -475,6 +535,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const [feedStatus, setFeedStatus] = useState<FeedStatusData | null>(null)
   const [feedStarting, setFeedStarting] = useState(false)
   const [activeOptionSide, setActiveOptionSide] = useState<'CE' | 'PE'>('CE')
+  const [strategySideTab, setStrategySideTab] = useState<'CE' | 'PE'>('CE')
   const [ceStrike, setCeStrike] = useState('25600')
   const [peStrike, setPeStrike] = useState('25600')
   const [ceLots, setCeLots] = useState(1)
@@ -639,13 +700,15 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     if (effCe) params.set('ce_strike', effCe)
     if (effPe) params.set('pe_strike', effPe)
     if (effExp) params.set('expiry', effExp)
+    params.set('ce_lots', String(ceLots))
+    params.set('pe_lots', String(peLots))
     return request<FeedStatusData>(`/api/v1/market-data/angel-one/feed-status?${params.toString()}`)
       .then((st) => {
         setFeedStatus(st)
         return st
       })
       .catch(() => undefined)
-  }, [ceStrike, peStrike, selectedExpiry, expiries])
+  }, [ceStrike, peStrike, selectedExpiry, expiries, ceLots, peLots])
 
   const syncAfterBrokerChange = useCallback(async () => {
     const [automation, feedSt, provider] = await Promise.allSettled([
@@ -676,16 +739,25 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   useEffect(() => {
     if (page !== 'overview' || loading) return
     void fetchFeedStatus()
-  }, [page, loading, ceStrike, peStrike, selectedExpiry, fetchFeedStatus])
+  }, [page, loading, ceStrike, peStrike, ceLots, peLots, selectedExpiry, fetchFeedStatus])
 
   // Keep Overview Spot LTP & Option Rates updated when live feed is running
   useEffect(() => {
     if (page !== 'overview' || !feedStatus?.running) return
     const iv = setInterval(() => {
       void fetchFeedStatus()
-    }, 5000)
+    }, 3000)
     return () => clearInterval(iv)
   }, [page, feedStatus?.running, fetchFeedStatus])
+
+  // Keep live execution state (CE/PE orders, open positions, SL square-offs) synced when Algo is active
+  useEffect(() => {
+    if (loading || automationStatus?.automation !== 'active') return
+    const iv = setInterval(() => {
+      void syncExecutionState(true)
+    }, 2000)
+    return () => clearInterval(iv)
+  }, [loading, automationStatus?.automation, syncExecutionState])
 
   useEffect(() => {
     if (page !== 'contracts' || !selected) return
@@ -696,6 +768,69 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     if (page !== 'system') return
     void request<LogEntry[]>('/api/v1/system/logs?limit=200').then(setLogs).catch(() => setLogs([]))
   }, [page, notice])
+
+  useEffect(() => {
+    const syncToday = () => {
+      const next = getTodayDateString()
+      setTodayIstDate((prev) => (prev === next ? prev : next))
+    }
+    const timer = setTimeout(syncToday, msUntilNextIstMidnight())
+    const interval = setInterval(syncToday, 30000)
+    return () => {
+      clearTimeout(timer)
+      clearInterval(interval)
+    }
+  }, [todayIstDate])
+
+  useEffect(() => {
+    if (page !== 'orders') return
+    let active = true
+    setOrderHistoryLoading(true)
+    setOrderHistoryError('')
+    void request<Order[]>(`/api/v1/paper/orders?order_date=${encodeURIComponent(orderHistoryDate)}&limit=1000`)
+      .then((rows) => {
+        if (!active) return
+        setOrderHistoryResult({
+          date: orderHistoryDate,
+          rows: rows.filter((row) => toIstDateKey(row.created_at) === orderHistoryDate),
+        })
+      })
+      .catch((err) => {
+        if (!active) return
+        setOrderHistoryError(err instanceof Error ? err.message : 'Unable to load orders for this date.')
+      })
+      .finally(() => {
+        if (active) setOrderHistoryLoading(false)
+      })
+    return () => { active = false }
+  }, [page, orderHistoryDate, orders])
+
+  useEffect(() => {
+    if (page !== 'margins') return
+    let active = true
+    setMarginHistoryLoading(true)
+    setMarginHistoryError('')
+    void request<Trade[]>(`/api/v1/paper/trades?trade_date=${encodeURIComponent(marginHistoryDate)}&limit=1000`)
+      .then((rows) => {
+        if (!active) return
+        setMarginHistoryResult({
+          date: marginHistoryDate,
+          rows: rows.filter(
+            (row) =>
+              toIstDateKey(row.opened_at) === marginHistoryDate ||
+              (row.closed_at ? toIstDateKey(row.closed_at) === marginHistoryDate : false),
+          ),
+        })
+      })
+      .catch((err) => {
+        if (!active) return
+        setMarginHistoryError(err instanceof Error ? err.message : 'Unable to load margin records for this date.')
+      })
+      .finally(() => {
+        if (active) setMarginHistoryLoading(false)
+      })
+    return () => { active = false }
+  }, [page, marginHistoryDate, trades, orders])
 
   async function runAction(action: () => Promise<unknown>, success: string, after?: () => Promise<unknown> | void) {
     setSaving(true); setError(''); setNotice('')
@@ -894,6 +1029,27 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     }
   }
 
+  const todayOverviewOrders = orders.filter((row) => toIstDateKey(row.created_at) === todayIstDate)
+
+  useEffect(() => {
+    const openList = portfolio?.open_positions ?? []
+    const currentIds = new Set(openList.map((pos) => pos.id))
+    for (const prevId of Array.from(notifiedPositionIdsRef.current)) {
+      if (!currentIds.has(prevId)) {
+        notifiedPositionIdsRef.current.delete(prevId)
+      }
+    }
+    for (const pos of openList) {
+      if (notifiedPositionIdsRef.current.has(pos.id)) continue
+      notifiedPositionIdsRef.current.add(pos.id)
+      pushToast(
+        `Square off position available (${pos.instrument_identifier}) — check Position tab to view it.`,
+        'info',
+        `open-position-${pos.id}`,
+      )
+    }
+  }, [portfolio?.open_positions, pushToast])
+
   const nav: Array<[Page, string, string]> = [
     ['overview', 'Overview', '⌂'],
     ['daily_scanner', 'Daily Scanner', '🔍'],
@@ -908,6 +1064,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
       case 'contracts': return 'ATM CE selection'
       case 'positions': return 'Positions'
       case 'orders': return 'Order history'
+      case 'margins': return 'Margin history'
       case 'trades': return 'Trade history'
       case 'daily_scanner': return 'Daily Pattern Scanner'
       case 'brokers': return 'Multi-Broker'
@@ -937,8 +1094,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     <main className="main-area">
       <header className="topbar"><div><span className="crumb">WORKSPACE /</span> {pageTitle(page)}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(() => { try { localStorage.clear(); sessionStorage.clear(); } catch { } document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; onSignOut() }) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
       <section className="content">
-        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? 'Your paper trading workspace at a glance.' : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#34d399' : '#fbbf24' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<button className="secondary-button" style={{ padding: '6px 14px', fontSize: '11px' }} disabled={saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.', () => syncExecutionState(false))} title="Pause automated strategy execution">Pause Algo</button>) : (<div style={{ display: 'flex', gap: '8px' }}><button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/start', { method: 'POST' }), 'Algo started with live data feed.', () => syncExecutionState(false))} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button><button type="button" className="secondary-button" style={{ padding: '6px 12px', fontSize: '11px', borderColor: 'rgba(96, 165, 250, 0.36)', color: '#93c5fd', background: 'rgba(96, 165, 250, 0.1)' }} disabled={saving} onClick={() => void runAction(async () => { await request('/api/v1/strategy/three-candle/simulate-entry', { method: 'POST' }); setOverviewTab('position'); }, '3-Candle strategy breakout confirmed! Virtual BUY order filled.', () => syncExecutionState(false))} title="Execute strategy buy entry according to 3-candle breakout">⚡ Test Breakout BUY</button></div>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
-        {(error || notice) && <div className={`message ${error ? 'error' : 'success'}`} role="status">{error || notice}<button onClick={() => { setError(''); setNotice('') }} aria-label="Dismiss">×</button></div>}
+        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? 'Your paper trading workspace at a glance.' : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#34d399' : '#fbbf24' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<button className="secondary-button" style={{ padding: '6px 14px', fontSize: '11px' }} disabled={saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.', () => syncExecutionState(false))} title="Pause automated strategy execution">Pause Algo</button>) : (<div style={{ display: 'flex', gap: '8px' }}><button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/start', { method: 'POST', body: JSON.stringify({ ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined, ce_lots: ceLots, pe_lots: peLots }) }), 'Dual Algo started! Monitoring NIFTY CE & PE live ticks.', () => syncExecutionState(false))} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button><button type="button" className="secondary-button" style={{ padding: '6px 12px', fontSize: '11px', borderColor: 'rgba(96, 165, 250, 0.36)', color: '#93c5fd', background: 'rgba(96, 165, 250, 0.1)' }} disabled={saving} onClick={() => void runAction(async () => { await request('/api/v1/strategy/three-candle/simulate-entry', { method: 'POST', body: JSON.stringify({ side: 'CE', ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined }) }); setOverviewTab('position'); }, '3-Candle strategy breakout confirmed on selected strike! Virtual BUY order filled.', () => syncExecutionState(false))} title="Execute strategy buy entry on selected strike price">⚡ Test Breakout BUY</button></div>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
         {page === 'overview' && <>
           <section className="metric-grid">
             <Metric label="DAILY P&L" value={money(portfolio?.daily_pnl ?? null)} detail={portfolio?.cost_estimate_configured ? 'Net of estimated costs' : 'Cost rates not configured'} positive={Number(portfolio?.daily_pnl ?? 0) >= 0} />
@@ -1216,49 +1372,6 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
               </>
             )
           })()}
-          {portfolio?.open_positions && portfolio.open_positions.length > 0 && (
-            <div className="active-position-banner">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-                <span className="tag lime" style={{ fontSize: '10px', padding: '3px 8px' }}>● LIVE POSITION ACTIVE</span>
-                <strong style={{ fontSize: '15px', color: '#f3f6fa' }}>{portfolio.open_positions[0].instrument_identifier}</strong>
-                <span style={{ color: '#98a4b6', fontSize: '12px' }}>Qty: <strong style={{ color: '#f3f6fa' }}>{portfolio.open_positions[0].quantity}</strong></span>
-                <span style={{ color: '#98a4b6', fontSize: '12px' }}>Avg Entry: <strong style={{ color: '#f3f6fa' }}>{money(portfolio.open_positions[0].average_entry_price)}</strong></span>
-                <span style={{ color: '#98a4b6', fontSize: '12px' }}>SL (C2 Low): <strong style={{ color: '#f87171' }}>{money(portfolio.open_positions[0].stop_loss_price)}</strong></span>
-                <span style={{ color: '#98a4b6', fontSize: '12px' }}>Target (+80%): <strong style={{ color: '#34d399' }}>{money(portfolio.open_positions[0].target_price)}</strong></span>
-                <span style={{ color: '#98a4b6', fontSize: '12px' }}>Unrealized P&amp;L: <strong className={Number(portfolio.unrealized_pnl ?? 0) >= 0 ? 'positive' : 'negative'} style={{ fontSize: '14px' }}>{money(portfolio.unrealized_pnl)}</strong></span>
-              </div>
-              <div style={{ display: 'flex', gap: '8px' }}>
-                <button
-                  type="button"
-                  className="primary-button"
-                  style={{ padding: '6px 12px', fontSize: '11px', borderRadius: '4px' }}
-                  onClick={() => setOverviewTab('position')}
-                >
-                  View Position Tab
-                </button>
-                <button
-                  type="button"
-                  className="danger-button"
-                  style={{ padding: '6px 12px', fontSize: '11px', borderRadius: '4px' }}
-                  disabled={saving}
-                  onClick={() => {
-                    setConfirmDialog({
-                      eyebrow: 'POSITION SQUARE OFF',
-                      title: 'Square Off Active Position?',
-                      message: `Are you sure you want to square off ${portfolio.open_positions[0].instrument_identifier} at current market price?`,
-                      confirmLabel: 'Square Off Now',
-                      tone: 'danger',
-                      onConfirm: () => {
-                        void runAction(() => request('/api/v1/paper/positions/exit', { method: 'POST' }), 'Position squared off at market price.', () => syncExecutionState(true))
-                      },
-                    })
-                  }}
-                >
-                  Square Off
-                </button>
-              </div>
-            </div>
-          )}
           <section className="bottom-grid">
             <article className="panel data-panel">
               <div className="panel-head" style={{ alignItems: 'center', marginBottom: '12px' }}>
@@ -1270,7 +1383,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                       className={`desk-tab-btn ${overviewTab === 'order' ? 'active' : ''}`}
                       onClick={() => setOverviewTab('order')}
                     >
-                      Order {orders.length > 0 && <span className="tab-pill">{orders.length}</span>}
+                      Order {todayOverviewOrders.length > 0 && <span className="tab-pill">{todayOverviewOrders.length}</span>}
                     </button>
                     <button
                       type="button"
@@ -1291,16 +1404,28 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                 <button
                   className="text-action"
                   onClick={() => {
-                    if (overviewTab === 'order') setPage('orders')
-                    else if (overviewTab === 'position') setPage('positions')
-                    else setPage('brokers')
+                    if (overviewTab === 'order') {
+                      setOrderHistoryDate(getTodayDateString())
+                      setPage('orders')
+                    } else if (overviewTab === 'position') {
+                      setPage('positions')
+                    } else {
+                      setMarginHistoryDate(getTodayDateString())
+                      setPage('margins')
+                    }
                   }}
                 >
-                  {overviewTab === 'order' ? 'View all orders →' : overviewTab === 'position' ? 'View positions →' : 'Broker accounts →'}
+                  {overviewTab === 'order' ? 'View all orders →' : overviewTab === 'position' ? 'View positions →' : 'View all margins →'}
                 </button>
               </div>
 
-              {overviewTab === 'order' && <OrdersTable rows={orders.slice(0, 5)} />}
+              {overviewTab === 'order' && (
+                <OrdersTable
+                  rows={todayOverviewOrders.slice(0, 5)}
+                  emptyTitle="No orders today"
+                  emptyDetail="Today’s orders appear here and reset daily at 12:00 AM. Use View all orders → to check earlier dates."
+                />
+              )}
 
               {overviewTab === 'position' && (
                 portfolio?.open_positions.length ? (
@@ -1326,7 +1451,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                                 confirmLabel: 'Square Off Position',
                                 tone: 'danger',
                                 onConfirm: () => {
-                                  void runAction(() => request('/api/v1/paper/positions/exit', { method: 'POST' }), 'Paper position closed successfully at market price.', () => syncExecutionState(true))
+                                  void runAction(() => request(`/api/v1/paper/positions/exit?instrument_identifier=${encodeURIComponent(p.instrument_identifier)}`, { method: 'POST' }), `Square off executed for ${p.instrument_identifier}.`, () => syncExecutionState(true))
                                 },
                               })
                             }}
@@ -1443,46 +1568,58 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                 <span className="tag lime">STRATEGY DYNAMIC</span>
               </div>
 
-              <div className="risk-snapshot-grid">
-                <div className="risk-snapshot-tile is-sl">
-                  <div className="risk-snapshot-head">
-                    <span>Stop loss</span>
-                    <span className="risk-snapshot-tag" style={{ color: '#f87171' }}>C2 LOW</span>
+              {(() => {
+                const ceSl = automationStatus?.ce_setup?.levels?.c2_low_sl
+                const peSl = automationStatus?.pe_setup?.levels?.c2_low_sl
+                const ceTgt = automationStatus?.ce_setup?.levels?.target_level
+                const cePts = automationStatus?.ce_setup?.levels?.target_points
+                const peTgt = automationStatus?.pe_setup?.levels?.target_level
+                const pePts = automationStatus?.pe_setup?.levels?.target_points
+                const slDisplay = ceSl && peSl
+                  ? `CE ₹${ceSl} · PE ₹${peSl}`
+                  : ceSl
+                    ? `CE ₹${ceSl}`
+                    : peSl
+                      ? `PE ₹${peSl}`
+                      : 'C2 Low (Setup)'
+                const tgtDisplay = ceTgt && peTgt
+                  ? `CE ₹${ceTgt} · PE ₹${peTgt}`
+                  : ceTgt
+                    ? `CE ₹${ceTgt}${cePts ? ` (+${cePts})` : ''}`
+                    : peTgt
+                      ? `PE ₹${peTgt}${pePts ? ` (+${pePts})` : ''}`
+                      : '80% × C2 Range'
+                return (
+                  <div className="risk-snapshot-grid">
+                    <div className="risk-snapshot-tile is-sl">
+                      <div className="risk-snapshot-head">
+                        <span>Stop loss</span>
+                        <span className="risk-snapshot-tag" style={{ color: '#f87171' }}>C2 LOW</span>
+                      </div>
+                      <div
+                        className="risk-snapshot-value"
+                        style={{ color: '#fca5a5', fontSize: ceSl && peSl ? '12.5px' : undefined }}
+                        title={slDisplay}
+                      >
+                        {slDisplay}
+                      </div>
+                    </div>
+                    <div className="risk-snapshot-tile is-target">
+                      <div className="risk-snapshot-head">
+                        <span>Profit target</span>
+                        <span className="risk-snapshot-tag" style={{ color: '#34d399' }}>80% C2 RANGE</span>
+                      </div>
+                      <div
+                        className="risk-snapshot-value"
+                        style={{ color: '#6ee7b7', fontSize: ceTgt && peTgt ? '12.5px' : undefined }}
+                        title={tgtDisplay}
+                      >
+                        {tgtDisplay}
+                      </div>
+                    </div>
                   </div>
-                  <div
-                    className="risk-snapshot-value"
-                    style={{ color: '#fca5a5' }}
-                    title={
-                      automationStatus?.three_candle_setup?.levels?.c2_low_sl
-                        ? `₹${automationStatus.three_candle_setup.levels.c2_low_sl} (C2 Low)`
-                        : 'C2 Low (Green Setup Candle Low)'
-                    }
-                  >
-                    {automationStatus?.three_candle_setup?.levels?.c2_low_sl
-                      ? `₹${automationStatus.three_candle_setup.levels.c2_low_sl}`
-                      : 'C2 Low (Setup)'}
-                  </div>
-                </div>
-                <div className="risk-snapshot-tile is-target">
-                  <div className="risk-snapshot-head">
-                    <span>Profit target</span>
-                    <span className="risk-snapshot-tag" style={{ color: '#34d399' }}>80% C2 RANGE</span>
-                  </div>
-                  <div
-                    className="risk-snapshot-value"
-                    style={{ color: '#6ee7b7' }}
-                    title={
-                      automationStatus?.three_candle_setup?.levels?.target_level
-                        ? `₹${automationStatus.three_candle_setup.levels.target_level} (+${automationStatus.three_candle_setup.levels.target_points} pts)`
-                        : '(C2 High − C2 Low) × 80%'
-                    }
-                  >
-                    {automationStatus?.three_candle_setup?.levels?.target_level
-                      ? `₹${automationStatus.three_candle_setup.levels.target_level} (+${automationStatus.three_candle_setup.levels.target_points})`
-                      : '80% × C2 Range'}
-                  </div>
-                </div>
-              </div>
+                )
+              })()}
 
               <form onSubmit={saveRisk} className="risk-form-grid">
                 <Field
@@ -1556,8 +1693,82 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
             </div>
           </details>
         </>}
-        {page === 'positions' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">PAPER PORTFOLIO</span><h2>Active positions</h2></div><span className="tag">{portfolio?.open_positions.length ?? 0} / 1 OPEN</span></div>{portfolio?.open_positions.length ? <div className="position-grid">{portfolio.open_positions.map((p) => <div className="position-card" key={p.id}><div className="position-title"><strong>{p.instrument_identifier}</strong><span className="tag lime">OPEN</span></div><div className="position-stats"><span>Quantity<strong>{p.quantity}</strong></span><span>Avg. entry<strong>{money(p.average_entry_price)}</strong></span><span>Stop loss<strong>{money(p.stop_loss_price)}</strong></span><span>Target<strong>{money(p.target_price)}</strong></span><span>Latest mark<strong>{money(portfolio.latest_mark_price)}</strong></span><span>Unrealized P&L<strong className={Number(portfolio.unrealized_pnl ?? 0) >= 0 ? 'positive' : 'negative'}>{money(portfolio.unrealized_pnl)}</strong></span></div><p className="muted-text">Opened {dateTime(p.opened_at)} · exits are monitored by the paper execution service.</p></div>)}</div> : <Empty title="No open position" detail="Positions appear here after a paper order is explicitly filled." />}</section>}
-        {page === 'orders' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">ORDER EXECUTION ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span><h2>Order history</h2></div><span className="tag">{orders.length} RECORDS</span></div><OrdersTable rows={orders} broker={multiBrokers?.selected_broker} expanded /></section>}
+        {page === 'positions' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">PAPER PORTFOLIO</span><h2>Active positions</h2></div><span className="tag">{portfolio?.open_positions.length ?? 0} / 2 OPEN</span></div>{portfolio?.open_positions.length ? <div className="position-grid">{portfolio.open_positions.map((p) => <div className="position-card" key={p.id}><div className="position-title"><strong>{p.instrument_identifier}</strong><span className="tag lime">OPEN</span></div><div className="position-stats"><span>Quantity<strong>{p.quantity}</strong></span><span>Avg. entry<strong>{money(p.average_entry_price)}</strong></span><span>Stop loss<strong>{money(p.stop_loss_price)}</strong></span><span>Target<strong>{money(p.target_price)}</strong></span><span>Latest mark<strong>{money(portfolio.latest_mark_price)}</strong></span><span>Unrealized P&L<strong className={Number(portfolio.unrealized_pnl ?? 0) >= 0 ? 'positive' : 'negative'}>{money(portfolio.unrealized_pnl)}</strong></span></div><p className="muted-text">Opened {dateTime(p.opened_at)} · exits are monitored by the paper execution service.</p></div>)}</div> : <Empty title="No open position" detail="Positions appear here after a paper order is explicitly filled." />}</section>}
+        {page === 'orders' && (() => {
+          const todayDateStr = todayIstDate
+          const baseOrders = orderHistoryResult?.date === orderHistoryDate ? orderHistoryResult.rows : orders
+          const filteredOrders = baseOrders.filter((row) => toIstDateKey(row.created_at) === orderHistoryDate)
+          const formattedDate = formatFilterDate(orderHistoryDate)
+          return (
+            <section className="panel full-panel">
+              <div className="panel-head order-history-head">
+                <div>
+                  <span className="eyebrow">ORDER EXECUTION ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span>
+                  <h2>Order history</h2>
+                </div>
+                <HistoryDateFilterBar
+                  date={orderHistoryDate}
+                  todayDate={todayDateStr}
+                  recordCount={filteredOrders.length}
+                  ariaLabel="Filter order history by date"
+                  onChange={setOrderHistoryDate}
+                  onResetToday={() => setOrderHistoryDate(getTodayDateString())}
+                />
+              </div>
+              {orderHistoryError && <div className="notice-strip" style={{ borderLeftColor: '#f87171', color: '#fecaca', marginBottom: '12px' }}>{orderHistoryError}</div>}
+              <OrdersTable
+                rows={filteredOrders}
+                broker={multiBrokers?.selected_broker}
+                expanded
+                emptyTitle={orderHistoryLoading ? 'Loading order history…' : `No orders found for ${formattedDate}`}
+                emptyDetail={
+                  orderHistoryLoading
+                    ? `Fetching recorded orders for ${formattedDate}…`
+                    : `No paper or strategy orders were placed on ${formattedDate}. Choose another date above to view earlier order history.`
+                }
+              />
+            </section>
+          )
+        })()}
+        {page === 'margins' && (() => {
+          const todayDateStr = todayIstDate
+          const baseMargins = marginHistoryResult?.date === marginHistoryDate ? marginHistoryResult.rows : trades
+          const filteredMargins = baseMargins.filter(
+            (row) =>
+              toIstDateKey(row.opened_at) === marginHistoryDate ||
+              (row.closed_at ? toIstDateKey(row.closed_at) === marginHistoryDate : false),
+          )
+          const formattedDate = formatFilterDate(marginHistoryDate)
+          return (
+            <section className="panel full-panel">
+              <div className="panel-head order-history-head">
+                <div>
+                  <span className="eyebrow">MARGIN LEDGER · ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span>
+                  <h2>Margin history</h2>
+                </div>
+                <HistoryDateFilterBar
+                  date={marginHistoryDate}
+                  todayDate={todayDateStr}
+                  recordCount={filteredMargins.length}
+                  ariaLabel="Filter margin history by date"
+                  onChange={setMarginHistoryDate}
+                  onResetToday={() => setMarginHistoryDate(getTodayDateString())}
+                />
+              </div>
+              {marginHistoryError && <div className="notice-strip" style={{ borderLeftColor: '#f87171', color: '#fecaca', marginBottom: '12px' }}>{marginHistoryError}</div>}
+              <MarginsTable
+                rows={filteredMargins}
+                broker={multiBrokers?.selected_broker}
+                emptyTitle={marginHistoryLoading ? 'Loading margin history…' : `No margin records found for ${formattedDate}`}
+                emptyDetail={
+                  marginHistoryLoading
+                    ? `Fetching margin allocations for ${formattedDate}…`
+                    : `No margin allocations or releases were recorded on ${formattedDate}. Choose another date above to view earlier margin history.`
+                }
+              />
+            </section>
+          )
+        })()}
         {page === 'trades' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">RECONCILED TRADES · ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span><h2>Trade history</h2></div><span className="tag">{trades.length} RECORDS</span></div>{trades.length ? <div className="table-wrap"><table><thead><tr><th>Instrument</th><th>Broker</th><th>Status</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Gross P&L</th><th>Costs</th><th>Net P&L</th><th>Opened</th></tr></thead><tbody>{trades.map((t) => <tr key={t.id}><td className="mono">{t.instrument_identifier}</td><td><span className="tag lime">{(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></td><td><Status value={t.status} /></td><td>{t.exit_quantity}/{t.entry_quantity}</td><td>{money(t.average_entry_price)}</td><td>{money(t.average_exit_price)}</td><td>{money(t.gross_realized_pnl)}</td><td>{money(t.transaction_costs)}</td><td className={Number(t.net_realized_pnl) >= 0 ? 'positive' : 'negative'}>{money(t.net_realized_pnl)}</td><td>{dateTime(t.opened_at)}</td></tr>)}</tbody></table></div> : <Empty title="No trades recorded" detail="Filled positions will be listed here when they are closed." />}</section>}
         {page === 'daily_scanner' && (
           <div className="daily-scanner-page">
@@ -2023,11 +2234,16 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                     <span className="tag red">C2 LOW</span>
                   </div>
                   <div style={{ fontSize: '15px', fontWeight: 700, color: '#f87171' }}>
-                    {automationStatus?.three_candle_setup?.levels?.c2_low_sl
-                      ? `₹${automationStatus.three_candle_setup.levels.c2_low_sl} (Active Setup C2 Low)`
-                      : 'Candle 2 Low (Green setup candle low)'}
+                    {(() => {
+                      const ceSl = automationStatus?.ce_setup?.levels?.c2_low_sl
+                      const peSl = automationStatus?.pe_setup?.levels?.c2_low_sl
+                      if (ceSl && peSl) return `CE ₹${ceSl} · PE ₹${peSl}`
+                      if (ceSl) return `CE ₹${ceSl} (Selected Strike C2 Low)`
+                      if (peSl) return `PE ₹${peSl} (Selected Strike C2 Low)`
+                      return 'Candle 2 Low (Selected Strike C2 Low)'
+                    })()}
                   </div>
-                  <small style={{ color: '#636f82', fontSize: '10px' }}>Fail-closed exit: triggers immediately if tick &lt; C2_LOW</small>
+                  <small style={{ color: '#636f82', fontSize: '10px' }}>Fail-closed exit: triggers immediately if option tick &lt; C2_LOW</small>
                 </div>
                 <div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
@@ -2035,9 +2251,14 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                     <span className="tag lime">80% C2 RANGE</span>
                   </div>
                   <div style={{ fontSize: '15px', fontWeight: 700, color: '#34d399' }}>
-                    {automationStatus?.three_candle_setup?.levels?.target_level
-                      ? `₹${automationStatus.three_candle_setup.levels.target_level} (+${automationStatus.three_candle_setup.levels.target_points} pts)`
-                      : '(C2 High − C2 Low) × 80%'}
+                    {(() => {
+                      const ceT = automationStatus?.ce_setup?.levels
+                      const peT = automationStatus?.pe_setup?.levels
+                      if (ceT?.target_level && peT?.target_level) return `CE ₹${ceT.target_level} · PE ₹${peT.target_level}`
+                      if (ceT?.target_level) return `CE ₹${ceT.target_level} (+${ceT.target_points} pts)`
+                      if (peT?.target_level) return `PE ₹${peT.target_level} (+${peT.target_points} pts)`
+                      return '(C2 High − C2 Low) × 80% (Selected Strike)'
+                    })()}
                   </div>
                   <small style={{ color: '#636f82', fontSize: '10px' }}>Dynamic target: 80% of C2 range above entry breakout</small>
                 </div>
@@ -2055,7 +2276,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                 <Guard label="Strategy Stop Loss" value="Strictly Candle 2 Low on underlying NIFTY chart (dynamic per setup)" />
                 <Guard label="Strategy Profit Target" value="Strictly (C2 High − C2 Low) × 80% on underlying NIFTY chart" />
                 <Guard label="Square off" value={`${(risk?.square_off_time ?? riskForm.square_off_time).slice(0, 5)} IST`} />
-                <Guard label="Open positions" value="Maximum 1 · sequential trades allowed" />
+                <Guard label="Open positions" value="Concurrent CE + PE (max 1 CE + 1 PE)" />
                 <Guard label="Emergency stop" value={risk?.emergency_stop ? 'ACTIVE (TRADING BLOCKED)' : 'Inactive'} />
               </div>
               <button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} style={{ marginTop: '16px' }} disabled={saving} onClick={() => void runAction(async () => {
@@ -2066,15 +2287,32 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
           </div>
         )}
         {page === 'strategy' && (() => {
-          const tc = automationStatus?.three_candle_setup
+          const tc = (strategySideTab === 'CE' ? automationStatus?.ce_setup : automationStatus?.pe_setup) ?? automationStatus?.three_candle_setup
+          const sideContractLabel = tc?.position?.selected_contract ?? tc?.position?.selected_ce_contract ?? tc?.instrument_id ?? `NIFTY ${strategySideTab}`
           return (
             <section className="panel full-panel">
-              <div className="panel-head">
+              <div className="panel-head order-history-head">
                 <div>
-                  <span className="eyebrow">EXACT 3-CANDLE BREAKOUT STRATEGY · NO INDICATORS</span>
-                  <h2>NIFTY 5-Minute Breakout & High Invalidation Engine</h2>
+                  <span className="eyebrow">EXACT 3-CANDLE BREAKOUT STRATEGY · SELECTED STRIKE: {sideContractLabel}</span>
+                  <h2>NIFTY CE &amp; PE 5-Minute Breakout Engine</h2>
                 </div>
-                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <div className="desk-tabs">
+                    <button
+                      type="button"
+                      className={`desk-tab-btn ${strategySideTab === 'CE' ? 'active' : ''}`}
+                      onClick={() => setStrategySideTab('CE')}
+                    >
+                      NIFTY CE ({ceStrike})
+                    </button>
+                    <button
+                      type="button"
+                      className={`desk-tab-btn ${strategySideTab === 'PE' ? 'active' : ''}`}
+                      onClick={() => setStrategySideTab('PE')}
+                    >
+                      NIFTY PE ({peStrike})
+                    </button>
+                  </div>
                   <span className={`tag ${tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? 'lime' : tc?.state === 'INVALIDATED' ? 'red' : ''}`}>
                     {tc?.state ?? automationStatus?.setup_state ?? 'IDLE'}
                   </span>
@@ -2095,11 +2333,54 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                       {tc?.status_message ?? automationStatus?.status_message ?? 'Waiting for first red candle'}
                     </strong>
                     <p style={{ marginTop: '4px', fontSize: '13px' }}>
-                      Deterministic 5-minute candle structure: C1 must be red, C2 must break C1 low, close green, and strictly never exceed C1 high at any point. Breakout occurs intrabar when Candle 3 crosses above C2 high. Stop loss is strictly C2 low.
+                      Deterministic 5-minute candle structure on {sideContractLabel}: C1 must be red, C2 must break C1 low, close green, and strictly never exceed C1 high at any point. Breakout occurs intrabar when Candle 3 crosses above C2 high. Stop loss is strictly C2 low.
                     </p>
                   </div>
                 </div>
               </div>
+
+              {(automationStatus?.ce_setup || automationStatus?.pe_setup) && (
+                <div className="strategy-cards-grid" style={{ marginBottom: '16px', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))' }}>
+                  {(['CE', 'PE'] as const).map((side) => {
+                    const sideSetup = side === 'CE' ? automationStatus?.ce_setup : automationStatus?.pe_setup
+                    if (!sideSetup) return null
+                    const isLivePos = sideSetup.state === 'POSITION_OPEN' || sideSetup.state === 'ENTRY_TRIGGERED'
+                    const isFocused = strategySideTab === side
+                    return (
+                      <div
+                        key={side}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => setStrategySideTab(side)}
+                        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setStrategySideTab(side) }}
+                        className="glass-subcard strategy-candle-card"
+                        style={{
+                          cursor: 'pointer',
+                          borderColor: isLivePos ? 'rgba(52, 211, 153, 0.48)' : isFocused ? 'rgba(96, 165, 250, 0.48)' : undefined,
+                        }}
+                      >
+                        <div className="strategy-card-top">
+                          <span className="strategy-card-label" style={{ color: side === 'CE' ? '#6ee7b7' : '#f87171' }}>
+                            NIFTY {side} · {sideSetup.position?.selected_contract ?? sideSetup.position?.selected_ce_contract ?? sideSetup.instrument_id}
+                          </span>
+                          <span className={`tag ${isLivePos ? 'lime' : sideSetup.state === 'INVALIDATED' ? 'red' : ''}`} style={{ fontSize: '9.5px' }}>
+                            {sideSetup.state}
+                          </span>
+                        </div>
+                        <div className="strategy-card-headline" style={{ fontSize: '13px' }}>
+                          {sideSetup.status_message}
+                        </div>
+                        <div className="guardrail-list">
+                          <Guard label="Live Premium" value={sideSetup.position?.live_option_premium ? money(sideSetup.position.live_option_premium) : '—'} />
+                          <Guard label="Breakout Trigger (C2 High)" value={sideSetup.levels?.c2_high_trigger ? money(sideSetup.levels.c2_high_trigger) : '—'} />
+                          <Guard label="Stop Loss (C2 Low)" value={sideSetup.levels?.c2_low_sl ? money(sideSetup.levels.c2_low_sl) : '—'} />
+                          <Guard label="Target (+80% Range)" value={sideSetup.levels?.target_level ? money(sideSetup.levels.target_level) : '—'} />
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
 
               <div className="strategy-cards-grid">
                 {/* CARD 1: CANDLE 1 */}
@@ -2195,6 +2476,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
         <footer className="page-footer"><span>Paper environment · live order execution disabled</span><span>{loading ? 'Updating…' : `Updated ${new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}`}</span></footer>
       </section>
     </main>
+    <GlassToastViewport toasts={toasts} onDismiss={dismissToast} />
     <GlassConfirmModal dialog={confirmDialog} busy={saving} onClose={() => setConfirmDialog(null)} />
   </div>
 }
@@ -2203,7 +2485,19 @@ function Metric({ label, value, detail, positive }: { label: string; value: stri
 function Guard({ label, value }: { label: string; value: string }) { return <div className="guard-row"><span>{label}</span><strong>{value}</strong></div> }
 function Field({ label, value, onChange, placeholder, type = 'number', required = false }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; type?: string; required?: boolean }) { return <label className="field"><span>{label}</span><input type={type} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} required={required} min={type === 'number' ? '0' : undefined} step={type === 'number' ? 'any' : undefined} /></label> }
 function Status({ value }: { value: string }) { return <span className={`status-badge ${value.toLowerCase()}`}>{value.replace('_', ' ')}</span> }
-function OrdersTable({ rows, broker = 'ANGEL_ONE', expanded = false }: { rows: Order[]; broker?: string; expanded?: boolean }) {
+function OrdersTable({
+  rows,
+  broker = 'ANGEL_ONE',
+  expanded = false,
+  emptyTitle = 'No paper orders',
+  emptyDetail = 'Orders are recorded after an explicit paper execution request.',
+}: {
+  rows: Order[]
+  broker?: string
+  expanded?: boolean
+  emptyTitle?: string
+  emptyDetail?: string
+}) {
   return rows.length ? (
     <div className="table-wrap">
       <table>
@@ -2242,7 +2536,110 @@ function OrdersTable({ rows, broker = 'ANGEL_ONE', expanded = false }: { rows: O
       </table>
     </div>
   ) : (
-    <Empty title="No paper orders" detail="Orders are recorded after an explicit paper execution request." />
+    <Empty title={emptyTitle} detail={emptyDetail} />
+  )
+}
+function HistoryDateFilterBar({
+  date,
+  todayDate,
+  recordCount,
+  ariaLabel,
+  onChange,
+  onResetToday,
+}: {
+  date: string
+  todayDate: string
+  recordCount: number
+  ariaLabel: string
+  onChange: (value: string) => void
+  onResetToday: () => void
+}) {
+  return (
+    <div className="order-filter-bar">
+      <label className="order-date-control">
+        <span className="eyebrow">FILTER DATE</span>
+        <input
+          type="date"
+          className="glass-input order-date-input"
+          aria-label={ariaLabel}
+          value={date}
+          max={todayDate}
+          onChange={(e) => onChange(e.target.value || getTodayDateString())}
+        />
+      </label>
+      <button
+        type="button"
+        className="small-button order-today-btn"
+        disabled={date === todayDate}
+        onClick={onResetToday}
+      >
+        Today
+      </button>
+      <span className="tag">
+        {recordCount} {recordCount === 1 ? 'RECORD' : 'RECORDS'}
+      </span>
+    </div>
+  )
+}
+function MarginsTable({
+  rows,
+  broker = 'ANGEL_ONE',
+  emptyTitle = 'No margin records',
+  emptyDetail = 'Margin utilization appears when positions are opened or closed.',
+}: {
+  rows: Trade[]
+  broker?: string
+  emptyTitle?: string
+  emptyDetail?: string
+}) {
+  return rows.length ? (
+    <div className="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Ref ID</th>
+            <th>Instrument</th>
+            <th>Route</th>
+            <th>Qty</th>
+            <th>Entry Price</th>
+            <th>Margin Used</th>
+            <th>Released Value</th>
+            <th>Charges</th>
+            <th>Net P&amp;L</th>
+            <th>Margin Status</th>
+            <th>Timestamp</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((t) => {
+            const marginUsed = (Number(t.average_entry_price) * t.entry_quantity).toFixed(2)
+            const releasedValue = t.average_exit_price != null && t.exit_quantity > 0
+              ? (Number(t.average_exit_price) * t.exit_quantity).toFixed(2)
+              : null
+            const marginStatus = t.status === 'OPEN' ? 'BLOCKED' : 'RELEASED'
+            return (
+              <tr key={t.id}>
+                <td className="mono" style={{ fontSize: '10px', color: '#636f82' }}>MRG-{String(t.id).padStart(4, '0')}</td>
+                <td className="mono" style={{ fontWeight: 600 }}>{t.instrument_identifier}</td>
+                <td><span className="tag lime" style={{ fontSize: '9px' }}>{broker.replace('_', ' ')}</span></td>
+                <td>{t.status === 'CLOSED' ? `${t.exit_quantity}/${t.entry_quantity}` : t.entry_quantity}</td>
+                <td>{money(t.average_entry_price)}</td>
+                <td style={{ fontWeight: 600, color: t.status === 'OPEN' ? '#fbbf24' : '#f3f6fa' }}>{money(marginUsed)}</td>
+                <td>{releasedValue != null ? money(releasedValue) : '—'}</td>
+                <td>{money(t.transaction_costs)}</td>
+                <td className={t.status === 'CLOSED' ? (Number(t.net_realized_pnl) >= 0 ? 'positive' : 'negative') : ''}>
+                  {t.status === 'CLOSED' ? money(t.net_realized_pnl) : '—'}
+                </td>
+                <td><Status value={marginStatus} /></td>
+                <td style={{ fontSize: '10px', color: '#636f82' }}>{dateTime(t.closed_at ?? t.opened_at)}</td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+  ) : (
+    <Empty title={emptyTitle} detail={emptyDetail} />
   )
 }
 function Empty({ title, detail }: { title: string; detail: string }) { return <div className="empty-state"><strong>{title}</strong><span>{detail}</span></div> }

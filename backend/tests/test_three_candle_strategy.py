@@ -352,3 +352,283 @@ def test_12_dynamic_target_and_sl_calculation():
     engine.process_tick(Decimal("25024.50"), t2 + timedelta(minutes=2))
     assert engine.setup.state == ThreeCandleState.TARGET_TRIGGERED
     assert "80%" in engine.setup.status_message
+
+
+def test_13_simultaneous_ce_pe_live_ticks_buy_and_immediate_sl_exit(monkeypatch):
+    """TEST 13: Dual CE & PE strategy monitoring executes simultaneous BUYs and immediate SL exits."""
+    from datetime import date
+    from sqlalchemy import select
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    import app.db as app_db
+    import app.execution.paper_bridge as paper_bridge
+    from app.execution.models import PaperOrderRecord, PaperPositionRecord
+    from app.market_data.angel_one_feed import LiveTick
+    from app.market_data.candle_aggregator import candle_aggregator
+    from app.market_data.routes import _strategy_tick_dispatcher
+    from app.options.live_market_service import live_option_service
+    from app.options.models import OptionContractRecord
+    from app.strategy.user_strategy_registry import (
+        bind_user_dual_contracts,
+        clear_user_strategy_engine,
+        get_user_dual_strategy_engines,
+    )
+
+    test_engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(test_engine)
+    factory = sessionmaker(bind=test_engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+    monkeypatch.setattr(app_db, "SessionLocal", factory)
+    monkeypatch.setattr(paper_bridge, "SessionLocal", factory)
+    monkeypatch.setattr(paper_bridge, "square_off_due", lambda *_: False)
+    monkeypatch.setattr("app.market_data.candle_aggregator.SessionLocal", factory)
+
+    user_id = "dual-ce-pe-test-user"
+    ce_sym = "NIFTY15DEC2625900CE"
+    pe_sym = "NIFTY15DEC2625600PE"
+    ce_tok = "990001"
+    pe_tok = "990002"
+
+    # Mock live option resolution to deterministic CE and PE contracts
+    def _mock_find_nearest(strike, expiry, opt_type):
+        if opt_type == "CE":
+            return {"symbol": ce_sym, "token": ce_tok, "strike": 25900.0, "expiry_date": "2026-12-15"}
+        return {"symbol": pe_sym, "token": pe_tok, "strike": 25600.0, "expiry_date": "2026-12-15"}
+
+    def _mock_by_token(tok):
+        if str(tok) == ce_tok:
+            return {"symbol": ce_sym, "token": ce_tok, "strike": 25900.0, "expiry_date": "2026-12-15"}
+        if str(tok) == pe_tok:
+            return {"symbol": pe_sym, "token": pe_tok, "strike": 25600.0, "expiry_date": "2026-12-15"}
+        return None
+
+    def _mock_by_symbol(sym):
+        if sym == ce_sym:
+            return {"symbol": ce_sym, "token": ce_tok, "strike": 25900.0, "expiry_date": "2026-12-15"}
+        if sym == pe_sym:
+            return {"symbol": pe_sym, "token": pe_tok, "strike": 25600.0, "expiry_date": "2026-12-15"}
+        return None
+
+    monkeypatch.setattr(live_option_service, "find_nearest_contract", _mock_find_nearest)
+    monkeypatch.setattr(live_option_service, "get_instrument_by_token", _mock_by_token)
+    monkeypatch.setattr(live_option_service, "get_instrument_by_symbol", _mock_by_symbol)
+
+    # Clear any prior aggregator incomplete bars for test symbols
+    candle_aggregator._incomplete_bars.pop(ce_sym, None)
+    candle_aggregator._incomplete_bars.pop(pe_sym, None)
+
+    try:
+        with factory() as session:
+            user = UserRecord(
+                id=user_id,
+                client_id="DUAL01",
+                email="dual@example.com",
+                full_name="Dual Algo User",
+                password_hash="hashed",
+            )
+            session.add(user)
+            session.commit()
+            session.info["user_id"] = user_id
+
+            bindings = bind_user_dual_contracts(
+                user_id=user_id,
+                db=session,
+                ce_strike=25900,
+                pe_strike=25600,
+                expiry="2026-12-15",
+                ce_lots=1,
+                pe_lots=1,
+                activate=True,
+            )
+            assert bindings["CE"]["symbol"] == ce_sym
+            assert bindings["PE"]["symbol"] == pe_sym
+
+        # Align timestamps cleanly to NSE 5-minute buckets (09:15 IST = 03:45 UTC)
+        t_c1 = datetime(2026, 12, 7, 3, 46, 0, tzinfo=timezone.utc)
+        t_c2 = datetime(2026, 12, 7, 3, 51, 0, tzinfo=timezone.utc)
+        t_c3 = datetime(2026, 12, 7, 3, 55, 1, tzinfo=timezone.utc)
+
+        # Feed C1 (Red), C2 (Breaks C1 low, closes Green without exceeding C1 high), C3 (Breakout > C2_HIGH)
+        # simultaneously via live tick dispatcher for BOTH CE & PE
+        for tok, c1_vals, c2_vals, breakout_px in (
+            (ce_tok, ("150.00", "152.00", "145.00", "146.00"), ("144.00", "150.00", "143.00", "149.00"), "150.50"),
+            (pe_tok, ("120.00", "122.00", "115.00", "116.00"), ("114.00", "119.00", "113.00", "118.00"), "119.50"),
+        ):
+            # C1 open -> high -> low -> close
+            for sec, px in enumerate(c1_vals):
+                _strategy_tick_dispatcher(LiveTick(
+                    token=tok,
+                    exchange_type=2,
+                    last_traded_price=Decimal(px),
+                    exchange_timestamp=t_c1 + timedelta(seconds=sec * 10),
+                ))
+            # C2 open -> low -> high -> close (first tick at t_c2 closes C1!)
+            for sec, px in enumerate(c2_vals):
+                _strategy_tick_dispatcher(LiveTick(
+                    token=tok,
+                    exchange_type=2,
+                    last_traded_price=Decimal(px),
+                    exchange_timestamp=t_c2 + timedelta(seconds=sec * 10),
+                ))
+            # C3 breakout tick (closes C2 & immediately triggers BUY!)
+            _strategy_tick_dispatcher(LiveTick(
+                token=tok,
+                exchange_type=2,
+                last_traded_price=Decimal(breakout_px),
+                best_bid=Decimal(breakout_px) - Decimal("0.10"),
+                best_ask=Decimal(breakout_px),
+                exchange_timestamp=t_c3,
+            ))
+
+        dual = get_user_dual_strategy_engines(user_id)
+        assert dual["CE"].setup.state == ThreeCandleState.POSITION_OPEN
+        assert dual["PE"].setup.state == ThreeCandleState.POSITION_OPEN
+        assert dual["CE"].setup.stop_loss_level == Decimal("143.00")
+        assert dual["PE"].setup.stop_loss_level == Decimal("113.00")
+
+        with factory() as session:
+            session.info["user_id"] = user_id
+            open_positions = list(session.scalars(select(PaperPositionRecord).where(PaperPositionRecord.status == "OPEN")))
+            assert {p.instrument_identifier for p in open_positions} == {ce_sym, pe_sym}
+            assert {p.slot_id for p in open_positions} == {1, 2}
+
+        # Immediate Stop Loss hit ONLY on PE (112.50 < 113.00 C2_LOW)
+        _strategy_tick_dispatcher(LiveTick(
+            token=pe_tok,
+            exchange_type=2,
+            last_traded_price=Decimal("112.50"),
+            best_bid=Decimal("112.40"),
+            best_ask=Decimal("112.60"),
+            exchange_timestamp=t_c3 + timedelta(seconds=5),
+        ))
+
+        assert dual["PE"].setup.state == ThreeCandleState.POSITION_CLOSED
+        assert dual["CE"].setup.state == ThreeCandleState.POSITION_OPEN  # CE unaffected!
+
+        with factory() as session:
+            session.info["user_id"] = user_id
+            still_open = list(session.scalars(select(PaperPositionRecord).where(PaperPositionRecord.status == "OPEN")))
+            assert [p.instrument_identifier for p in still_open] == [ce_sym]
+            pe_sell = session.scalar(
+                select(PaperOrderRecord).where(
+                    PaperOrderRecord.instrument_identifier == pe_sym,
+                    PaperOrderRecord.side == "SELL",
+                )
+            )
+            assert pe_sell is not None
+            assert pe_sell.status == "FILLED"
+            assert pe_sell.exit_reason == "STOP_LOSS"
+    finally:
+        clear_user_strategy_engine(user_id)
+        candle_aggregator._incomplete_bars.pop(ce_sym, None)
+        candle_aggregator._incomplete_bars.pop(pe_sym, None)
+        candle_aggregator._last_ltp.pop(ce_sym, None)
+        candle_aggregator._last_ltp.pop(pe_sym, None)
+        test_engine.dispose()
+
+
+def test_14_selected_strike_rate_drives_buy_sell_sl_and_target(monkeypatch):
+    """TEST 14: Selected strike's live rate drives BUY, SELL, SL (C2_LOW), and Target (+80% C2 Range) with zero fixed price."""
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from fastapi import Request
+    import app.db as app_db
+    import app.execution.paper_bridge as paper_bridge
+    from app.auth import routes as auth_routes
+    from app.execution.models import PaperOrderRecord, PaperPositionRecord
+    from app.main import app
+    from app.market_data.angel_one_feed import angel_one_feed
+    from app.options.live_market_service import live_option_service
+    from app.strategy.user_strategy_registry import clear_user_strategy_engine
+
+    monkeypatch.setattr(auth_routes.settings, "auth_cookie_secure", False)
+    test_engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(test_engine)
+    factory = sessionmaker(bind=test_engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+    monkeypatch.setattr(app_db, "SessionLocal", factory)
+    monkeypatch.setattr(paper_bridge, "SessionLocal", factory)
+    monkeypatch.setattr(paper_bridge, "square_off_due", lambda *_: False)
+
+    ce_sym = "NIFTY15DEC2625900CE"
+    ce_tok = "990101"
+    pe_sym = "NIFTY15DEC2625600PE"
+    pe_tok = "990102"
+    live_strike_rate = Decimal("214.50")
+
+    monkeypatch.setattr(
+        live_option_service,
+        "find_nearest_contract",
+        lambda strike, expiry, opt_type: (
+            {"symbol": ce_sym, "token": ce_tok, "strike": 25900.0, "expiry_date": "2026-12-15"}
+            if opt_type == "CE"
+            else {"symbol": pe_sym, "token": pe_tok, "strike": 25600.0, "expiry_date": "2026-12-15"}
+        ),
+    )
+    monkeypatch.setattr(
+        live_option_service,
+        "get_instrument_by_symbol",
+        lambda sym: (
+            {"symbol": ce_sym, "token": ce_tok, "strike": 25900.0, "expiry_date": "2026-12-15"}
+            if sym == ce_sym
+            else ({"symbol": pe_sym, "token": pe_tok, "strike": 25600.0, "expiry_date": "2026-12-15"} if sym == pe_sym else None)
+        ),
+    )
+    angel_one_feed.last_ltp[ce_tok] = live_strike_rate
+    angel_one_feed.last_ltp[ce_sym] = live_strike_rate
+
+    def _override_db(request: Request = None):
+        session = factory()
+        if request is not None and getattr(getattr(request, "state", None), "user_id", None):
+            session.info["user_id"] = request.state.user_id
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[app_db.get_db] = _override_db
+    user_id = None
+    try:
+        client = TestClient(app, base_url="http://testserver")
+        assert client.post(
+            "/api/v1/auth/signup",
+            json={"full_name": "Strike Rate", "client_id": "SR259", "email": "sr@example.com", "password": "Strong-Password-123!"},
+        ).status_code == 201
+        login = client.post("/api/v1/auth/login", json={"client_id": "SR259", "password": "Strong-Password-123!"})
+        assert login.status_code == 200
+        user_id = login.json()["user"]["id"]
+        csrf = client.cookies.get("nifty_csrf", "")
+
+        res = client.post(
+            "/api/v1/strategy/three-candle/simulate-entry",
+            json={"side": "CE", "ce_strike": 25900, "pe_strike": 25600, "expiry": "2026-12-15"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert res.status_code == 200
+        summary = res.json()["summary"]
+        assert summary["position"]["selected_ce_contract"] == ce_sym
+
+        # Confirm levels & fill are scaled strictly to ₹214.50 strike price (not 25880 or 125.25)
+        sl = Decimal(summary["levels"]["c2_low_sl"])
+        tgt = Decimal(summary["levels"]["target_level"])
+        fill = Decimal(summary["position"]["actual_entry_avg_fill"])
+        assert Decimal("180") < sl < Decimal("220")
+        assert Decimal("205") < fill < Decimal("230")
+        assert tgt > fill
+
+        with factory() as session:
+            session.info["user_id"] = user_id
+            pos = session.scalar(select(PaperPositionRecord).where(PaperPositionRecord.status == "OPEN"))
+            assert pos is not None
+            assert pos.instrument_identifier == ce_sym
+            assert pos.stop_loss_price == sl
+            assert pos.target_price == tgt
+    finally:
+        if user_id:
+            clear_user_strategy_engine(user_id)
+        angel_one_feed.last_ltp.pop(ce_tok, None)
+        angel_one_feed.last_ltp.pop(ce_sym, None)
+        app.dependency_overrides.pop(app_db.get_db, None)
+        test_engine.dispose()

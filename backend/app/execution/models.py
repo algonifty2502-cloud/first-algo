@@ -72,7 +72,7 @@ class PaperFillRecord(TenantScopedMixin, Base):
 class PaperPositionRecord(TenantScopedMixin, Base):
     __tablename__ = "paper_positions"
     __table_args__ = (
-        CheckConstraint("slot_id = 1", name="ck_paper_position_single_slot"),
+        CheckConstraint("slot_id IN (1, 2)", name="ck_paper_position_slot_valid"),
         CheckConstraint("quantity >= 0", name="ck_paper_position_quantity_nonnegative"),
         CheckConstraint("status IN ('OPEN', 'CLOSED')", name="ck_paper_position_status"),
         Index(

@@ -135,6 +135,10 @@ class MultiBrokerRegistry:
             "brokers": statuses,
         }
 
+    @staticmethod
+    def _option_side(symbol: str) -> str:
+        return "PE" if symbol.strip().upper().endswith("PE") else "CE"
+
     def route_strategy_order(self, order: BrokerOrderRequest) -> BrokerOrderResponse:
         """
         Core Order Routing Rule:
@@ -148,12 +152,17 @@ class MultiBrokerRegistry:
         if not status.connected:
             raise PermissionError(f"Selected execution broker {active_adapter.display_name} is not connected.")
 
-        # Single Open Position Check across all connected broker adapters
+        # Single Open Position Check per option side (CE vs PE) across connected broker adapters
         if order.side.value == "BUY":
+            target_side = self._option_side(order.trading_symbol)
             for b_adapter in self._adapters.values():
                 if not b_adapter.get_status().connected:
                     continue
-                open_positions = [p for p in b_adapter.get_positions() if p.quantity > 0]
+                open_positions = [
+                    p
+                    for p in b_adapter.get_positions()
+                    if p.quantity > 0 and self._option_side(p.trading_symbol) == target_side
+                ]
                 if open_positions:
                     raise ValueError(
                         f"One-open-position rule violated: Already hold open position in {open_positions[0].trading_symbol}."

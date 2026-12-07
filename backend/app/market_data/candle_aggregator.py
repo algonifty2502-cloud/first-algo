@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, time as dt_time, timedelta, timezone
 from decimal import Decimal
@@ -33,6 +35,9 @@ MARKET_TZ = ZoneInfo("Asia/Kolkata")
 SESSION_OPEN_TIME = dt_time(9, 15)
 SESSION_CLOSE_TIME = dt_time(15, 30)
 BAR_TIMEFRAME_MINUTES = 5
+
+
+_CANDLE_PERSIST_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="candle-persist")
 
 
 @dataclass
@@ -256,28 +261,49 @@ class LiveCandleAggregator:
         return payload
 
     def _persist_completed_candle(self, instrument_id: str, candle: Candle) -> None:
-        """Saves finalized 5-minute candle into database for active users and shared history."""
+        """Persist finalized 5-minute candle without blocking live WebSocket ticks on network DBs."""
         try:
-            from app.strategy.user_strategy_registry import get_active_user_strategy_engines
+            from app.strategy.user_strategy_registry import (
+                get_active_dual_engine_contexts,
+                get_active_user_strategy_engines,
+            )
 
-            user_ids = list(get_active_user_strategy_engines().keys())
-            target_uids: list[Optional[str]] = user_ids if user_ids else [None]
-            db = SessionLocal()
+            uids_set = set(get_active_user_strategy_engines().keys())
+            for uid, _, _ in get_active_dual_engine_contexts():
+                uids_set.add(uid)
+            target_uids: list[Optional[str]] = list(uids_set) if uids_set else [None]
+
+            def _write() -> None:
+                db = SessionLocal()
+                try:
+                    for uid in target_uids:
+                        if uid:
+                            db.info["user_id"] = uid
+                        else:
+                            db.info.pop("user_id", None)
+                        persist_candles(db, instrument_id, [candle], timeframe_minutes=5, source="angel_one")
+                    logger.info(
+                        "Aggregator: persisted completed 5m candle for %s at %s (O=%s, H=%s, L=%s, C=%s)",
+                        instrument_id, candle.timestamp.isoformat(), candle.open, candle.high, candle.low, candle.close,
+                    )
+                except Exception as exc:
+                    logger.warning("Aggregator: candle persist failed: %s", exc)
+                finally:
+                    db.close()
+
+            # Check dialect without leaving an open connection on StaticPool in tests
+            probe = SessionLocal()
             try:
-                for uid in target_uids:
-                    if uid:
-                        db.info["user_id"] = uid
-                    else:
-                        db.info.pop("user_id", None)
-                    persist_candles(db, instrument_id, [candle], timeframe_minutes=5, source="angel_one")
-                logger.info(
-                    "Aggregator: persisted completed 5m candle for %s at %s (O=%s, H=%s, L=%s, C=%s)",
-                    instrument_id, candle.timestamp.isoformat(), candle.open, candle.high, candle.low, candle.close
-                )
+                dialect_name = probe.bind.dialect.name if probe.bind is not None else ""
             finally:
-                db.close()
+                probe.close()
+
+            if dialect_name == "sqlite":
+                _write()
+            else:
+                _CANDLE_PERSIST_EXECUTOR.submit(_write)
         except Exception as exc:
-            logger.warning("Aggregator: could not persist completed candle: %s", exc)
+            logger.warning("Aggregator: could not schedule completed candle persistence: %s", exc)
 
     def get_current_incomplete_bar(self, instrument_id: str) -> Optional[Dict[str, Any]]:
         bar = self._incomplete_bars.get(instrument_id)

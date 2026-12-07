@@ -1,7 +1,9 @@
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Annotated
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.db import get_db
@@ -27,11 +29,23 @@ from app.execution.service import (
 )
 
 router = APIRouter(prefix="/api/v1/paper", tags=["paper-execution"])
+MARKET_TZ = ZoneInfo("Asia/Kolkata")
 
 
 def _execution_http_error(exc: PaperExecutionError) -> HTTPException:
     status_code = 404 if "not found" in str(exc) else 409
     return HTTPException(status_code=status_code, detail=str(exc))
+
+
+def _ist_day_bounds_utc(target_date: date, db: Session) -> tuple[datetime, datetime]:
+    start_ist = datetime.combine(target_date, time.min, tzinfo=MARKET_TZ)
+    end_ist = start_ist + timedelta(days=1)
+    start_utc = start_ist.astimezone(timezone.utc)
+    end_utc = end_ist.astimezone(timezone.utc)
+    if db.bind is not None and db.bind.dialect.name == "sqlite":
+        start_utc = start_utc.replace(tzinfo=None)
+        end_utc = end_utc.replace(tzinfo=None)
+    return start_utc, end_utc
 
 
 @router.post("/orders", response_model=PaperOrder)
@@ -42,9 +56,18 @@ def create_order(request: PaperOrderRequest, db: Session = Depends(get_db)) -> P
 @router.get("/orders", response_model=list[PaperOrder])
 def list_orders(
     limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+    order_date: Annotated[date | None, Query(description="Filter orders by IST calendar date (YYYY-MM-DD)")] = None,
     db: Session = Depends(get_db),
 ) -> list[PaperOrderRecord]:
-    return list(db.scalars(select(PaperOrderRecord).order_by(PaperOrderRecord.created_at.desc()).limit(limit)))
+    stmt = select(PaperOrderRecord)
+    if order_date is not None:
+        start_utc, end_utc = _ist_day_bounds_utc(order_date, db)
+        stmt = stmt.where(
+            PaperOrderRecord.created_at >= start_utc,
+            PaperOrderRecord.created_at < end_utc,
+        )
+    stmt = stmt.order_by(PaperOrderRecord.created_at.desc()).limit(limit)
+    return list(db.scalars(stmt))
 
 
 @router.get("/orders/{order_id}", response_model=PaperOrder)
@@ -98,10 +121,11 @@ def current_position(db: Session = Depends(get_db)) -> PaperPositionRecord:
 @router.post("/positions/exit", response_model=PaperOrder)
 def exit_active_position(
     exit_reason: str = "MANUAL_EXIT",
+    instrument_identifier: str | None = None,
     db: Session = Depends(get_db),
 ) -> PaperOrderRecord:
     try:
-        return exit_paper_position(db, exit_reason=exit_reason)
+        return exit_paper_position(db, exit_reason=exit_reason, instrument_identifier=instrument_identifier)
     except PaperExecutionError as exc:
         raise _execution_http_error(exc) from exc
 
@@ -121,6 +145,17 @@ def monitor_current_position(
 @router.get("/trades", response_model=list[PaperTrade])
 def list_trades(
     limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+    trade_date: Annotated[date | None, Query(description="Filter trades/margin records by IST calendar date (YYYY-MM-DD)")] = None,
     db: Session = Depends(get_db),
 ) -> list[PaperTradeRecord]:
-    return list(db.scalars(select(PaperTradeRecord).order_by(PaperTradeRecord.opened_at.desc()).limit(limit)))
+    stmt = select(PaperTradeRecord)
+    if trade_date is not None:
+        start_utc, end_utc = _ist_day_bounds_utc(trade_date, db)
+        stmt = stmt.where(
+            or_(
+                and_(PaperTradeRecord.opened_at >= start_utc, PaperTradeRecord.opened_at < end_utc),
+                and_(PaperTradeRecord.closed_at >= start_utc, PaperTradeRecord.closed_at < end_utc),
+            )
+        )
+    stmt = stmt.order_by(PaperTradeRecord.opened_at.desc()).limit(limit)
+    return list(db.scalars(stmt))

@@ -48,56 +48,123 @@ def get_market_data_provider() -> MarketDataProvider:
 # Angel One Live Feed — startup helper (called after broker auth succeeds)
 # ---------------------------------------------------------------------------
 
+def _payload_completed_candle(payload: dict):
+    completed = payload.get("completed_candle")
+    if not completed:
+        return None
+    from app.strategy.three_candle_engine import CandleData
+
+    ts = datetime.fromisoformat(completed["timestamp"])
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return CandleData(
+        open=Decimal(str(completed["open"])),
+        high=Decimal(str(completed["high"])),
+        low=Decimal(str(completed["low"])),
+        close=Decimal(str(completed["close"])),
+        timestamp=ts,
+        volume=int(completed.get("volume") or 0),
+    )
+
+
 def _strategy_tick_dispatcher(tick: LiveTick) -> None:
-    """Forward every live tick to the candle aggregator, isolated user strategy engines and paper bridge."""
+    """Forward every live tick and completed 5m candle to active dual CE/PE and legacy strategy engines."""
     try:
         from app.strategy.three_candle_engine import three_candle_engine
-        from app.strategy.user_strategy_registry import get_active_user_strategy_engines
+        from app.strategy.user_strategy_registry import (
+            get_active_dual_engine_contexts,
+            get_active_user_strategy_engines,
+        )
         from app.execution.paper_bridge import handle_strategy_signals
         from app.market_data.candle_aggregator import candle_aggregator
 
         is_opt = (tick.token != NIFTY_NSE_TOKEN)
+        tick_price = Decimal(str(tick.last_traded_price))
 
         if not is_opt:
-            candle_aggregator.process_tick(tick, instrument_override="NIFTY 50")
+            nifty_payload = candle_aggregator.process_tick(tick, instrument_override="NIFTY 50")
+            nifty_completed = _payload_completed_candle(nifty_payload)
+            if nifty_completed is not None:
+                three_candle_engine.process_candle(nifty_completed)
             three_candle_engine.process_tick(
-                Decimal(str(tick.last_traded_price)),
+                tick_price,
                 tick.exchange_timestamp,
                 is_option_tick=False,
             )
-        else:
-            from app.options.live_market_service import live_option_service
-            inst = live_option_service.get_instrument_by_token(tick.token)
-            opt_id = inst["symbol"] if inst else (three_candle_engine.setup.selected_contract_id or f"NIFTY_OPT_{tick.token}")
-            candle_aggregator.process_tick(tick, instrument_override=opt_id)
-            three_candle_engine.process_tick(
-                Decimal(str(tick.last_traded_price)),
-                tick.exchange_timestamp,
-                is_option_tick=True,
-            )
 
-        # Dispatch tick to all active user-isolated strategy engines
-        active_engines = get_active_user_strategy_engines()
-        for user_id, user_engine in active_engines.items():
+            # Dispatch NIFTY index tick to legacy user engines
+            for user_id, user_engine in get_active_user_strategy_engines().items():
+                try:
+                    if nifty_completed is not None:
+                        user_engine.process_candle(nifty_completed)
+                    user_engine.process_tick(tick_price, tick.exchange_timestamp, is_option_tick=False)
+                    handle_strategy_signals(user_engine, tick, user_id=user_id)
+                except Exception as user_exc:
+                    logger.error("Error executing NIFTY tick for user %s: %s", user_id, user_exc)
+            return
+
+        # Option tick: resolve contract symbol & aggregate its independent 5m candles
+        from app.options.live_market_service import live_option_service
+        inst = live_option_service.get_instrument_by_token(tick.token)
+        opt_id = inst["symbol"] if inst else candle_aggregator.get_instrument_id_for_token(tick.token)
+        if opt_id == tick.token:
+            opt_id = three_candle_engine.setup.selected_contract_id or f"NIFTY_OPT_{tick.token}"
+
+        payload_cache: dict[str, dict] = {}
+        opt_payload = candle_aggregator.process_tick(tick, instrument_override=opt_id)
+        payload_cache[opt_id] = opt_payload
+        opt_completed = _payload_completed_candle(opt_payload)
+
+        three_candle_engine.process_tick(tick_price, tick.exchange_timestamp, is_option_tick=True)
+
+        # Dual CE & PE simultaneous strategy evaluation (in-memory sub-ms detection + instant execution)
+        dual_contexts = get_active_dual_engine_contexts()
+        for user_id, side_engines, bindings in dual_contexts:
+            for side in ("CE", "PE"):
+                side_engine = side_engines.get(side)
+                if side_engine is None:
+                    continue
+                if not side_engine.setup.data_feed_valid and not side_engine.setup.has_active_position:
+                    continue
+                meta = bindings.get(side, {})
+                bound_token = str(meta.get("token")) if meta.get("token") else None
+                bound_symbol = meta.get("symbol") or side_engine.setup.selected_contract_id
+
+                # Match either by exact NFO token OR SIM_OPT fallback during synthetic paper sim
+                matches_leg = (
+                    (bound_token and str(tick.token) == bound_token)
+                    or (bound_symbol and opt_id == bound_symbol)
+                    or (tick.token == "SIM_OPT" and side == "CE")
+                )
+                if not matches_leg:
+                    continue
+
+                try:
+                    side_engine.setup.option_live_premium = tick_price
+                    completed_bar = opt_completed
+                    if bound_symbol and bound_symbol != opt_id:
+                        if bound_symbol not in payload_cache:
+                            payload_cache[bound_symbol] = candle_aggregator.process_tick(tick, instrument_override=bound_symbol)
+                        completed_bar = _payload_completed_candle(payload_cache[bound_symbol])
+
+                    if completed_bar is not None:
+                        side_engine.process_candle(completed_bar)
+                    side_engine.process_tick(tick_price, tick.exchange_timestamp, is_option_tick=False)
+                    lots = max(1, int(meta.get("lots", 1)))
+                    handle_strategy_signals(side_engine, tick, user_id=user_id, side=side, lots=lots)
+                except Exception as leg_exc:
+                    logger.error("Error executing %s strategy tick for user %s: %s", side, user_id, leg_exc)
+
+        # Preserve legacy user_engine option premium tracking
+        for user_id, user_engine in get_active_user_strategy_engines().items():
             try:
-                if not is_opt:
-                    user_engine.process_tick(
-                        Decimal(str(tick.last_traded_price)),
-                        tick.exchange_timestamp,
-                        is_option_tick=False,
-                    )
-                else:
-                    user_opt_id = user_engine.setup.selected_contract_id
-                    if user_opt_id and user_opt_id != opt_id:
-                        candle_aggregator.process_tick(tick, instrument_override=user_opt_id)
-                    user_engine.process_tick(
-                        Decimal(str(tick.last_traded_price)),
-                        tick.exchange_timestamp,
-                        is_option_tick=True,
-                    )
+                user_opt_id = user_engine.setup.selected_contract_id
+                if user_opt_id and user_opt_id != opt_id and user_opt_id not in payload_cache:
+                    candle_aggregator.process_tick(tick, instrument_override=user_opt_id)
+                user_engine.process_tick(tick_price, tick.exchange_timestamp, is_option_tick=True)
                 handle_strategy_signals(user_engine, tick, user_id=user_id)
             except Exception as user_exc:
-                logger.error("Error executing tick for user %s: %s", user_id, user_exc)
+                logger.error("Error executing option tick for user %s: %s", user_id, user_exc)
 
     except Exception:
         logger.exception("AngelOneFeed: strategy tick dispatch failed")
@@ -128,6 +195,20 @@ def start_angel_one_feed_from_broker(
             "error": "Angel One broker is not connected. Connect Angel One broker before starting live feed.",
         }
 
+    # Ensure user's dual CE & PE contracts & tokens are bound and subscribed before feed starts
+    subscribed_opt_tokens: list[str] = []
+    if user_id:
+        try:
+            from app.strategy.user_strategy_registry import bind_user_dual_contracts
+
+            bindings = bind_user_dual_contracts(user_id=user_id)
+            for side in ("CE", "PE"):
+                tok = bindings.get(side, {}).get("token")
+                if tok:
+                    subscribed_opt_tokens.append(str(tok))
+        except Exception as bind_exc:
+            logger.debug("Could not pre-bind CE/PE tokens for user %s: %s", user_id, bind_exc)
+
     # Real live WebSocket feed if live credentials present
     if adapter._feed_token and adapter._jwt_token and not adapter._feed_token.startswith("ao_sim_"):
         angel_one_feed.configure(
@@ -137,15 +218,20 @@ def start_angel_one_feed_from_broker(
             client_code=adapter._client_code or "",
         )
         angel_one_feed.subscribe(NIFTY_NSE_TOKEN, exchange_type=NIFTY_EXCHANGE_TYPE, mode=MODE_LTP)
+        for tok in subscribed_opt_tokens:
+            angel_one_feed.subscribe(tok, exchange_type=2, mode=MODE_LTP)
         angel_one_feed.add_tick_callback(_strategy_tick_dispatcher)
         if not angel_one_feed._running:
             angel_one_feed.start()
         return {
             "success": True,
-            "message": "Angel One live WebSocket feed connected. Subscribing to live NIFTY ticks.",
+            "message": "Angel One live WebSocket feed connected. Subscribing to live NIFTY, CE, and PE ticks.",
         }
 
-    # Paper mode feed activation with real-time simulated ticks
+    # Paper mode feed activation with sub-second simulated ticks for NIFTY + CE + PE
+    angel_one_feed.subscribe(NIFTY_NSE_TOKEN, exchange_type=NIFTY_EXCHANGE_TYPE, mode=MODE_LTP)
+    for tok in subscribed_opt_tokens:
+        angel_one_feed.subscribe(tok, exchange_type=2, mode=MODE_LTP)
     angel_one_feed.add_tick_callback(_strategy_tick_dispatcher)
     angel_one_feed.start_paper_simulation()
     return {
@@ -250,6 +336,8 @@ def angel_one_feed_status(
     ce_strike: Optional[float] = None,
     pe_strike: Optional[float] = None,
     expiry: Optional[str] = None,
+    ce_lots: Optional[int] = None,
+    pe_lots: Optional[int] = None,
     db: Session = Depends(get_db),
 ) -> AngelOneFeedStatus:
     """Return detailed Angel One feed status and simultaneous live rates for spot, NIFTY CE, and NIFTY PE."""
@@ -339,6 +427,23 @@ def angel_one_feed_status(
                 if pe_symbol == option_symbol and not pe_ltp:
                     pe_ltp = option_ltp
 
+        # Keep user dual CE/PE strategy engines synchronized with active Overview strike/expiry selections
+        if user_id and (ce_strike is not None or pe_strike is not None or expiry is not None or ce_lots is not None or pe_lots is not None):
+            try:
+                from app.strategy.user_strategy_registry import bind_user_dual_contracts
+
+                bind_user_dual_contracts(
+                    user_id=user_id,
+                    db=db,
+                    ce_strike=ce_strike,
+                    pe_strike=pe_strike,
+                    expiry=expiry,
+                    ce_lots=ce_lots,
+                    pe_lots=pe_lots,
+                )
+            except Exception:
+                pass
+
         # Subscribe active selected option, CE, and PE tokens simultaneously on live feed
         if angel_one_feed._running:
             subscribed_tokens = {
@@ -393,7 +498,16 @@ def angel_one_feed_status(
                         if q.get("data") and q["data"].get("fetched"):
                             raw_opt_ltp = q["data"]["fetched"][0].get("ltp")
                             if raw_opt_ltp:
-                                angel_one_feed.last_ltp[tok] = Decimal(str(raw_opt_ltp))
+                                opt_val = Decimal(str(raw_opt_ltp))
+                                angel_one_feed.last_ltp[tok] = opt_val
+                                _strategy_tick_dispatcher(
+                                    LiveTick(
+                                        token=str(tok),
+                                        exchange_type=2,
+                                        last_traded_price=opt_val,
+                                        exchange_timestamp=datetime.now(timezone.utc),
+                                    )
+                                )
                     except Exception:
                         pass
 

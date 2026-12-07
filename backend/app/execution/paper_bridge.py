@@ -14,11 +14,12 @@ Guarantees:
 from __future__ import annotations
 
 import logging
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import select
 
@@ -47,6 +48,138 @@ from app.strategy.three_candle_service import persist_strategy_setup
 
 logger = logging.getLogger(__name__)
 
+_EXECUTION_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+_EXECUTION_LOCKS_GUARD = threading.Lock()
+_RISK_SETTINGS_CACHE: dict[str, tuple[float, Any, Decimal]] = {}
+_RISK_CACHE_TTL_SECONDS = 2.0
+
+
+def _get_exec_lock(user_id: Optional[str], side: Optional[str]) -> threading.Lock:
+    key = (user_id or "__default__", (side or "DEFAULT").upper())
+    with _EXECUTION_LOCKS_GUARD:
+        lock = _EXECUTION_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _EXECUTION_LOCKS[key] = lock
+        return lock
+
+
+def _invalidate_risk_cache(user_id: Optional[str]) -> None:
+    if user_id:
+        _RISK_SETTINGS_CACHE.pop(user_id, None)
+
+
+def resolve_live_option_price(
+    symbol: str,
+    user_id: Optional[str] = None,
+    setup_premium: Optional[Decimal] = None,
+    tick: Optional[LiveTick] = None,
+    is_exit: bool = False,
+    db: Any = None,
+) -> tuple[Optional[Decimal], bool]:
+    """
+    Resolve the exact live option premium rate for the selected strike contract (`symbol`).
+    Returns `(price, is_live_broker_connected)`. Never prefers hardcoded constants when
+    live market ticks, aggregator LTP, feed cache, Angel One REST quotes, or candles exist.
+    """
+    if tick and tick.token != "26000":
+        quote_px = tick.best_bid if is_exit else tick.best_ask
+        if quote_px is not None and quote_px > 0:
+            return Decimal(str(quote_px)), True
+        if tick.last_traded_price is not None and tick.last_traded_price > 0:
+            return Decimal(str(tick.last_traded_price)), True
+
+    if setup_premium is not None and setup_premium > 0:
+        return Decimal(str(setup_premium)), False
+
+    agg_ltp: Optional[Decimal] = None
+    agg_at: Optional[datetime] = None
+    try:
+        from app.market_data.candle_aggregator import candle_aggregator
+
+        agg_val = candle_aggregator._last_ltp.get(symbol)
+        if agg_val is not None and agg_val > 0:
+            agg_ltp = Decimal(agg_val)
+            agg_at = candle_aggregator._last_tick_time.get(symbol)
+    except Exception:
+        pass
+
+    tok: Optional[str] = None
+    feed_ltp: Optional[Decimal] = None
+    feed_at: Optional[datetime] = None
+    try:
+        from app.market_data.angel_one_feed import angel_one_feed
+        from app.options.live_market_service import live_option_service
+
+        sym_ltp = angel_one_feed.last_ltp.get(symbol)
+        if sym_ltp is not None and sym_ltp > 0:
+            feed_ltp = Decimal(sym_ltp)
+            feed_at = angel_one_feed.last_tick_at
+        inst = live_option_service.get_instrument_by_symbol(symbol)
+        if inst and inst.get("token"):
+            tok = str(inst["token"])
+            if feed_ltp is None:
+                tok_ltp = angel_one_feed.last_ltp.get(tok)
+                if tok_ltp is not None and tok_ltp > 0:
+                    feed_ltp = Decimal(tok_ltp)
+                    feed_at = angel_one_feed.last_tick_at
+    except Exception:
+        pass
+
+    if agg_ltp is not None and feed_ltp is not None:
+        if agg_at is not None and (feed_at is None or agg_at >= feed_at):
+            return agg_ltp, False
+        return feed_ltp, False
+    if feed_ltp is not None:
+        return feed_ltp, False
+    if agg_ltp is not None:
+        return agg_ltp, False
+
+    is_live_broker = False
+    if user_id and tok:
+        try:
+            from app.broker.base import BrokerType
+            from app.broker.registry import get_user_broker_registry
+            from app.market_data.angel_one_feed import angel_one_feed
+
+            reg = get_user_broker_registry(user_id)
+            adapter = reg.get_adapter(BrokerType.ANGEL_ONE)
+            is_live_broker = bool(
+                getattr(adapter, "_connected", False)
+                and (getattr(adapter, "_live_authenticated", False) or not getattr(adapter, "_sandbox", True))
+            )
+            if is_live_broker:
+                q = adapter.fetch_quote(mode="LTP", exchange="NFO", token=tok)
+                fetched = (q.get("data") or {}).get("fetched") or []
+                if fetched and fetched[0].get("ltp"):
+                    live_px = Decimal(str(fetched[0]["ltp"]))
+                    if live_px > 0:
+                        angel_one_feed.last_ltp[tok] = live_px
+                        angel_one_feed.last_ltp[symbol] = live_px
+                        return live_px, True
+        except Exception as exc:
+            logger.debug("Live quote lookup failed for %s (%s): %s", symbol, tok, exc)
+
+    if db is not None:
+        try:
+            from app.market_data.models import CandleRecord
+
+            latest = db.scalar(
+                select(CandleRecord)
+                .where(
+                    CandleRecord.instrument_id == symbol,
+                    CandleRecord.timeframe_minutes.in_([1, 5]),
+                )
+                .order_by(CandleRecord.timestamp.desc())
+                .limit(1)
+            )
+            if latest is not None and Decimal(latest.close) > 0:
+                return Decimal(latest.close), is_live_broker
+        except Exception:
+            pass
+
+    return None, is_live_broker
+
 
 def is_paper_trading_mode(user_id: Optional[str] = None) -> bool:
     """Returns True if the system is operating in simulated paper trading mode for the user."""
@@ -62,16 +195,48 @@ def handle_strategy_signals(
     tick: Optional[LiveTick] = None,
     user_id: Optional[str] = None,
     db: Optional[SessionLocal] = None,
+    side: Optional[str] = None,
+    lots: int = 1,
 ) -> None:
     """
     Evaluates current 3-candle engine state and executes corresponding orders
-    in either PAPER mode (virtual funds) or LIVE mode (real broker API).
+    in either PAPER mode (virtual funds) or LIVE mode (real broker API)
+    in fractions of a second without stalling unchanged ticks on DB I/O.
     Enforces risk guardrails: 15:15 IST square-off, daily max loss, emergency stop.
     """
     setup = engine.setup
 
     # Guard: If data feed is not valid, block new entries but preserve existing positions
     if not setup.data_feed_valid and not setup.has_active_position:
+        return
+
+    entry_signal = (setup.state == ThreeCandleState.ENTRY_TRIGGERED and not setup.has_active_position)
+    exit_signal = (
+        setup.state in (ThreeCandleState.STOP_LOSS_TRIGGERED, ThreeCandleState.TARGET_TRIGGERED)
+        and setup.has_active_position
+    )
+
+    # Zero-DB fast path for non-signal ticks when db session is not explicitly supplied
+    if db is None and not entry_signal and not exit_signal:
+        if not setup.has_active_position:
+            return
+        # Fast in-memory check for intraday square-off or cached risk breaches
+        target_uid = user_id or getattr(setup, "user_id", None)
+        if target_uid and target_uid in _RISK_SETTINGS_CACHE:
+            cached_at, cached_risk, cached_daily_pnl = _RISK_SETTINGS_CACHE[target_uid]
+            now_mono = time.monotonic()
+            if (now_mono - cached_at) < _RISK_CACHE_TTL_SECONDS:
+                needs_guardrail_exit = (
+                    cached_risk.emergency_stop
+                    or square_off_due(datetime.now(timezone.utc), cached_risk.square_off_time)
+                    or daily_loss_limit_hit(cached_daily_pnl, cached_risk)
+                )
+                if not needs_guardrail_exit:
+                    return
+
+    exec_lock = _get_exec_lock(user_id or getattr(setup, "user_id", None), side)
+    acquired = exec_lock.acquire(blocking=False)
+    if not acquired:
         return
 
     def _execute(session):
@@ -84,17 +249,16 @@ def handle_strategy_signals(
 
         is_paper = is_paper_trading_mode(session.info.get("user_id"))
 
-        # 1. Check Risk Guardrails (Square-off, Emergency Stop, Daily Max Loss)
-        _check_risk_guardrails_and_square_off(session, engine, is_paper)
-
-        # 2. Check Breakout Entry Signal
+        # 1. Check Breakout Entry Signal
         if setup.state == ThreeCandleState.ENTRY_TRIGGERED and not setup.has_active_position:
+            if setup.has_active_position:
+                _check_risk_guardrails_and_square_off(session, engine, is_paper, tick=tick)
             if is_paper:
-                _execute_paper_entry(session, engine, tick)
+                _execute_paper_entry(session, engine, tick, side=side, lots=lots)
             else:
-                _execute_live_entry(session, engine, tick)
+                _execute_live_entry(session, engine, tick, side=side, lots=lots)
 
-        # 3. Check Stop Loss or Target Signal
+        # 2. Check Stop Loss or Target Signal IMMEDIATELY (prioritize strategy SL/Target exit reason)
         elif setup.state in (ThreeCandleState.STOP_LOSS_TRIGGERED, ThreeCandleState.TARGET_TRIGGERED) and setup.has_active_position:
             exit_reason_label = "STOP_LOSS" if setup.state == ThreeCandleState.STOP_LOSS_TRIGGERED else "TARGET"
             if is_paper:
@@ -102,24 +266,37 @@ def handle_strategy_signals(
             else:
                 _execute_live_exit(session, engine, tick, exit_reason=exit_reason_label)
 
-    if db is not None:
-        try:
-            _execute(db)
-        except Exception as exc:
-            logger.exception("Error in strategy execution bridge: %s", exc)
-    else:
-        with SessionLocal() as session:
+        # 3. Check Risk Guardrails (Emergency Stop, 15:15 IST Square-off, Daily Max Loss) while position is open
+        elif setup.has_active_position:
+            _check_risk_guardrails_and_square_off(session, engine, is_paper, tick=tick)
+
+    try:
+        if db is not None:
             try:
-                _execute(session)
+                _execute(db)
             except Exception as exc:
                 logger.exception("Error in strategy execution bridge: %s", exc)
+        else:
+            with SessionLocal() as session:
+                try:
+                    _execute(session)
+                except Exception as exc:
+                    logger.exception("Error in strategy execution bridge: %s", exc)
+    finally:
+        exec_lock.release()
 
 
-def _check_risk_guardrails_and_square_off(db: SessionLocal, engine: ThreeCandleStrategyEngine, is_paper: bool = True) -> None:
-    """Checks risk rules and executes exit if limits or intraday square-off time is reached."""
+def _check_risk_guardrails_and_square_off(
+    db: SessionLocal,
+    engine: ThreeCandleStrategyEngine,
+    is_paper: bool = True,
+    tick: Optional[LiveTick] = None,
+) -> None:
+    """Checks risk rules and executes immediate exit if limits or intraday square-off time is reached."""
     if not engine.setup.has_active_position:
         return
 
+    uid = db.info.get("user_id") if hasattr(db, "info") else None
     risk_settings = read_risk_settings(db)
     now_utc = datetime.now(timezone.utc)
 
@@ -127,28 +304,30 @@ def _check_risk_guardrails_and_square_off(db: SessionLocal, engine: ThreeCandleS
     if risk_settings.emergency_stop:
         logger.warning("Emergency stop triggered! Square-off open position.")
         if is_paper:
-            _execute_paper_exit(db, engine, None, exit_reason="EMERGENCY_STOP")
+            _execute_paper_exit(db, engine, tick, exit_reason="EMERGENCY_STOP")
         else:
-            _execute_live_exit(db, engine, None, exit_reason="EMERGENCY_STOP")
+            _execute_live_exit(db, engine, tick, exit_reason="EMERGENCY_STOP")
         return
 
     # 2. Intraday square-off (default 15:15 IST)
     if square_off_due(now_utc, risk_settings.square_off_time):
         logger.info("Mandatory intraday square-off (15:15 IST) due! Closing position.")
         if is_paper:
-            _execute_paper_exit(db, engine, None, exit_reason="INTRADAY_SQUARE_OFF")
+            _execute_paper_exit(db, engine, tick, exit_reason="INTRADAY_SQUARE_OFF")
         else:
-            _execute_live_exit(db, engine, None, exit_reason="INTRADAY_SQUARE_OFF")
+            _execute_live_exit(db, engine, tick, exit_reason="INTRADAY_SQUARE_OFF")
         return
 
     # 3. Maximum daily loss
     summary = portfolio_summary(db)
+    if uid:
+        _RISK_SETTINGS_CACHE[uid] = (time.monotonic(), risk_settings, summary.daily_pnl)
     if daily_loss_limit_hit(summary.daily_pnl, risk_settings):
         logger.warning("Daily maximum loss limit hit (%s). Square-off open position.", summary.daily_pnl)
         if is_paper:
-            _execute_paper_exit(db, engine, None, exit_reason="DAILY_MAX_LOSS")
+            _execute_paper_exit(db, engine, tick, exit_reason="DAILY_MAX_LOSS")
         else:
-            _execute_live_exit(db, engine, None, exit_reason="DAILY_MAX_LOSS")
+            _execute_live_exit(db, engine, tick, exit_reason="DAILY_MAX_LOSS")
         return
 
 
@@ -156,13 +335,32 @@ def _execute_paper_entry(
     db: SessionLocal,
     engine: ThreeCandleStrategyEngine,
     tick: Optional[LiveTick],
+    side: Optional[str] = None,
+    lots: int = 1,
 ) -> None:
-    """Simulates realistic market BUY order fill for the selected NIFTY option."""
+    """Simulates immediate market BUY order fill for the NIFTY CE or PE option."""
     setup = engine.setup
+    option_side = (side or ("PE" if (setup.selected_contract_id or "").upper().endswith("PE") else "CE")).upper()
+    strategy_tag = f"THREE_CANDLE_{option_side}" if side else "THREE_CANDLE"
 
-    # Verify selected option contract (auto-select ATM contract if none selected)
+    target_symbol: Optional[str] = setup.selected_contract_id
+    lot_size = 65
+
+    # Prefer bound contract symbol (especially when running concurrent CE & PE engines)
     selected = get_selected_contract(db)
-    if selected is None:
+    if target_symbol:
+        from app.options.models import OptionContractRecord
+        if db.get(OptionContractRecord, target_symbol) is None:
+            target_symbol = None
+
+    if target_symbol is None and selected is not None:
+        _selection, _snapshot, selected_contract, lot_meta = selected
+        target_symbol = selected_contract.instrument_identifier
+        lot_size = lot_meta.lot_size if lot_meta else 65
+    elif selected is not None and selected[2].instrument_identifier == target_symbol:
+        lot_size = selected[3].lot_size if selected[3] else 65
+
+    if target_symbol is None:
         try:
             from app.options.service import build_simulated_master, select_contract, get_nifty_market_expiries
             from app.options.schemas import SimulatedMasterRequest
@@ -174,38 +372,43 @@ def _execute_paper_entry(
                 strike_step=Decimal("50"),
                 lot_size=65,
                 expiry=exp_date,
-                option_type="CE",
+                option_type=option_side,
             )
-            snapshot_id, contracts, snapshot, entries = build_simulated_master(db, req)
+            snapshot_id, _contracts, _snapshot, entries = build_simulated_master(db, req)
             atm_entry = next(e for e in entries if e.is_atm)
-            select_contract(db, snapshot_id, atm_entry.instrument_identifier)
-            selected = get_selected_contract(db)
+            if not side:
+                select_contract(db, snapshot_id, atm_entry.instrument_identifier)
+            target_symbol = atm_entry.instrument_identifier
         except Exception as sel_err:
             logger.warning("Could not auto-select option contract: %s", sel_err)
 
-    if selected is None:
+    if target_symbol is None:
         setup.status_message = "Paper entry blocked: No option contract selected"
         logger.warning(setup.status_message)
         return
 
-    _selection, _snapshot, selected_contract, lot_meta = selected
-    lot_size = lot_meta.lot_size if lot_meta else 65
-    quantity = lot_size  # 1 lot default or configured multiple
+    quantity = max(1, int(lots)) * lot_size
 
-    # Determine simulated option entry price:
-    # Prefer actual option tick ask/premium if available
-    fill_price = None
-    if tick and tick.token != "26000" and tick.best_ask is not None and tick.best_ask > 0:
-        fill_price = Decimal(str(tick.best_ask))
-    elif setup.option_live_premium is not None and setup.option_live_premium > 0:
-        fill_price = Decimal(str(setup.option_live_premium))
+    # Determine option entry rate strictly from selected strike's live market data
+    uid = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
+    fill_price, is_live_broker = resolve_live_option_price(
+        target_symbol,
+        user_id=uid,
+        setup_premium=setup.option_live_premium,
+        tick=tick,
+        is_exit=False,
+        db=db,
+    )
 
     if fill_price is None or fill_price <= 0:
-        # Fallback to realistic intrinsic/ATM premium model
-        # Base ATM premium ~ 120.00
+        if is_live_broker:
+            setup.status_message = f"Entry blocked: Live rate unavailable for {target_symbol}"
+            logger.warning(setup.status_message)
+            persist_strategy_setup(db, setup)
+            return
         fill_price = Decimal("125.0000")
 
-    # Include realistic slippage model: +0.2% on market BUY fill
+    # Realistic slippage model: +0.2% on market BUY fill
     slippage = (fill_price * Decimal("0.002")).quantize(Decimal("0.05"), rounding=ROUND_HALF_UP)
     simulated_fill_price = (fill_price + slippage).quantize(Decimal("0.0001"))
 
@@ -222,24 +425,23 @@ def _execute_paper_entry(
             category="paper_execution",
             event="insufficient_virtual_funds",
             message=setup.status_message,
-            instrument_identifier=selected_contract.instrument_identifier,
+            instrument_identifier=target_symbol,
         )
         db.commit()
         return
 
-    # Generate Paper BUY order
-    client_order_id = f"PAPER-BUY-{setup.setup_id[:8]}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+    client_order_id = f"PAPER-BUY-{setup.setup_id[:8]}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
     trigger_nifty_price = setup.last_tick_price or setup.entry_trigger_level
 
     order_req = PaperOrderRequest(
         client_order_id=client_order_id,
-        instrument_identifier=selected_contract.instrument_identifier,
+        instrument_identifier=target_symbol,
         side="BUY",
         quantity=quantity,
         reference_price=simulated_fill_price,
         order_type="MARKET",
         trigger_price=trigger_nifty_price,
-        strategy_id="THREE_CANDLE",
+        strategy_id=strategy_tag,
         broker_reference="PAPER_MODE",
     )
     order = place_paper_order(db, order_req)
@@ -254,22 +456,41 @@ def _execute_paper_entry(
 
     if order.status == "REJECTED":
         setup.status_message = f"Paper BUY order rejected: {order.rejection_reason or 'rejected'}"
-        logger.warning("PAPER BUY REJECTED for %s: %s", selected_contract.instrument_identifier, order.rejection_reason)
+        logger.warning("PAPER BUY REJECTED for %s: %s", target_symbol, order.rejection_reason)
         persist_strategy_setup(db, setup)
         return
 
-    # Sync strategy engine only when order was accepted/filled
-    setup.selected_contract_id = selected_contract.instrument_identifier
+    # Align PaperPositionRecord SL & Target with strategy setup levels when set
+    if setup.stop_loss_level is not None or setup.target_level is not None:
+        pos_rec = db.scalar(
+            select(PaperPositionRecord)
+            .where(
+                PaperPositionRecord.status == "OPEN",
+                PaperPositionRecord.instrument_identifier == target_symbol,
+            )
+            .limit(1)
+        )
+        if pos_rec is not None:
+            if setup.stop_loss_level is not None:
+                pos_rec.stop_loss_price = setup.stop_loss_level
+            if setup.target_level is not None:
+                pos_rec.target_price = setup.target_level
+            db.commit()
+
+    _invalidate_risk_cache(db.info.get("user_id") if hasattr(db, "info") else None)
+    setup.selected_contract_id = target_symbol
     engine.record_entry_order_submitted(order.order_id)
     engine.record_entry_fill(simulated_fill_price, quantity)
     persist_strategy_setup(db, setup)
 
     logger.info(
-        "PAPER BUY FILLED: %s @ ₹%s (Qty: %s). Underlying Trigger NIFTY: %s",
-        selected_contract.instrument_identifier,
+        "PAPER BUY FILLED (%s): %s @ ₹%s (Qty: %s). SL=%s Target=%s",
+        option_side,
+        target_symbol,
         simulated_fill_price,
         quantity,
-        trigger_nifty_price,
+        setup.stop_loss_level,
+        setup.target_level,
     )
 
 
@@ -279,39 +500,40 @@ def _execute_paper_exit(
     tick: Optional[LiveTick],
     exit_reason: str = "MANUAL_EXIT",
 ) -> None:
-    """Simulates realistic market SELL order fill to close the active paper position."""
+    """Simulates immediate market SELL order fill to square off ONLY this setup's active position."""
     setup = engine.setup
 
-    position = db.scalar(
-        select(PaperPositionRecord)
-        .where(PaperPositionRecord.status == "OPEN")
-        .with_for_update()
-    )
+    stmt = select(PaperPositionRecord).where(PaperPositionRecord.status == "OPEN")
+    if setup.selected_contract_id:
+        stmt = stmt.where(PaperPositionRecord.instrument_identifier == setup.selected_contract_id)
+    position = db.scalar(stmt.order_by(PaperPositionRecord.opened_at.desc()).limit(1).with_for_update())
     if position is None:
-        logger.warning("No open paper position found to exit for setup %s", setup.setup_id)
+        logger.warning("No open paper position found to exit for setup %s (%s)", setup.setup_id, setup.selected_contract_id)
         setup.has_active_position = False
         setup.state = ThreeCandleState.POSITION_CLOSED
         persist_strategy_setup(db, setup)
         return
 
-    # Determine simulated option exit price:
-    # Prefer actual option tick bid/premium
-    exit_price = None
-    if tick and tick.token != "26000" and tick.best_bid is not None and tick.best_bid > 0:
-        exit_price = Decimal(str(tick.best_bid))
-    elif setup.option_live_premium is not None and setup.option_live_premium > 0:
-        exit_price = Decimal(str(setup.option_live_premium))
+    uid = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
+    exit_price, _ = resolve_live_option_price(
+        position.instrument_identifier,
+        user_id=uid,
+        setup_premium=setup.option_live_premium,
+        tick=tick,
+        is_exit=True,
+        db=db,
+    )
 
     if exit_price is None or exit_price <= 0:
-        # Fallback to entry price adjusted for underlying delta
         exit_price = position.average_entry_price
 
-    # Include realistic slippage model: -0.2% on market SELL exit
+    # Realistic slippage model: -0.2% on market SELL exit
     slippage = (exit_price * Decimal("0.002")).quantize(Decimal("0.05"), rounding=ROUND_HALF_UP)
     simulated_exit_price = max(Decimal("0.05"), exit_price - slippage).quantize(Decimal("0.0001"))
 
-    client_order_id = f"PAPER-SELL-{exit_reason}-{setup.setup_id[:8]}-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+    client_order_id = f"PAPER-SELL-{exit_reason}-{setup.setup_id[:8]}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
     trigger_nifty_price = setup.last_tick_price
+    option_side = "PE" if position.instrument_identifier.upper().endswith("PE") else "CE"
 
     order_req = PaperOrderRequest(
         client_order_id=client_order_id,
@@ -321,7 +543,7 @@ def _execute_paper_exit(
         reference_price=simulated_exit_price,
         order_type="MARKET",
         trigger_price=trigger_nifty_price,
-        strategy_id="THREE_CANDLE",
+        strategy_id=f"THREE_CANDLE_{option_side}",
         broker_reference="PAPER_MODE",
         exit_reason=exit_reason,
     )
@@ -341,13 +563,13 @@ def _execute_paper_exit(
         persist_strategy_setup(db, setup)
         return
 
-    # Sync strategy engine
+    _invalidate_risk_cache(db.info.get("user_id") if hasattr(db, "info") else None)
     engine.record_exit_order_submitted(order.order_id)
     engine.record_exit_fill(simulated_exit_price)
     persist_strategy_setup(db, setup)
 
     logger.info(
-        "PAPER SELL FILLED (%s): %s @ ₹%s (Qty: %s). Underlying NIFTY: %s",
+        "PAPER SELL FILLED (%s): %s @ ₹%s (Qty: %s). Trigger: %s",
         exit_reason,
         position.instrument_identifier,
         simulated_exit_price,
@@ -360,25 +582,37 @@ def _execute_live_entry(
     db: SessionLocal,
     engine: ThreeCandleStrategyEngine,
     tick: Optional[LiveTick],
+    side: Optional[str] = None,
+    lots: int = 1,
 ) -> None:
-    """Submits a real BUY order to the connected broker via MultiBrokerRegistry."""
+    """Submits a real BUY order to the connected broker via MultiBrokerRegistry in fractions of a second."""
     setup = engine.setup
     selected = get_selected_contract(db)
-    if selected is None:
+    target_symbol = setup.selected_contract_id or (selected[2].instrument_identifier if selected else None)
+    if target_symbol is None:
         setup.status_message = "Live entry blocked: No option contract selected"
         logger.warning(setup.status_message)
         return
 
-    _selection, _snapshot, selected_contract, lot_meta = selected
+    lot_meta = selected[3] if (selected and selected[2].instrument_identifier == target_symbol) else None
     lot_size = lot_meta.lot_size if lot_meta else 65
-    quantity = lot_size
+    quantity = max(1, int(lots)) * lot_size
 
-    fill_price = None
-    if tick and tick.token != "26000" and tick.best_ask is not None and tick.best_ask > 0:
-        fill_price = Decimal(str(tick.best_ask))
-    elif setup.option_live_premium is not None and setup.option_live_premium > 0:
-        fill_price = Decimal(str(setup.option_live_premium))
+    uid = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
+    fill_price, is_live_broker = resolve_live_option_price(
+        target_symbol,
+        user_id=uid,
+        setup_premium=setup.option_live_premium,
+        tick=tick,
+        is_exit=False,
+        db=db,
+    )
     if fill_price is None or fill_price <= 0:
+        if is_live_broker:
+            setup.status_message = f"Live entry blocked: Live rate unavailable for {target_symbol}"
+            logger.warning(setup.status_message)
+            persist_strategy_setup(db, setup)
+            return
         fill_price = Decimal("125.0000")
 
     slippage = (fill_price * Decimal("0.002")).quantize(Decimal("0.05"), rounding=ROUND_HALF_UP)
@@ -387,7 +621,7 @@ def _execute_live_entry(
     from app.broker.base import BrokerOrderRequest, OrderSide, OrderType, OrderProduct
     from app.broker.registry import get_user_broker_registry
     req = BrokerOrderRequest(
-        trading_symbol=selected_contract.instrument_identifier,
+        trading_symbol=target_symbol,
         exchange="NFO",
         side=OrderSide.BUY,
         quantity=quantity,
@@ -399,21 +633,21 @@ def _execute_live_entry(
         user_id = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
         broker_reg = get_user_broker_registry(user_id)
         resp = broker_reg.route_strategy_order(req)
-        setup.selected_contract_id = selected_contract.instrument_identifier
+        setup.selected_contract_id = target_symbol
         engine.record_entry_order_submitted(resp.order_id)
         engine.record_entry_fill(resp.average_fill_price or simulated_fill_price, quantity)
         record_event(
             db,
             category="live_execution",
             event="live_order_submitted",
-            message=f"Live BUY order placed with {resp.broker.value} for {selected_contract.instrument_identifier}",
-            instrument_identifier=selected_contract.instrument_identifier,
+            message=f"Live BUY order placed with {resp.broker.value} for {target_symbol}",
+            instrument_identifier=target_symbol,
             details={"order_id": resp.order_id, "quantity": quantity, "price": str(simulated_fill_price)},
         )
         persist_strategy_setup(db, setup)
         logger.info(
             "LIVE BUY PLACED: %s @ ₹%s via %s (Order ID: %s)",
-            selected_contract.instrument_identifier,
+            target_symbol,
             simulated_fill_price,
             resp.broker.value,
             resp.order_id,
@@ -429,19 +663,25 @@ def _execute_live_exit(
     tick: Optional[LiveTick],
     exit_reason: str = "MANUAL_EXIT",
 ) -> None:
-    """Submits a real SELL exit order to the user's connected broker via MultiBrokerRegistry."""
+    """Submits an immediate SELL square-off order to the user's connected broker via MultiBrokerRegistry."""
     setup = engine.setup
     from app.broker.base import BrokerOrderRequest, OrderSide, OrderType, OrderProduct
     from app.broker.registry import get_user_broker_registry
     selected = get_selected_contract(db)
     symbol = setup.selected_contract_id or (selected[2].instrument_identifier if selected else "NIFTY_ATM_CE")
-    lot_meta = selected[3] if selected else None
+    lot_meta = selected[3] if (selected and selected[2].instrument_identifier == symbol) else None
     quantity = lot_meta.lot_size if lot_meta else 65
-    exit_price = (
-        Decimal(str(tick.best_bid))
-        if tick and tick.token != "26000" and tick.best_bid is not None and tick.best_bid > 0
-        else (setup.option_live_premium or setup.option_entry_avg_price or Decimal("125.00"))
+    uid = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
+    exit_price, _ = resolve_live_option_price(
+        symbol,
+        user_id=uid,
+        setup_premium=setup.option_live_premium,
+        tick=tick,
+        is_exit=True,
+        db=db,
     )
+    if exit_price is None or exit_price <= 0:
+        exit_price = setup.option_entry_avg_price or Decimal("125.00")
     req = BrokerOrderRequest(
         trading_symbol=symbol,
         exchange="NFO",

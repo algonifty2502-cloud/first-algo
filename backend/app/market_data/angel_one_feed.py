@@ -206,20 +206,20 @@ class AngelOneFeed:
         option_base: Decimal,
         option_token: str,
     ) -> None:
-        """Emits continuous realistic ticks for NIFTY and Option in paper mode."""
+        """Emits sub-second live ticks (~250ms) for NIFTY and all subscribed CE/PE options in paper mode."""
         import random
-        cur_nifty = nifty_base
-        cur_opt = option_base
+        cur_nifty = self.last_ltp.get(NIFTY_NSE_TOKEN) or nifty_base
+        opt_prices: dict[str, Decimal] = {}
         vol_nifty = 2500000
         vol_opt = 350000
 
         while self._running:
             try:
-                time.sleep(2.0)
+                time.sleep(0.25)
                 now_utc = datetime.now(timezone.utc)
 
                 # NIFTY tick
-                delta_nifty = Decimal(str(round(random.uniform(-3.5, 3.5), 2)))
+                delta_nifty = Decimal(str(round(random.uniform(-2.5, 2.5), 2)))
                 cur_nifty = (cur_nifty + delta_nifty).quantize(Decimal("0.05"))
                 vol_nifty += random.randint(50, 400)
                 nifty_tick = LiveTick(
@@ -240,25 +240,37 @@ class AngelOneFeed:
                     except Exception:
                         pass
 
-                # Option tick
-                delta_opt = Decimal(str(round(random.uniform(-1.2, 1.2), 2)))
-                cur_opt = max(Decimal("5.00"), (cur_opt + delta_opt).quantize(Decimal("0.05")))
-                vol_opt += random.randint(10, 150)
-                opt_tick = LiveTick(
-                    token=option_token,
-                    exchange_type=2,  # NFO
-                    last_traded_price=cur_opt,
-                    best_bid=cur_opt - Decimal("0.10"),
-                    best_ask=cur_opt + Decimal("0.10"),
-                    volume=vol_opt,
-                    exchange_timestamp=now_utc,
-                )
-                self.last_ltp[option_token] = cur_opt
-                for cb in list(self._callbacks):
-                    try:
-                        cb(opt_tick)
-                    except Exception:
-                        pass
+                # Subscribed NFO CE & PE option tokens (plus fallback option_token if none subscribed)
+                opt_tokens = [
+                    str(t)
+                    for sub in list(self._subscriptions)
+                    if sub.get("exchangeType") == 2
+                    for t in sub.get("tokens", [])
+                ]
+                if not opt_tokens:
+                    opt_tokens = [option_token]
+
+                for tok in list(dict.fromkeys(opt_tokens)):
+                    cur_opt = opt_prices.get(tok) or self.last_ltp.get(tok) or option_base
+                    delta_opt = Decimal(str(round(random.uniform(-0.85, 0.85), 2)))
+                    cur_opt = max(Decimal("5.00"), (cur_opt + delta_opt).quantize(Decimal("0.05")))
+                    opt_prices[tok] = cur_opt
+                    vol_opt += random.randint(10, 150)
+                    opt_tick = LiveTick(
+                        token=tok,
+                        exchange_type=2,
+                        last_traded_price=cur_opt,
+                        best_bid=max(Decimal("0.05"), cur_opt - Decimal("0.10")),
+                        best_ask=cur_opt + Decimal("0.10"),
+                        volume=vol_opt,
+                        exchange_timestamp=now_utc,
+                    )
+                    self.last_ltp[tok] = cur_opt
+                    for cb in list(self._callbacks):
+                        try:
+                            cb(opt_tick)
+                        except Exception:
+                            pass
 
             except Exception as e:
                 logger.warning("Paper sim error: %s", e)
