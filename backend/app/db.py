@@ -1,4 +1,9 @@
+import json
+import socket
+import threading
 import time
+import urllib.parse
+import urllib.request
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker, with_loader_criteria
 from fastapi import Request
@@ -29,6 +34,52 @@ engine = create_engine(
     pool_pre_ping=False,
 )
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+_DOH_CACHE_LOCK = threading.Lock()
+_DOH_CACHE: dict[str, tuple[float, str]] = {}
+
+
+def _resolve_host_ipv4_fallback(host: str, port: int) -> str | None:
+    """Resolve host via DNS-over-HTTPS only when the OS DNS resolver fails."""
+    try:
+        socket.getaddrinfo(host, port)
+        return None
+    except socket.gaierror:
+        pass
+
+    now_mono = time.monotonic()
+    with _DOH_CACHE_LOCK:
+        cached = _DOH_CACHE.get(host)
+        if cached and (now_mono - cached[0]) < 60.0:
+            return cached[1]
+
+    url = f"https://dns.google/resolve?name={urllib.parse.quote(host)}&type=A"
+    req = urllib.request.Request(url, headers={"Accept": "application/dns-json"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        for ans in payload.get("Answer", []):
+            if ans.get("type") == 1 and ans.get("data"):
+                ip = str(ans["data"])
+                with _DOH_CACHE_LOCK:
+                    _DOH_CACHE[host] = (now_mono, ip)
+                return ip
+    except Exception:
+        return None
+    return None
+
+
+@event.listens_for(engine, "do_connect")
+def _apply_hostaddr_on_dns_failure(_dialect, _conn_rec, _cargs, cparams) -> None:
+    if engine.dialect.name == "sqlite":
+        return
+    host = cparams.get("host")
+    if not host or "hostaddr" in cparams:
+        return
+    port = int(cparams.get("port") or 5432)
+    ip = _resolve_host_ipv4_fallback(str(host), port)
+    if ip:
+        cparams["hostaddr"] = ip
 
 
 @event.listens_for(engine, "checkout")

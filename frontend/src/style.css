@@ -2020,6 +2020,43 @@ tr:last-child td {
   font-family: 'DM Mono', monospace;
 }
 
+.option-index-display {
+  height: 40px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: 1px solid var(--glass-border);
+  border-radius: 9px;
+  background: var(--glass-input);
+  backdrop-filter: blur(8px);
+  padding: 0 11px;
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.option-leg-pill {
+  font: 600 9px 'DM Mono', monospace;
+  letter-spacing: 0.08em;
+  padding: 2px 7px;
+  border-radius: 5px;
+}
+
+.option-leg-pill.ce {
+  background: rgba(52, 211, 153, 0.13);
+  border: 1px solid rgba(52, 211, 153, 0.34);
+  color: #6ee7b7;
+}
+
+.option-leg-pill.pe {
+  background: rgba(248, 113, 113, 0.13);
+  border: 1px solid rgba(248, 113, 113, 0.34);
+  color: #fca5a5;
+}
+
 /* Overview Desk Activity Tabs: Order, Position, Margin */
 .desk-tabs {
   display: flex;

@@ -15,6 +15,19 @@ type Portfolio = { total_capital: string | null; available_capital: string | nul
 type Risk = { capital_allocation_pct: string | null; daily_max_loss: string | null; square_off_time: string; emergency_stop: boolean; stop_loss_pct: number; profit_target_pct: number }
 type LogEntry = { id: number; category: string; severity: 'INFO' | 'WARNING' | 'ERROR'; event: string; message: string; instrument_identifier: string | null; details: Record<string, unknown> | null; created_at: string }
 type LiveProviderStatus = { connected: boolean; provider: string | null; status: 'connected' | 'disconnected'; message: string }
+type FeedStatusData = {
+  running: boolean
+  connected: boolean
+  total_ticks: number
+  nifty_ltp: string | null
+  option_ltp?: string | null
+  option_symbol?: string | null
+  ce_ltp?: string | null
+  ce_symbol?: string | null
+  pe_ltp?: string | null
+  pe_symbol?: string | null
+  last_error: string | null
+}
 type ThreeCandleSetupSummary = {
   setup_id: string
   instrument_id: string
@@ -273,6 +286,15 @@ async function refreshSession(): Promise<void> {
 
 const money = (value: string | null | undefined) => value == null ? '—' : `₹${Number(value).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 const dateTime = (value: string | null | undefined) => value ? new Date(value).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'
+const MONTH_SHORT = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC']
+const formatNiftyOptionSymbol = (expiryDate: string, strike: string, side: 'CE' | 'PE'): string => {
+  const parts = expiryDate.split('-')
+  if (parts.length !== 3) return `NIFTY ${strike} ${side}`
+  const yy = parts[0].slice(2)
+  const mon = MONTH_SHORT[Math.max(0, Math.min(11, Number(parts[1]) - 1))] ?? 'DEC'
+  const dd = parts[2].padStart(2, '0')
+  return `NIFTY${dd}${mon}${yy}${strike}${side}`
+}
 
 export default function App() {
   type AuthState = { status: 'LOADING' | 'AUTHENTICATED' | 'UNAUTHENTICATED' | 'UNAVAILABLE'; user?: AppUser }
@@ -439,12 +461,15 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const [capitalForm, setCapitalForm] = useState({ total_capital: '', brokerage_per_order: '', transaction_cost_pct: '' })
   const [riskForm, setRiskForm] = useState({ capital_allocation_pct: '', daily_max_loss: '', square_off_time: '15:15', stop_loss_pct: '10', profit_target_pct: '20' })
   const [saving, setSaving] = useState(false)
-  const [feedStatus, setFeedStatus] = useState<{ running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; option_ltp?: string | null; option_symbol?: string | null; last_error: string | null } | null>(null)
+  const [feedStatus, setFeedStatus] = useState<FeedStatusData | null>(null)
   const [feedStarting, setFeedStarting] = useState(false)
-  const [selectedIndex, setSelectedIndex] = useState('NIFTY CE')
-  const [selectedStrike, setSelectedStrike] = useState('25600')
-  const [selectedLots, setSelectedLots] = useState(1)
-  const [customRate, setCustomRate] = useState<string>('')
+  const [activeOptionSide, setActiveOptionSide] = useState<'CE' | 'PE'>('CE')
+  const [ceStrike, setCeStrike] = useState('25600')
+  const [peStrike, setPeStrike] = useState('25600')
+  const [ceLots, setCeLots] = useState(1)
+  const [peLots, setPeLots] = useState(1)
+  const [customCeRate, setCustomCeRate] = useState<string>('')
+  const [customPeRate, setCustomPeRate] = useState<string>('')
   const [overviewTab, setOverviewTab] = useState<'order' | 'position' | 'margin'>('order')
   const [expiries, setExpiries] = useState<ExpiryOption[]>(() => getClientMarketExpiries())
   const [selectedExpiry, setSelectedExpiry] = useState<string>('')
@@ -536,7 +561,17 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     if (s) {
       setSelected(s)
       if (s.contract.expiry) setSelectedExpiry(s.contract.expiry)
-      setSelectedIndex(s.contract.option_type === 'PE' ? 'NIFTY PE' : 'NIFTY CE')
+      const side = s.contract.option_type === 'PE' ? 'PE' : 'CE'
+      setActiveOptionSide(side)
+      const strikeStr = s.contract.strike_price ? String(Math.round(Number(s.contract.strike_price))) : ''
+      const lotsNum = s.contract.lot_size ? Math.max(1, Math.round(s.contract.lot_size / 65)) : 1
+      if (side === 'PE') {
+        if (strikeStr) setPeStrike(strikeStr)
+        setPeLots(lotsNum)
+      } else {
+        if (strikeStr) setCeStrike(strikeStr)
+        setCeLots(lotsNum)
+      }
     } else {
       setSelected(null)
     }
@@ -557,7 +592,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
         provider: LiveProviderStatus
         automation: AutomationStatus
         brokers: MultiBrokerSummary
-        feed_status: { running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; option_ltp?: string | null; option_symbol?: string | null; last_error: string | null }
+        feed_status: FeedStatusData
         expiries: ExpiryOption[]
       }
       const snap = await request<SnapshotResponse>('/api/v1/dashboard/snapshot')
@@ -585,16 +620,32 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     }
   }, [applyPortfolio, applyRisk, applySelected])
 
+  const fetchFeedStatus = useCallback((ceS?: string, peS?: string, exp?: string) => {
+    const params = new URLSearchParams()
+    const effCe = ceS ?? ceStrike
+    const effPe = peS ?? peStrike
+    const effExp = exp ?? (selectedExpiry || expiries[0]?.date || '')
+    if (effCe) params.set('ce_strike', effCe)
+    if (effPe) params.set('pe_strike', effPe)
+    if (effExp) params.set('expiry', effExp)
+    return request<FeedStatusData>(`/api/v1/market-data/angel-one/feed-status?${params.toString()}`)
+      .then((st) => {
+        setFeedStatus(st)
+        return st
+      })
+      .catch(() => undefined)
+  }, [ceStrike, peStrike, selectedExpiry, expiries])
+
   const syncAfterBrokerChange = useCallback(async () => {
     const [automation, feedSt, provider] = await Promise.allSettled([
       request<AutomationStatus>('/api/v1/strategy/automation/status'),
-      request<{ running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; option_ltp?: string | null; option_symbol?: string | null; last_error: string | null }>('/api/v1/market-data/angel-one/feed-status'),
+      fetchFeedStatus(),
       request<LiveProviderStatus>('/api/v1/market-data/provider/status'),
     ])
     if (automation.status === 'fulfilled') setAutomationStatus(automation.value)
-    if (feedSt.status === 'fulfilled') setFeedStatus(feedSt.value)
+    if (feedSt.status === 'fulfilled' && feedSt.value) setFeedStatus(feedSt.value)
     if (provider.status === 'fulfilled') setLiveProvider(provider.value)
-  }, [])
+  }, [fetchFeedStatus])
 
   const syncExecutionState = useCallback(async (includeTrades = false) => {
     const calls: Promise<unknown>[] = [
@@ -610,16 +661,20 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
 
   useEffect(() => { void refresh() }, [refresh])
 
-  // Keep Overview Spot LTP & Option Rate updated when live feed is running
+  // Sync simultaneous CE & PE live premiums when strikes/expiry change or feed runs
+  useEffect(() => {
+    if (page !== 'overview' || loading) return
+    void fetchFeedStatus()
+  }, [page, loading, ceStrike, peStrike, selectedExpiry, fetchFeedStatus])
+
+  // Keep Overview Spot LTP & Option Rates updated when live feed is running
   useEffect(() => {
     if (page !== 'overview' || !feedStatus?.running) return
     const iv = setInterval(() => {
-      void request<{ running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; option_ltp?: string | null; option_symbol?: string | null; last_error: string | null }>('/api/v1/market-data/angel-one/feed-status')
-        .then(setFeedStatus)
-        .catch(() => undefined)
+      void fetchFeedStatus()
     }, 5000)
     return () => clearInterval(iv)
-  }, [page, feedStatus?.running])
+  }, [page, feedStatus?.running, fetchFeedStatus])
 
   useEffect(() => {
     if (page !== 'contracts' || !selected) return
@@ -661,13 +716,19 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   }
 
   useEffect(() => {
-    if (selected?.contract.strike_price) {
-      setSelectedStrike(String(Math.round(Number(selected.contract.strike_price))))
+    if (!selected) return
+    const side = selected.contract.option_type === 'PE' ? 'PE' : 'CE'
+    setActiveOptionSide(side)
+    const strikeStr = selected.contract.strike_price ? String(Math.round(Number(selected.contract.strike_price))) : ''
+    const lotsNum = selected.contract.lot_size ? Math.max(1, Math.round(selected.contract.lot_size / 65)) : 1
+    if (side === 'PE') {
+      if (strikeStr) setPeStrike(strikeStr)
+      setPeLots(lotsNum)
+    } else {
+      if (strikeStr) setCeStrike(strikeStr)
+      setCeLots(lotsNum)
     }
-    if (selected?.contract.lot_size) {
-      setSelectedLots(Math.max(1, Math.round(selected.contract.lot_size / 65)))
-    }
-    if (selected?.contract.expiry) {
+    if (selected.contract.expiry) {
       setSelectedExpiry(selected.contract.expiry)
     }
   }, [selected])
@@ -678,7 +739,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     setNotice('')
     try {
       const activeExpiry = expiryOverride || selectedExpiry || (expiries[0]?.date) || new Date().toISOString().split('T')[0]
-      const activeOptionType = optionTypeOverride || (selectedIndex.includes('PE') ? 'PE' : 'CE')
+      const activeOptionType = optionTypeOverride || activeOptionSide
 
       const chosen = await request<Selected>('/api/v1/options/session/select-quick', {
         method: 'POST',
@@ -692,10 +753,11 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
       })
       applySelected(chosen)
       setNotice(`NIFTY ${strikeStr} ${activeOptionType} (${activeExpiry}) selected.`)
-      // Refresh live feed subscription & option LTP asynchronously without stalling contract selection
-      void request<{ running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; option_ltp?: string | null; option_symbol?: string | null; last_error: string | null }>('/api/v1/market-data/angel-one/feed-status')
-        .then(setFeedStatus)
-        .catch(() => undefined)
+      void fetchFeedStatus(
+        activeOptionType === 'CE' ? strikeStr : ceStrike,
+        activeOptionType === 'PE' ? strikeStr : peStrike,
+        activeExpiry,
+      )
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to select contract')
     } finally {
@@ -798,11 +860,8 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
       if (res.success) {
         setNotice(res.message ?? 'Angel One live feed started. Receiving NIFTY ticks.')
         // Poll feed status after a moment to update LTP
-        setTimeout(async () => {
-          try {
-            const st = await request<{ running: boolean; connected: boolean; total_ticks: number; nifty_ltp: string | null; last_error: string | null }>('/api/v1/market-data/angel-one/feed-status')
-            setFeedStatus(st)
-          } catch { /* ignore */ }
+        setTimeout(() => {
+          void fetchFeedStatus()
         }, 3000)
       } else {
         setError(res.error ?? 'Failed to start Angel One feed.')
@@ -889,7 +948,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                       value={selectedExpiry || activeExpObj?.date || ''}
                       onChange={(val) => {
                         setSelectedExpiry(val)
-                        void handleSelectContractOption(selectedStrike, selectedLots, val)
+                        const activeS = activeOptionSide === 'PE' ? peStrike : ceStrike
+                        const activeL = activeOptionSide === 'PE' ? peLots : ceLots
+                        void handleSelectContractOption(activeS, activeL, val, activeOptionSide)
                       }}
                       ariaLabel="Select NIFTY Expiry Date"
                       placeholder="Loading expiries…"
@@ -917,210 +978,231 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
             }
             const currentSpot = feedStatus?.nifty_ltp ? Number(feedStatus.nifty_ltp) : null
             const atmStrike = currentSpot ? Math.round(currentSpot / 50) * 50 : 25850
-            const isPE = selectedIndex.includes('PE')
-            const liveOptionRate = feedStatus?.option_ltp ? Number(feedStatus.option_ltp).toFixed(2) : ''
-            const activeRate = customRate !== '' ? customRate : liveOptionRate
+            const activeExpStr = selectedExpiry || expiries[0]?.date || ''
 
-            return (
-              <section className="contract-control-grid">
-                {/* 1. INDEX */}
-                <article className="contract-control-card">
-                  <div className="control-header">
-                    <span className="eyebrow">INDEX</span>
-                    <span className="tiny-dot on" title="Live Index" />
-                  </div>
-                  <div>
-                    <GlassSelect
-                      size="lg"
-                      value={selectedIndex}
-                      onChange={(val) => {
-                        setSelectedIndex(val)
-                        const opt = val.includes('PE') ? 'PE' : 'CE'
-                        void handleSelectContractOption(selectedStrike, selectedLots, selectedExpiry, opt)
-                      }}
-                      ariaLabel="Select Index"
-                      options={[
-                        { value: 'NIFTY CE', label: 'NIFTY CE', badge: 'CALL' },
-                        { value: 'NIFTY PE', label: 'NIFTY PE', badge: 'PUT' },
-                      ]}
-                    />
-                  </div>
-                  <div className="control-footer">
-                    <span>Spot LTP:</span>
-                    <strong>
-                      {currentSpot != null
-                        ? `₹${currentSpot.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`
-                        : 'Fetching Live Spot…'}
-                    </strong>
-                  </div>
-                  <small style={{ color: '#69788e', fontSize: '9.5px', marginTop: '4px', display: 'block' }}>
-                    {isPE ? 'Put Option · PE' : 'Call Option · CE'}
-                  </small>
-                </article>
+            const renderOptionControlRow = (side: 'CE' | 'PE') => {
+              const isPE = side === 'PE'
+              const strike = isPE ? peStrike : ceStrike
+              const setStrike = isPE ? setPeStrike : setCeStrike
+              const lots = isPE ? peLots : ceLots
+              const updateLots = isPE ? setPeLots : setCeLots
+              const customRateVal = isPE ? customPeRate : customCeRate
+              const setCustomRateVal = isPE ? setCustomPeRate : setCustomCeRate
 
-                {/* 2. STRIKE */}
-                <article className="contract-control-card">
-                  <div className="control-header">
-                    <span className="eyebrow">STRIKE</span>
-                    <span className="tag lime" style={{ fontSize: '8px', padding: '2px 5px' }}>
-                      {selected?.contract.strike_price && Math.round(Number(selected.contract.strike_price)) === Number(selectedStrike)
-                        ? 'ACTIVE'
-                        : 'ATM'}
-                    </span>
-                  </div>
-                  <div>
-                    <GlassSelect
-                      size="lg"
-                      value={selectedStrike}
-                      onChange={(val) => {
-                        setSelectedStrike(val)
-                        void handleSelectContractOption(val, selectedLots)
-                      }}
-                      ariaLabel="Select Strike"
-                      options={strikeOptions.map((st) => ({
-                        value: st,
-                        label: st === atmStrike ? `${st} ★` : String(st),
-                        badge: st === atmStrike ? 'ATM' : undefined,
-                      }))}
-                    />
-                  </div>
-                  <div className="control-footer">
-                    <span>Interval: 50 pts</span>
-                    <button
-                      type="button"
-                      className="text-action"
-                      style={{ fontSize: '10px' }}
-                      disabled={saving}
-                      onClick={() => void handleSelectContractOption(selectedStrike, selectedLots)}
-                    >
-                      {saving ? 'Saving…' : 'Apply Strike ↻'}
-                    </button>
-                  </div>
-                  <small style={{ color: '#69788e', fontSize: '9.5px', marginTop: '4px', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {selected?.contract.instrument_identifier ?? (expiries[0] ? `NIFTY${(selectedExpiry || expiries[0].date).replaceAll('-', '').slice(2)}${selectedStrike}${isPE ? 'PE' : 'CE'}` : `NIFTY ${selectedStrike} ${isPE ? 'PE' : 'CE'}`)}
-                  </small>
-                </article>
+              const matchingSelectedSymbol = selected?.contract.option_type === side ? selected.contract.instrument_identifier : null
+              const backendSideLtp = isPE ? feedStatus?.pe_ltp : feedStatus?.ce_ltp
+              const legacySelectedLtp =
+                feedStatus?.option_symbol && feedStatus.option_symbol.endsWith(side) ? feedStatus.option_ltp : null
+              const resolvedLiveLtp = backendSideLtp ?? legacySelectedLtp
+              const liveRateStr = resolvedLiveLtp ? Number(resolvedLiveLtp).toFixed(2) : ''
+              const activeRate = customRateVal !== '' ? customRateVal : liveRateStr
 
-                {/* 3. RATE */}
-                <article className="contract-control-card">
-                  <div className="control-header">
-                    <span className="eyebrow">RATE</span>
-                    <span className="tag lime" style={{ fontSize: '8px', padding: '2px 6px' }}>
-                      {feedStatus?.connected || (activeRate && activeRate !== '—') ? '● LIVE LTP' : 'EST. RATE'}
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <input
-                      type="number"
-                      step="0.05"
-                      value={activeRate}
-                      onChange={(e) => setCustomRate(e.target.value)}
-                      placeholder="Live Rate"
-                      style={{
-                        flex: 1,
-                        color: '#f3f6fa',
-                        fontFamily: "'DM Mono', monospace",
-                        fontSize: '15px',
-                        fontWeight: 700,
-                      }}
-                      aria-label="Option Rate"
-                    />
-                    {customRate !== '' && (
+              const displaySymbol =
+                (isPE ? feedStatus?.pe_symbol : feedStatus?.ce_symbol) ||
+                matchingSelectedSymbol ||
+                formatNiftyOptionSymbol(activeExpStr, strike, side)
+
+              const isStrikeActive =
+                selected?.contract.option_type === side &&
+                Math.round(Number(selected.contract.strike_price)) === Number(strike)
+
+              const orderValueText =
+                activeRate && !isNaN(Number(activeRate))
+                  ? `₹${(Number(activeRate) * lots * 65).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                  : '—'
+
+              return (
+                <section className={`contract-control-grid ${isPE ? 'is-pe-row' : 'is-ce-row'}`} key={side}>
+                  {/* 1. INDEX */}
+                  <article className="contract-control-card">
+                    <div className="control-header">
+                      <span className="eyebrow">INDEX</span>
+                      <span className="tiny-dot on" title={isPE ? 'NIFTY Put Option' : 'NIFTY Call Option'} />
+                    </div>
+                    <div className="option-index-display">
+                      <span>{isPE ? 'NIFTY PE' : 'NIFTY CE'}</span>
+                      <span className={`option-leg-pill ${isPE ? 'pe' : 'ce'}`}>
+                        {isPE ? 'PUT' : 'CALL'}
+                      </span>
+                    </div>
+                    <div className="control-footer">
+                      <span>Spot LTP:</span>
+                      <strong>
+                        {currentSpot != null
+                          ? `₹${currentSpot.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`
+                          : 'Fetching Live Spot…'}
+                      </strong>
+                    </div>
+                    <small style={{ color: '#636f82', fontSize: '9.5px', marginTop: '4px', display: 'block' }}>
+                      {isPE ? 'Put Option · PE' : 'Call Option · CE'}
+                    </small>
+                  </article>
+
+                  {/* 2. STRIKE */}
+                  <article className="contract-control-card">
+                    <div className="control-header">
+                      <span className="eyebrow">STRIKE</span>
+                      <span className="tag lime" style={{ fontSize: '8px', padding: '2px 5px' }}>
+                        {isStrikeActive ? 'ACTIVE' : 'ATM'}
+                      </span>
+                    </div>
+                    <div>
+                      <GlassSelect
+                        size="lg"
+                        value={strike}
+                        onChange={(val) => {
+                          setStrike(val)
+                          void handleSelectContractOption(val, lots, undefined, side)
+                        }}
+                        ariaLabel={`Select NIFTY ${side} Strike`}
+                        options={strikeOptions.map((st) => ({
+                          value: st,
+                          label: st === atmStrike ? `${st} ★` : String(st),
+                          badge: st === atmStrike ? 'ATM' : undefined,
+                        }))}
+                      />
+                    </div>
+                    <div className="control-footer">
+                      <span>Interval: 50 pts</span>
+                      <button
+                        type="button"
+                        className="text-action"
+                        style={{ fontSize: '10px' }}
+                        disabled={saving}
+                        onClick={() => void handleSelectContractOption(strike, lots, undefined, side)}
+                      >
+                        {saving && activeOptionSide === side ? 'Saving…' : 'Apply Strike ↻'}
+                      </button>
+                    </div>
+                    <small style={{ color: '#636f82', fontSize: '9.5px', marginTop: '4px', display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {displaySymbol}
+                    </small>
+                  </article>
+
+                  {/* 3. RATE */}
+                  <article className="contract-control-card">
+                    <div className="control-header">
+                      <span className="eyebrow">RATE</span>
+                      <span className="tag lime" style={{ fontSize: '8px', padding: '2px 6px' }}>
+                        {resolvedLiveLtp || (activeRate && activeRate !== '—') ? '● LIVE LTP' : 'EST. RATE'}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <input
+                        type="number"
+                        step="0.05"
+                        value={activeRate}
+                        onChange={(e) => setCustomRateVal(e.target.value)}
+                        placeholder="Live Rate"
+                        style={{
+                          flex: 1,
+                          color: '#f3f6fa',
+                          fontFamily: "'DM Mono', monospace",
+                          fontSize: '15px',
+                          fontWeight: 700,
+                        }}
+                        aria-label={`${side} Option Rate`}
+                      />
+                      {customRateVal !== '' && (
+                        <button
+                          type="button"
+                          className="icon-button"
+                          title="Reset to market rate"
+                          onClick={() => setCustomRateVal('')}
+                          style={{ height: '38px', width: '38px', fontSize: '12px' }}
+                        >
+                          ↺
+                        </button>
+                      )}
+                    </div>
+                    <div className="control-footer">
+                      <span>Order Value:</span>
+                      <strong>{orderValueText}</strong>
+                    </div>
+                    <small style={{ color: '#636f82', fontSize: '9.5px', marginTop: '4px', display: 'block' }}>
+                      {isPE ? 'Live PE Market Premium · SmartAPI' : 'Live CE Market Premium · SmartAPI'}
+                    </small>
+                  </article>
+
+                  {/* 4. LOT */}
+                  <article className="contract-control-card">
+                    <div className="control-header">
+                      <span className="eyebrow">LOT</span>
+                      <span className="tag" style={{ fontSize: '8px', padding: '2px 5px' }}>SIZE: 65</span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                       <button
                         type="button"
                         className="icon-button"
-                        title="Reset to market rate"
-                        onClick={() => setCustomRate('')}
-                        style={{ height: '38px', width: '38px', fontSize: '12px' }}
+                        title="Decrease 1 lot"
+                        disabled={lots <= 1}
+                        onClick={() => {
+                          const val = Math.max(1, lots - 1)
+                          updateLots(val)
+                          void handleSelectContractOption(strike, val, undefined, side)
+                        }}
+                        style={{ height: '38px', width: '38px', fontSize: '16px' }}
                       >
-                        ↺
+                        −
                       </button>
-                    )}
-                  </div>
-                  <div className="control-footer">
-                    <span>Order Value:</span>
-                    <strong>
-                      {activeRate && !isNaN(Number(activeRate))
-                        ? `₹${(Number(activeRate) * selectedLots * 65).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                        : '—'}
-                    </strong>
-                  </div>
-                  <small style={{ color: '#636f82', fontSize: '9.5px', marginTop: '4px', display: 'block' }}>
-                    {isPE ? 'Live PE Market Premium · SmartAPI' : 'Live CE Market Premium · SmartAPI'}
-                  </small>
-                </article>
+                      <input
+                        type="number"
+                        min="1"
+                        step="1"
+                        value={lots}
+                        onChange={(e) => {
+                          const val = Math.max(1, parseInt(e.target.value) || 1)
+                          updateLots(val)
+                        }}
+                        onBlur={() => {
+                          void handleSelectContractOption(strike, lots, undefined, side)
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            void handleSelectContractOption(strike, lots, undefined, side)
+                          }
+                        }}
+                        placeholder="Enter lots"
+                        style={{
+                          flex: 1,
+                          color: '#f3f6fa',
+                          fontFamily: "'DM Mono', monospace",
+                          fontSize: '15px',
+                          fontWeight: 700,
+                          textAlign: 'center',
+                        }}
+                        aria-label={`Manual ${side} Lot Count`}
+                      />
+                      <button
+                        type="button"
+                        className="icon-button"
+                        title="Increase 1 lot"
+                        onClick={() => {
+                          const val = lots + 1
+                          updateLots(val)
+                          void handleSelectContractOption(strike, val, undefined, side)
+                        }}
+                        style={{ height: '38px', width: '38px', fontSize: '16px' }}
+                      >
+                        +
+                      </button>
+                    </div>
+                    <div className="control-footer">
+                      <span>Total Qty:</span>
+                      <strong style={{ color: '#f3f6fa' }}>{lots * 65} units</strong>
+                    </div>
+                    <small style={{ color: '#636f82', fontSize: '9.5px', marginTop: '4px', display: 'block' }}>1 Lot = 65 units · Manually editable</small>
+                  </article>
+                </section>
+              )
+            }
 
-                {/* 4. LOT */}
-                <article className="contract-control-card">
-                  <div className="control-header">
-                    <span className="eyebrow">LOT</span>
-                    <span className="tag" style={{ fontSize: '8px', padding: '2px 5px' }}>SIZE: 65</span>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <button
-                      type="button"
-                      className="icon-button"
-                      title="Decrease 1 lot"
-                      disabled={selectedLots <= 1}
-                      onClick={() => {
-                        const val = Math.max(1, selectedLots - 1)
-                        setSelectedLots(val)
-                        void handleSelectContractOption(selectedStrike, val)
-                      }}
-                      style={{ height: '38px', width: '38px', fontSize: '16px' }}
-                    >
-                      −
-                    </button>
-                    <input
-                      type="number"
-                      min="1"
-                      step="1"
-                      value={selectedLots}
-                      onChange={(e) => {
-                        const val = Math.max(1, parseInt(e.target.value) || 1)
-                        setSelectedLots(val)
-                      }}
-                      onBlur={() => {
-                        void handleSelectContractOption(selectedStrike, selectedLots)
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault()
-                          void handleSelectContractOption(selectedStrike, selectedLots)
-                        }
-                      }}
-                      placeholder="Enter lots"
-                      style={{
-                        flex: 1,
-                        color: '#f3f6fa',
-                        fontFamily: "'DM Mono', monospace",
-                        fontSize: '15px',
-                        fontWeight: 700,
-                        textAlign: 'center',
-                      }}
-                      aria-label="Manual Lot Count"
-                    />
-                    <button
-                      type="button"
-                      className="icon-button"
-                      title="Increase 1 lot"
-                      onClick={() => {
-                        const val = selectedLots + 1
-                        setSelectedLots(val)
-                        void handleSelectContractOption(selectedStrike, val)
-                      }}
-                      style={{ height: '38px', width: '38px', fontSize: '16px' }}
-                    >
-                      +
-                    </button>
-                  </div>
-                  <div className="control-footer">
-                    <span>Total Qty:</span>
-                    <strong style={{ color: '#f3f6fa' }}>{selectedLots * 65} units</strong>
-                  </div>
-                  <small style={{ color: '#636f82', fontSize: '9.5px', marginTop: '4px', display: 'block' }}>1 Lot = 65 units · Manually editable</small>
-                </article>
-              </section>
+            return (
+              <>
+                {renderOptionControlRow('CE')}
+                {renderOptionControlRow('PE')}
+              </>
             )
           })()}
           {portfolio?.open_positions && portfolio.open_positions.length > 0 && (

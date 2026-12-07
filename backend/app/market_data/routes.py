@@ -213,6 +213,10 @@ class AngelOneFeedStatus(BaseModel):
     nifty_ltp: Optional[str] = None
     option_ltp: Optional[str] = None
     option_symbol: Optional[str] = None
+    ce_ltp: Optional[str] = None
+    ce_symbol: Optional[str] = None
+    pe_ltp: Optional[str] = None
+    pe_symbol: Optional[str] = None
     last_error: Optional[str] = None
 
 
@@ -242,8 +246,13 @@ def stop_angel_one_feed(db: Session = Depends(get_db)) -> dict:
 
 
 @router.get("/angel-one/feed-status", response_model=AngelOneFeedStatus)
-def angel_one_feed_status(db: Session = Depends(get_db)) -> AngelOneFeedStatus:
-    """Return detailed Angel One feed status and live rates for spot and selected option."""
+def angel_one_feed_status(
+    ce_strike: Optional[float] = None,
+    pe_strike: Optional[float] = None,
+    expiry: Optional[str] = None,
+    db: Session = Depends(get_db),
+) -> AngelOneFeedStatus:
+    """Return detailed Angel One feed status and simultaneous live rates for spot, NIFTY CE, and NIFTY PE."""
     from app.options.service import get_selected_contract
     from app.strategy.three_candle_engine import three_candle_engine
     from app.strategy.user_strategy_registry import get_user_strategy_engine
@@ -260,56 +269,113 @@ def angel_one_feed_status(db: Session = Depends(get_db)) -> AngelOneFeedStatus:
     )
 
     nifty_ltp = angel_one_feed.last_ltp.get(NIFTY_NSE_TOKEN)
-
     if not nifty_ltp and user_engine.setup.last_tick_price:
         nifty_ltp = user_engine.setup.last_tick_price
 
     option_ltp = None
     option_symbol = None
     opt_token = None
+    ce_ltp = None
+    ce_symbol = None
+    ce_token = None
+    pe_ltp = None
+    pe_symbol = None
+    pe_token = None
+
     try:
         selected = get_selected_contract(db)
-        if selected:
-            contract = selected[2]
-            option_symbol = contract.instrument_identifier
+        selected_contract = selected[2] if selected else None
+        if selected_contract:
+            option_symbol = selected_contract.instrument_identifier
 
-            # Look up token for this symbol
+        # Determine active expiry + strikes for simultaneous CE & PE live resolution
+        active_expiry = expiry
+        if not active_expiry and selected_contract and getattr(selected_contract, "expiry", None):
+            active_expiry = selected_contract.expiry.strftime("%Y-%m-%d")
+        if not active_expiry:
+            live_exps = live_option_service.get_live_expiries(count=1)
+            if live_exps:
+                active_expiry = live_exps[0].date
+
+        spot_atm = float(round(float(nifty_ltp) / 50.0) * 50) if nifty_ltp else 25450.0
+        eff_ce_strike = ce_strike
+        if eff_ce_strike is None:
+            if selected_contract and selected_contract.option_type == "CE":
+                eff_ce_strike = float(selected_contract.strike_price)
+            else:
+                eff_ce_strike = spot_atm
+
+        eff_pe_strike = pe_strike
+        if eff_pe_strike is None:
+            if selected_contract and selected_contract.option_type == "PE":
+                eff_pe_strike = float(selected_contract.strike_price)
+            else:
+                eff_pe_strike = eff_ce_strike
+
+        if active_expiry:
+            ce_inst = live_option_service.find_nearest_contract(eff_ce_strike, active_expiry, "CE")
+            if ce_inst:
+                ce_symbol = ce_inst["symbol"]
+                ce_token = str(ce_inst["token"])
+                ce_ltp = angel_one_feed.last_ltp.get(ce_token) or angel_one_feed.last_ltp.get(ce_symbol)
+
+            pe_inst = live_option_service.find_nearest_contract(eff_pe_strike, active_expiry, "PE")
+            if pe_inst:
+                pe_symbol = pe_inst["symbol"]
+                pe_token = str(pe_inst["token"])
+                pe_ltp = angel_one_feed.last_ltp.get(pe_token) or angel_one_feed.last_ltp.get(pe_symbol)
+
+        if option_symbol:
             inst = live_option_service.get_instrument_by_symbol(option_symbol)
-            opt_token = inst["token"] if inst else None
-
-            # 1. Check live websocket feed
+            opt_token = str(inst["token"]) if inst else None
             if opt_token and opt_token in angel_one_feed.last_ltp:
                 option_ltp = angel_one_feed.last_ltp[opt_token]
             elif option_symbol in angel_one_feed.last_ltp:
                 option_ltp = angel_one_feed.last_ltp[option_symbol]
             elif user_engine.setup.option_live_premium:
                 option_ltp = user_engine.setup.option_live_premium
+                if ce_symbol == option_symbol and not ce_ltp:
+                    ce_ltp = option_ltp
+                if pe_symbol == option_symbol and not pe_ltp:
+                    pe_ltp = option_ltp
 
-            # 2. Ensure token is subscribed to live streaming feed
+        # Subscribe active selected option, CE, and PE tokens simultaneously on live feed
+        if angel_one_feed._running:
             subscribed_tokens = {
                 str(t)
                 for sub in angel_one_feed._subscriptions
                 for t in sub.get("tokens", [])
             }
-            if opt_token and angel_one_feed._running and opt_token not in subscribed_tokens:
-                try:
-                    angel_one_feed.subscribe(opt_token, exchange_type=2, mode=MODE_LTP)
-                except Exception:
-                    pass
+            for tok in (opt_token, ce_token, pe_token):
+                if tok and tok not in subscribed_tokens:
+                    try:
+                        angel_one_feed.subscribe(tok, exchange_type=2, mode=MODE_LTP)
+                        subscribed_tokens.add(tok)
+                    except Exception:
+                        pass
     except Exception:
         pass
 
-    # Warm missing spot/option REST quotes asynchronously without blocking the HTTP response
-    if is_live_adapter and (not nifty_ltp or (opt_token and not option_ltp)):
+    # Warm missing spot / CE / PE REST quotes asynchronously without blocking HTTP response
+    missing_opt_tokens = [
+        tok
+        for tok, val in ((ce_token, ce_ltp), (pe_token, pe_ltp), (opt_token, option_ltp))
+        if tok and not val
+    ]
+    # Preserve order and deduplicate
+    missing_opt_tokens = list(dict.fromkeys(missing_opt_tokens))
+    if is_live_adapter and (not nifty_ltp or missing_opt_tokens):
         import threading
         import time
 
         now_mono = time.monotonic()
         last_warmup = getattr(angel_one_feed, "_last_quote_warmup", 0.0)
-        if now_mono - last_warmup >= 2.5:
+        warmed_set = getattr(angel_one_feed, "_warmed_tokens", set())
+        has_new_token = any(tok not in warmed_set for tok in missing_opt_tokens)
+        if has_new_token or (now_mono - last_warmup >= 2.5):
             angel_one_feed._last_quote_warmup = now_mono
+            angel_one_feed._warmed_tokens = warmed_set | set(missing_opt_tokens)
             need_nifty = not nifty_ltp
-            need_opt_tok = opt_token if not option_ltp else None
 
             def _bg_quote_warmup() -> None:
                 if need_nifty:
@@ -321,13 +387,13 @@ def angel_one_feed_status(db: Session = Depends(get_db)) -> AngelOneFeedStatus:
                                 angel_one_feed.last_ltp[NIFTY_NSE_TOKEN] = Decimal(str(raw_ltp))
                     except Exception:
                         pass
-                if need_opt_tok:
+                for tok in missing_opt_tokens:
                     try:
-                        q = adapter.fetch_quote(mode="LTP", exchange="NFO", token=need_opt_tok)
+                        q = adapter.fetch_quote(mode="LTP", exchange="NFO", token=tok)
                         if q.get("data") and q["data"].get("fetched"):
                             raw_opt_ltp = q["data"]["fetched"][0].get("ltp")
                             if raw_opt_ltp:
-                                angel_one_feed.last_ltp[need_opt_tok] = Decimal(str(raw_opt_ltp))
+                                angel_one_feed.last_ltp[tok] = Decimal(str(raw_opt_ltp))
                     except Exception:
                         pass
 
@@ -342,6 +408,10 @@ def angel_one_feed_status(db: Session = Depends(get_db)) -> AngelOneFeedStatus:
         nifty_ltp=str(nifty_ltp) if nifty_ltp else None,
         option_ltp=str(option_ltp) if option_ltp else None,
         option_symbol=option_symbol,
+        ce_ltp=str(ce_ltp) if ce_ltp else None,
+        ce_symbol=ce_symbol,
+        pe_ltp=str(pe_ltp) if pe_ltp else None,
+        pe_symbol=pe_symbol,
         last_error=angel_one_feed.last_error,
     )
 

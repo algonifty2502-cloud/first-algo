@@ -122,3 +122,36 @@ def test_dashboard_snapshot_returns_all_sections() -> None:
     assert "automation" in snap
     assert "feed_status" in snap
     assert isinstance(snap["expiries"], list) and len(snap["expiries"]) > 0
+
+
+def test_angel_one_feed_status_resolves_simultaneous_ce_and_pe() -> None:
+    from decimal import Decimal
+    from app.market_data.angel_one_feed import angel_one_feed
+    from app.market_data.routes import angel_one_feed_status
+    from app.options.live_market_service import live_option_service
+
+    engine = create_engine("sqlite+pysqlite://")
+    Base.metadata.create_all(bind=engine)
+    live_exps = live_option_service.get_live_expiries(count=1)
+    assert live_exps, "Expected real NFO expiry instruments"
+    exp = live_exps[0].date
+    ce_inst = live_option_service.find_nearest_contract(25500.0, exp, "CE")
+    pe_inst = live_option_service.find_nearest_contract(25400.0, exp, "PE")
+    assert ce_inst and pe_inst
+
+    angel_one_feed.last_ltp[str(ce_inst["token"])] = Decimal("142.35")
+    angel_one_feed.last_ltp[str(pe_inst["token"])] = Decimal("118.80")
+    try:
+        with Session(engine) as session:
+            st = angel_one_feed_status(ce_strike=25500.0, pe_strike=25400.0, expiry=exp, db=session)
+    finally:
+        angel_one_feed.last_ltp.pop(str(ce_inst["token"]), None)
+        angel_one_feed.last_ltp.pop(str(pe_inst["token"]), None)
+        engine.dispose()
+
+    assert st.ce_symbol == ce_inst["symbol"]
+    assert st.pe_symbol == pe_inst["symbol"]
+    assert st.ce_symbol.endswith("CE")
+    assert st.pe_symbol.endswith("PE")
+    assert st.ce_ltp == "142.35"
+    assert st.pe_ltp == "118.80"
