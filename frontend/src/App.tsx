@@ -9,7 +9,7 @@ const apiBase = configuredApiBase || ''
 type Health = { status: string; database: string }
 type Contract = { snapshot_id: string; instrument_identifier: string; underlying: string; option_type: string; strike_price: string; expiry: string; lot_size: number; reference_spot: string; is_atm: boolean; source: string }
 type Selected = { contract: Contract; algo_locked: boolean; session_date: string }
-type Position = { id: number; instrument_identifier: string; quantity: number; average_entry_price: string; stop_loss_price: string; target_price: string; opened_at: string }
+type Position = { id: number; instrument_identifier: string; quantity: number; average_entry_price: string; stop_loss_price: string | null; target_price: string | null; opened_at: string; ltp?: string | null; unrealized_pnl?: string | null; source?: string }
 type Order = { order_id: string; instrument_identifier: string; side: string; requested_quantity: number; filled_quantity: number; average_fill_price: string | null; reference_price: string; status: string; rejection_reason?: string | null; order_type?: string; trigger_price?: string | null; charges?: string; exit_reason?: string | null; created_at: string }
 type Trade = { id: number; instrument_identifier: string; entry_quantity: number; exit_quantity: number; average_entry_price: string; average_exit_price: string | null; gross_realized_pnl: string; brokerage?: string; stt?: string; exchange_txn_charges?: string; gst?: string; stamp_duty?: string; sebi_charges?: string; transaction_costs: string; net_realized_pnl: string; exit_reason?: string | null; status: string; opened_at: string; closed_at: string | null }
 type Portfolio = { total_capital: string | null; available_capital: string | null; used_capital: string; reserved_funds?: string; current_equity?: string; total_charges?: string; open_positions: Position[]; closed_positions: number; realized_gross_pnl: string; realized_pnl: string; unrealized_pnl: string | null; daily_realized_pnl: string; daily_unrealized_pnl: string | null; daily_pnl: string; winning_trades: number; losing_trades: number; break_even_trades: number; win_rate_pct: string | null; brokerage_and_cost_estimate: string; cost_estimate_configured: boolean; latest_mark_price: string | null; latest_mark_at: string | null }
@@ -312,6 +312,10 @@ async function refreshSession(): Promise<void> {
   return refreshPromise
 }
 
+// PAPER mode reads the virtual paper ledger; LIVE mode reads the connected demat account (broker APIs).
+const portfolioPath = (live: boolean) => (live ? '/api/v1/live/portfolio/summary' : '/api/v1/portfolio/summary')
+const ordersPath = (live: boolean, query: string) => `${live ? '/api/v1/live/orders' : '/api/v1/paper/orders'}?${query}`
+const tradesPath = (live: boolean, query: string) => `${live ? '/api/v1/live/trades' : '/api/v1/paper/trades'}?${query}`
 const money = (value: string | null | undefined) => value == null ? '—' : `₹${Number(value).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 const dateTime = (value: string | null | undefined) => value ? new Date(value).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'
 const getTodayDateString = (): string => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
@@ -494,6 +498,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
   const [connectingBroker, setConnectingBroker] = useState<BrokerType | null>(null)
   const [brokerCreds, setBrokerCreds] = useState({ api_key: '', client_code: '', password: '', totp: '', api_secret: '', request_token: '' })
   const [portfolio, setPortfolio] = useState<Portfolio | null>(null)
+  const liveModeRef = useRef(false)
   const [risk, setRisk] = useState<Risk | null>(null)
   const [selected, setSelected] = useState<Selected | null>(null)
   const [contracts, setContracts] = useState<Contract[]>([])
@@ -683,6 +688,25 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     }
   }, [])
 
+  // LIVE mode: real Angel One account data only. Never fall back to paper data on failure.
+  const loadLiveAccountData = useCallback(async () => {
+    const [p, o, t] = await Promise.allSettled([
+      request<Portfolio>(portfolioPath(true)),
+      request<Order[]>(ordersPath(true, 'limit=100')),
+      request<Trade[]>(tradesPath(true, 'limit=100')),
+    ])
+    if (!liveModeRef.current) return
+    if (p.status === 'fulfilled') applyPortfolio(p.value)
+    else setPortfolio(null)
+    setOrders(o.status === 'fulfilled' ? o.value : [])
+    setTrades(t.status === 'fulfilled' ? t.value : [])
+    const failed = [p, o, t].find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined
+    if (failed) {
+      const msg = failed.reason instanceof Error ? failed.reason.message : 'Could not load live broker account data.'
+      pushToast(`LIVE account: ${msg}`, 'error', 'live-account-error')
+    }
+  }, [applyPortfolio, pushToast])
+
   const refresh = useCallback(async () => {
     setLoading(true)
     setError('')
@@ -706,7 +730,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
       setLiveProvider(snap.provider ?? { connected: false, provider: null, status: 'disconnected', message: 'Live market data is not connected.' })
       setAutomationStatus(snap.automation ?? null)
       if (snap.brokers) setMultiBrokers(snap.brokers)
-      applyPortfolio(snap.portfolio)
+      const isLive = !!snap.brokers?.live_trading_enabled
+      liveModeRef.current = isLive
+      if (!isLive) applyPortfolio(snap.portfolio)
       if (snap.account) {
         setCapitalForm({ total_capital: snap.account.total_capital ?? '', brokerage_per_order: snap.account.brokerage_per_order ?? '', transaction_cost_pct: snap.account.transaction_cost_pct ?? '' })
       }
@@ -715,8 +741,12 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
       if (Array.isArray(snap.expiries) && snap.expiries.length > 0) {
         setExpiries(snap.expiries)
       }
-      if (Array.isArray(snap.orders)) setOrders(snap.orders)
-      if (Array.isArray(snap.trades)) setTrades(snap.trades)
+      if (!isLive) {
+        if (Array.isArray(snap.orders)) setOrders(snap.orders)
+        if (Array.isArray(snap.trades)) setTrades(snap.trades)
+      } else {
+        await loadLiveAccountData()
+      }
       if (snap.feed_status) setFeedStatus(snap.feed_status)
     } catch (reason) {
       setHealth(null)
@@ -724,7 +754,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     } finally {
       setLoading(false)
     }
-  }, [applyPortfolio, applyRisk, applySelected])
+  }, [applyPortfolio, applyRisk, applySelected, loadLiveAccountData])
 
   const fetchFeedStatus = useCallback((ceS?: string, peS?: string, exp?: string) => {
     const params = new URLSearchParams()
@@ -756,16 +786,39 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
   }, [fetchFeedStatus])
 
   const syncExecutionState = useCallback(async (includeTrades = false) => {
+    const automation = request<AutomationStatus>('/api/v1/strategy/automation/status').then(setAutomationStatus)
+    if (liveModeRef.current) {
+      await Promise.allSettled([automation, loadLiveAccountData()])
+      return
+    }
     const calls: Promise<unknown>[] = [
-      request<AutomationStatus>('/api/v1/strategy/automation/status').then(setAutomationStatus),
-      request<Portfolio>('/api/v1/portfolio/summary').then(applyPortfolio),
-      request<Order[]>('/api/v1/paper/orders?limit=100').then(setOrders),
+      automation,
+      request<Portfolio>(portfolioPath(false)).then((p) => { if (!liveModeRef.current) applyPortfolio(p) }),
+      request<Order[]>(ordersPath(false, 'limit=100')).then((rows) => { if (!liveModeRef.current) setOrders(rows) }),
     ]
     if (includeTrades) {
-      calls.push(request<Trade[]>('/api/v1/paper/trades?limit=100').then(setTrades))
+      calls.push(request<Trade[]>(tradesPath(false, 'limit=100')).then((rows) => { if (!liveModeRef.current) setTrades(rows) }))
     }
     await Promise.allSettled(calls)
-  }, [applyPortfolio])
+  }, [applyPortfolio, loadLiveAccountData])
+
+  // Switching PAPER <-> LIVE swaps the whole data source: clear the other mode's data and reload.
+  const liveTradingEnabled = !!multiBrokers?.live_trading_enabled
+  useEffect(() => {
+    if (liveModeRef.current === liveTradingEnabled) return
+    liveModeRef.current = liveTradingEnabled
+    setPortfolio(null)
+    setOrders([])
+    setTrades([])
+    void syncExecutionState(true)
+  }, [liveTradingEnabled, syncExecutionState])
+
+  // LIVE account changes outside the algo too (manual broker orders): keep it fresh.
+  useEffect(() => {
+    if (loading || !liveTradingEnabled) return
+    const iv = setInterval(() => { void syncExecutionState(true) }, 5000)
+    return () => clearInterval(iv)
+  }, [loading, liveTradingEnabled, syncExecutionState])
 
   const riskEventKey = (ev: SquareOffReport) => `${ev.reason}|${ev.triggered_at}`
 
@@ -877,7 +930,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     let active = true
     setOrderHistoryLoading(true)
     setOrderHistoryError('')
-    void request<Order[]>(`/api/v1/paper/orders?order_date=${encodeURIComponent(orderHistoryDate)}&limit=1000`)
+    void request<Order[]>(ordersPath(liveTradingEnabled, `order_date=${encodeURIComponent(orderHistoryDate)}&limit=1000`))
       .then((rows) => {
         if (!active) return
         setOrderHistoryResult({
@@ -893,14 +946,14 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
         if (active) setOrderHistoryLoading(false)
       })
     return () => { active = false }
-  }, [page, orderHistoryDate, orders])
+  }, [page, orderHistoryDate, orders, liveTradingEnabled])
 
   useEffect(() => {
     if (page !== 'margins') return
     let active = true
     setMarginHistoryLoading(true)
     setMarginHistoryError('')
-    void request<Trade[]>(`/api/v1/paper/trades?trade_date=${encodeURIComponent(marginHistoryDate)}&limit=1000`)
+    void request<Trade[]>(tradesPath(liveTradingEnabled, `trade_date=${encodeURIComponent(marginHistoryDate)}&limit=1000`))
       .then((rows) => {
         if (!active) return
         setMarginHistoryResult({
@@ -920,7 +973,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
         if (active) setMarginHistoryLoading(false)
       })
     return () => { active = false }
-  }, [page, marginHistoryDate, trades, orders])
+  }, [page, marginHistoryDate, trades, orders, liveTradingEnabled])
 
   async function runAction(action: () => Promise<unknown>, success: string, after?: () => Promise<unknown> | void) {
     setSaving(true); setError(''); setNotice('')
@@ -1012,7 +1065,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
       const body = { total_capital: capitalForm.total_capital, brokerage_per_order: capitalForm.brokerage_per_order || null, transaction_cost_pct: capitalForm.transaction_cost_pct || null }
       const saved = await request<{ total_capital: string | null; brokerage_per_order: string | null; transaction_cost_pct: string | null }>('/api/v1/portfolio/account', { method: 'PUT', body: JSON.stringify(body) })
       setCapitalForm({ total_capital: saved.total_capital ?? '', brokerage_per_order: saved.brokerage_per_order ?? '', transaction_cost_pct: saved.transaction_cost_pct ?? '' })
-    }, 'Portfolio settings saved.', () => request<Portfolio>('/api/v1/portfolio/summary').then(applyPortfolio).catch(() => undefined))
+    }, 'Portfolio settings saved.', () => syncExecutionState(false))
   }
 
   async function saveRisk(event?: FormEvent) {
@@ -1590,9 +1643,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                             <strong>{p.instrument_identifier}</strong>
                             <span className="tag lime">OPEN</span>
-                            <span className="tag" style={{ fontSize: '9px', background: 'rgba(96, 165, 250, 0.1)', borderColor: 'rgba(96, 165, 250, 0.28)', color: '#93c5fd' }}>VIRTUAL</span>
+                            <span className="tag" style={{ fontSize: '9px', background: 'rgba(96, 165, 250, 0.1)', borderColor: 'rgba(96, 165, 250, 0.28)', color: '#93c5fd' }}>{liveTradingEnabled ? 'LIVE · BROKER' : 'VIRTUAL'}</span>
                           </div>
-                          <button
+                          {!liveTradingEnabled && (<button
                             type="button"
                             className="danger-button"
                             style={{ padding: '4px 10px', fontSize: '10px', borderRadius: '4px' }}
@@ -1611,15 +1664,15 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                             }}
                           >
                             Square Off Position
-                          </button>
+                          </button>)}
                         </div>
                         <div className="position-stats" style={{ marginTop: '14px', gap: '14px' }}>
                           <span>Quantity<strong>{p.quantity}</strong></span>
                           <span>Avg. entry<strong>{money(p.average_entry_price)}</strong></span>
                           <span>Stop loss<strong>{money(p.stop_loss_price)}</strong></span>
                           <span>Target<strong>{money(p.target_price)}</strong></span>
-                          <span>Latest mark<strong>{money(portfolio.latest_mark_price)}</strong></span>
-                          <span>Unrealized P&L<strong className={Number(portfolio.unrealized_pnl ?? 0) >= 0 ? 'positive' : 'negative'}>{money(portfolio.unrealized_pnl)}</strong></span>
+                          <span>Latest mark<strong>{money(p.ltp ?? portfolio.latest_mark_price)}</strong></span>
+                          <span>Unrealized P&L<strong className={Number(p.unrealized_pnl ?? portfolio.unrealized_pnl ?? 0) >= 0 ? 'positive' : 'negative'}>{money(p.unrealized_pnl ?? portfolio.unrealized_pnl)}</strong></span>
                         </div>
                         <p className="muted-text" style={{ marginTop: '10px' }}>Opened {dateTime(p.opened_at)} · Monitored by Strategy SL &amp; Target rules.</p>
                       </div>
@@ -1701,7 +1754,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                                 method: 'POST',
                                 body: JSON.stringify({ confirm: true, starting_capital: 100000.00 }),
                               })
-                              applyPortfolio(updatedPortfolio)
+                              if (!liveModeRef.current) applyPortfolio(updatedPortfolio)
                             }, 'Paper trading virtual capital reset to ₹1,00,000.', () => syncExecutionState(true))
                           },
                         })
@@ -1844,7 +1897,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
             </div>
           </details>
         </>}
-        {page === 'positions' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">PAPER PORTFOLIO</span><h2>Active positions</h2></div><span className="tag">{portfolio?.open_positions.length ?? 0} / 2 OPEN</span></div>{portfolio?.open_positions.length ? <div className="position-grid">{portfolio.open_positions.map((p) => <div className="position-card" key={p.id}><div className="position-title"><strong>{p.instrument_identifier}</strong><span className="tag lime">OPEN</span></div><div className="position-stats"><span>Quantity<strong>{p.quantity}</strong></span><span>Avg. entry<strong>{money(p.average_entry_price)}</strong></span><span>Stop loss<strong>{money(p.stop_loss_price)}</strong></span><span>Target<strong>{money(p.target_price)}</strong></span><span>Latest mark<strong>{money(portfolio.latest_mark_price)}</strong></span><span>Unrealized P&L<strong className={Number(portfolio.unrealized_pnl ?? 0) >= 0 ? 'positive' : 'negative'}>{money(portfolio.unrealized_pnl)}</strong></span></div><p className="muted-text">Opened {dateTime(p.opened_at)} · exits are monitored by the paper execution service.</p></div>)}</div> : <Empty title="No open position" detail="Positions appear here after a paper order is explicitly filled." />}</section>}
+        {page === 'positions' && <section className="panel full-panel"><div className="panel-head"><div><span className="eyebrow">{liveTradingEnabled ? 'LIVE DEMAT ACCOUNT · BROKER' : 'PAPER PORTFOLIO'}</span><h2>Active positions</h2></div><span className="tag">{portfolio?.open_positions.length ?? 0} / 2 OPEN</span></div>{portfolio?.open_positions.length ? <div className="position-grid">{portfolio.open_positions.map((p) => <div className="position-card" key={p.id}><div className="position-title"><strong>{p.instrument_identifier}</strong><span className="tag lime">OPEN</span></div><div className="position-stats"><span>Quantity<strong>{p.quantity}</strong></span><span>Avg. entry<strong>{money(p.average_entry_price)}</strong></span><span>Stop loss<strong>{money(p.stop_loss_price)}</strong></span><span>Target<strong>{money(p.target_price)}</strong></span><span>Latest mark<strong>{money(p.ltp ?? portfolio.latest_mark_price)}</strong></span><span>Unrealized P&L<strong className={Number(p.unrealized_pnl ?? portfolio.unrealized_pnl ?? 0) >= 0 ? 'positive' : 'negative'}>{money(p.unrealized_pnl ?? portfolio.unrealized_pnl)}</strong></span></div><p className="muted-text">Opened {dateTime(p.opened_at)} · exits are monitored by the paper execution service.</p></div>)}</div> : <Empty title="No open position" detail="Positions appear here after a paper order is explicitly filled." />}</section>}
         {page === 'orders' && (() => {
           const todayDateStr = todayIstDate
           const baseOrders = orderHistoryResult?.date === orderHistoryDate ? orderHistoryResult.rows : orders

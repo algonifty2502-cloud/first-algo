@@ -1,0 +1,392 @@
+"""
+LIVE mode account data: the user's real demat/trading account read from the connected broker.
+
+PAPER mode keeps using the virtual paper ledger (/api/v1/portfolio, /api/v1/paper/...).
+LIVE mode never reads the paper ledger: everything here comes from the broker's own APIs
+(Angel One SmartAPI getRMS, getPosition, getOrderBook, getTradeBook) and is reshaped into the
+same JSON the dashboard already renders, so the UI shows real data without a second layout.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+import urllib.error
+import zlib
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Any, Callable, Optional
+from zoneinfo import ZoneInfo
+
+from app.broker.base import BrokerType
+
+logger = logging.getLogger(__name__)
+
+IST = ZoneInfo("Asia/Kolkata")
+# Angel One SmartAPI allows ~1 request/second per endpoint (getPosition, getOrderBook, getRMS).
+# Exceeding it returns HTTP 403 "Access denied because of exceeding access rate".
+_CACHE_TTL_SECONDS = 3.0          # dashboard polls every 2-5s; serve one broker read to all of them
+_MIN_CALL_GAP_SECONDS = 1.2       # never call the same endpoint faster than Angel One allows
+_RATE_LIMIT_RETRY_DELAY = 1.3     # one retry after a 403 rate-limit response
+_STALE_OK_SECONDS = 60.0          # on a broker error, show the last real data instead of failing
+_CACHE: dict[tuple[str, str], tuple[float, Any]] = {}
+_LAST_CALL: dict[tuple[str, str], float] = {}
+_KEY_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+_CACHE_LOCK = threading.Lock()
+
+
+class LiveAccountError(Exception):
+    """The broker account cannot be read (not connected, unsupported broker, API error)."""
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def _dec(value: Any) -> Decimal:
+    try:
+        if value in (None, ""):
+            return Decimal("0")
+        return Decimal(str(value).replace(",", ""))
+    except (InvalidOperation, ValueError):
+        return Decimal("0")
+
+
+def _money(value: Decimal) -> str:
+    return str(value.quantize(Decimal("0.01")))
+
+
+def _int(value: Any) -> int:
+    try:
+        return int(Decimal(str(value or 0)))
+    except (InvalidOperation, ValueError):
+        return 0
+
+
+def _stable_id(*parts: Any) -> int:
+    return zlib.crc32("|".join(str(p) for p in parts).encode()) & 0x7FFFFFFF
+
+
+def _parse_broker_time(value: Any) -> Optional[datetime]:
+    """Angel One timestamps look like '08-Dec-2026 09:20:11' (IST)."""
+    if not value:
+        return None
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%b-%Y %H:%M", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(str(value).strip(), fmt).replace(tzinfo=IST).astimezone(timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def _iso(dt: Optional[datetime]) -> Optional[str]:
+    return dt.isoformat() if dt else None
+
+
+def today_ist() -> str:
+    return datetime.now(IST).date().isoformat()
+
+
+def _connected_angel_adapter(user_id: Optional[str], db: Any = None):
+    from app.broker.registry import get_user_broker_registry
+
+    registry = get_user_broker_registry(user_id, db=db)
+    selected = registry.get_selected_broker()
+    if selected != BrokerType.ANGEL_ONE:
+        raise LiveAccountError(
+            f"Live account data is available for Angel One only; selected route is {selected.value}."
+        )
+    adapter = registry.get_adapter(BrokerType.ANGEL_ONE)
+    if not getattr(adapter, "_connected", False) or not getattr(adapter, "_jwt_token", None):
+        raise LiveAccountError("Angel One demat account is not connected. Connect it in Multi-Broker to view live data.")
+    return adapter
+
+
+def _http_error_text(exc: urllib.error.HTTPError) -> str:
+    try:
+        body = exc.read().decode(errors="replace").strip()
+    except Exception:
+        body = ""
+    return f"HTTP {exc.code}{(': ' + body[:200]) if body else ''}"
+
+
+def _key_lock(cache_key: tuple[str, str]) -> threading.Lock:
+    with _CACHE_LOCK:
+        lock = _KEY_LOCKS.get(cache_key)
+        if lock is None:
+            lock = threading.Lock()
+            _KEY_LOCKS[cache_key] = lock
+        return lock
+
+
+def _call_broker(cache_key: tuple[str, str], key: str, call: Callable[[], dict[str, Any]]) -> Any:
+    """One broker call, spaced to Angel One's per-endpoint rate limit, with one retry on a 403."""
+    for attempt in (1, 2):
+        with _CACHE_LOCK:
+            last = _LAST_CALL.get(cache_key, 0.0)
+        wait = _MIN_CALL_GAP_SECONDS - (time.monotonic() - last)
+        if wait > 0:
+            time.sleep(wait)
+        with _CACHE_LOCK:
+            _LAST_CALL[cache_key] = time.monotonic()
+        try:
+            resp = call()
+        except PermissionError as exc:
+            raise LiveAccountError(str(exc)) from exc
+        except urllib.error.HTTPError as exc:
+            if exc.code in (403, 429) and attempt == 1:
+                logger.info("Angel One %s rate-limited (HTTP %s); retrying once", key, exc.code)
+                time.sleep(_RATE_LIMIT_RETRY_DELAY)
+                continue
+            raise LiveAccountError(f"Angel One {key} request failed: {_http_error_text(exc)}") from exc
+        except Exception as exc:
+            raise LiveAccountError(f"Angel One {key} request failed: {exc}") from exc
+        if not isinstance(resp, dict) or resp.get("status") is False:
+            msg = (resp or {}).get("message") if isinstance(resp, dict) else None
+            raise LiveAccountError(f"Angel One {key} error: {msg or 'unknown error'}")
+        return resp.get("data")
+    raise LiveAccountError(f"Angel One {key} request failed: rate limited")
+
+
+def _fetch(user_id: Optional[str], key: str, call: Callable[[], dict[str, Any]]) -> Any:
+    """
+    Read one SmartAPI endpoint for the user. Concurrent dashboard requests share a single
+    broker call (per user + endpoint), results are cached briefly, and if the broker refuses
+    a call the last real data (<= 60s old) is returned instead of an error.
+    """
+    cache_key = (user_id or "__default__", key)
+    with _CACHE_LOCK:
+        hit = _CACHE.get(cache_key)
+    if hit and time.monotonic() - hit[0] < _CACHE_TTL_SECONDS:
+        return hit[1]
+
+    with _key_lock(cache_key):
+        # Another request may have refreshed it while we waited for the lock.
+        with _CACHE_LOCK:
+            hit = _CACHE.get(cache_key)
+        if hit and time.monotonic() - hit[0] < _CACHE_TTL_SECONDS:
+            return hit[1]
+        try:
+            data = _call_broker(cache_key, key, call)
+        except LiveAccountError as exc:
+            if hit and time.monotonic() - hit[0] < _STALE_OK_SECONDS:
+                logger.warning("%s; serving last broker data (%.0fs old)", exc, time.monotonic() - hit[0])
+                return hit[1]
+            logger.warning("%s", exc)
+            raise
+        with _CACHE_LOCK:
+            _CACHE[cache_key] = (time.monotonic(), data)
+        return data
+
+
+def clear_live_account_cache(user_id: Optional[str] = None) -> None:
+    with _CACHE_LOCK:
+        for store in (_CACHE, _LAST_CALL):
+            for k in [k for k in store if user_id is None or k[0] == user_id]:
+                store.pop(k, None)
+
+
+# ---------------------------------------------------------------------------
+# Raw broker reads
+# ---------------------------------------------------------------------------
+def _rms(user_id, adapter) -> dict[str, Any]:
+    return _fetch(user_id, "funds (getRMS)", adapter.fetch_rms) or {}
+
+
+def _positions(user_id, adapter) -> list[dict[str, Any]]:
+    return list(_fetch(user_id, "positions (getPosition)", adapter.fetch_positions) or [])
+
+
+def _order_book(user_id, adapter) -> list[dict[str, Any]]:
+    return list(_fetch(user_id, "orders (getOrderBook)", adapter.fetch_order_book) or [])
+
+
+# ---------------------------------------------------------------------------
+# Mapping to dashboard shapes
+# ---------------------------------------------------------------------------
+_ORDER_STATUS = {
+    "complete": "FILLED",
+    "rejected": "REJECTED",
+    "cancelled": "CANCELLED",
+}
+
+
+def _map_order(o: dict[str, Any]) -> dict[str, Any]:
+    qty = _int(o.get("quantity"))
+    filled = _int(o.get("filledshares"))
+    raw_status = str(o.get("orderstatus") or o.get("status") or "").strip().lower()
+    status = _ORDER_STATUS.get(raw_status)
+    if status is None:
+        status = "PARTIALLY_FILLED" if 0 < filled < qty else "PENDING"
+    avg = _dec(o.get("averageprice"))
+    created = _parse_broker_time(o.get("updatetime")) or _parse_broker_time(o.get("exchtime"))
+    trigger = _dec(o.get("triggerprice"))
+    return {
+        "order_id": str(o.get("orderid") or ""),
+        "instrument_identifier": str(o.get("tradingsymbol") or ""),
+        "side": str(o.get("transactiontype") or "").upper(),
+        "requested_quantity": qty,
+        "filled_quantity": filled,
+        "average_fill_price": _money(avg) if avg > 0 else None,
+        "reference_price": _money(_dec(o.get("price")) if _dec(o.get("price")) > 0 else avg),
+        "status": status,
+        "rejection_reason": (o.get("text") or None) if status == "REJECTED" else None,
+        "order_type": str(o.get("ordertype") or "MARKET").upper(),
+        "trigger_price": _money(trigger) if trigger > 0 else None,
+        "charges": None,
+        "exit_reason": None,
+        "created_at": _iso(created) or datetime.now(timezone.utc).isoformat(),
+        "product_type": o.get("producttype"),
+        "exchange": o.get("exchange"),
+        "source": "BROKER",
+    }
+
+
+def _symbol_times(orders: list[dict[str, Any]]) -> dict[str, tuple[Optional[datetime], Optional[datetime]]]:
+    times: dict[str, list[datetime]] = {}
+    for o in orders:
+        if str(o.get("orderstatus") or o.get("status") or "").lower() != "complete":
+            continue
+        t = _parse_broker_time(o.get("updatetime")) or _parse_broker_time(o.get("exchtime"))
+        if t:
+            times.setdefault(str(o.get("tradingsymbol") or ""), []).append(t)
+    return {sym: (min(ts), max(ts)) for sym, ts in times.items()}
+
+
+def _position_rows(positions: list[dict[str, Any]], orders: list[dict[str, Any]]) -> tuple[list[dict], list[dict]]:
+    """Split broker day positions into open positions and closed round-trip 'trades'."""
+    times = _symbol_times(orders)
+    open_rows: list[dict] = []
+    closed_rows: list[dict] = []
+    for p in positions:
+        sym = str(p.get("tradingsymbol") or "")
+        net_qty = _int(p.get("netqty"))
+        buy_qty = _int(p.get("buyqty") or p.get("cfbuyqty"))
+        sell_qty = _int(p.get("sellqty") or p.get("cfsellqty"))
+        buy_avg = _dec(p.get("buyavgprice") or p.get("totalbuyavgprice"))
+        sell_avg = _dec(p.get("sellavgprice") or p.get("totalsellavgprice"))
+        realised = _dec(p.get("realised"))
+        unrealised = _dec(p.get("unrealised"))
+        ltp = _dec(p.get("ltp"))
+        first_at, last_at = times.get(sym, (None, None))
+        pid = _stable_id(sym, p.get("symboltoken"), p.get("producttype"))
+        if net_qty != 0:
+            entry = _dec(p.get("netprice") or p.get("avgnetprice")) or (buy_avg if net_qty > 0 else sell_avg)
+            open_rows.append({
+                "id": pid,
+                "instrument_identifier": sym,
+                "quantity": net_qty,
+                "average_entry_price": _money(entry),
+                "stop_loss_price": None,
+                "target_price": None,
+                "opened_at": _iso(first_at) or datetime.now(timezone.utc).isoformat(),
+                "ltp": _money(ltp) if ltp > 0 else None,
+                "unrealized_pnl": _money(unrealised),
+                "product_type": p.get("producttype"),
+                "exchange": p.get("exchange"),
+                "source": "BROKER",
+            })
+        if buy_qty > 0 and sell_qty > 0:
+            closed_qty = min(buy_qty, sell_qty)
+            closed_rows.append({
+                "id": pid,
+                "instrument_identifier": sym,
+                "entry_quantity": closed_qty,
+                "exit_quantity": closed_qty,
+                "average_entry_price": _money(buy_avg),
+                "average_exit_price": _money(sell_avg),
+                "gross_realized_pnl": _money(realised),
+                "transaction_costs": "0.00",
+                "net_realized_pnl": _money(realised),
+                "exit_reason": None,
+                "status": "CLOSED" if net_qty == 0 else "PARTIAL",
+                "opened_at": _iso(first_at) or datetime.now(timezone.utc).isoformat(),
+                "closed_at": _iso(last_at),
+                "source": "BROKER",
+            })
+    return open_rows, closed_rows
+
+
+# ---------------------------------------------------------------------------
+# Public reads (used by routes)
+# ---------------------------------------------------------------------------
+def live_orders(user_id: Optional[str], db: Any = None, order_date: Optional[str] = None, limit: int = 100) -> list[dict]:
+    # Broker order book only holds the current trading day.
+    if order_date and order_date != today_ist():
+        return []
+    adapter = _connected_angel_adapter(user_id, db)
+    rows = [_map_order(o) for o in _order_book(user_id, adapter)]
+    rows.sort(key=lambda r: r["created_at"], reverse=True)
+    return rows[:limit]
+
+
+def live_trades(user_id: Optional[str], db: Any = None, trade_date: Optional[str] = None, limit: int = 100) -> list[dict]:
+    if trade_date and trade_date != today_ist():
+        return []
+    adapter = _connected_angel_adapter(user_id, db)
+    _open, closed = _position_rows(_positions(user_id, adapter), _order_book(user_id, adapter))
+    closed.sort(key=lambda r: r["closed_at"] or r["opened_at"], reverse=True)
+    return closed[:limit]
+
+
+def live_portfolio_summary(user_id: Optional[str], db: Any = None) -> dict[str, Any]:
+    adapter = _connected_angel_adapter(user_id, db)
+    rms = _rms(user_id, adapter)
+    positions = _positions(user_id, adapter)
+    orders = _order_book(user_id, adapter)
+    open_rows, closed_rows = _position_rows(positions, orders)
+
+    realised = sum((_dec(p.get("realised")) for p in positions), Decimal("0"))
+    unrealised = sum((_dec(p.get("unrealised")) for p in positions), Decimal("0"))
+    day_pnl = sum((_dec(p.get("pnl")) for p in positions), Decimal("0")) if positions else Decimal("0")
+    if positions and day_pnl == 0 and (realised or unrealised):
+        day_pnl = realised + unrealised
+
+    wins = sum(1 for t in closed_rows if _dec(t["net_realized_pnl"]) > 0)
+    losses = sum(1 for t in closed_rows if _dec(t["net_realized_pnl"]) < 0)
+    even = len(closed_rows) - wins - losses
+    decided = wins + losses
+    win_rate = _money(Decimal(wins) * 100 / Decimal(decided)) if decided else None
+
+    available = _dec(rms.get("availablecash"))
+    used = _dec(rms.get("utiliseddebits"))
+    net = _dec(rms.get("net"))
+    latest_mark = open_rows[0]["ltp"] if len(open_rows) == 1 else None
+
+    return {
+        "total_capital": _money(net) if rms else None,
+        "available_capital": _money(available) if rms else None,
+        "used_capital": _money(used),
+        "reserved_funds": "0.00",
+        "current_equity": _money(net) if rms else None,
+        "total_charges": "0.00",
+        "open_positions": open_rows,
+        "closed_positions": len(closed_rows),
+        "realized_gross_pnl": _money(realised),
+        "realized_pnl": _money(realised),
+        "unrealized_pnl": _money(unrealised),
+        "daily_realized_pnl": _money(realised),
+        "daily_unrealized_pnl": _money(unrealised),
+        "daily_pnl": _money(day_pnl),
+        "winning_trades": wins,
+        "losing_trades": losses,
+        "break_even_trades": even,
+        "win_rate_pct": win_rate,
+        "brokerage_and_cost_estimate": "0.00",
+        "cost_estimate_configured": False,
+        "latest_mark_price": latest_mark,
+        "latest_mark_at": datetime.now(timezone.utc).isoformat() if latest_mark else None,
+        "source": "BROKER",
+        "broker": BrokerType.ANGEL_ONE.value,
+        "funds": {
+            "net": _money(net),
+            "available_cash": _money(available),
+            "available_intraday_payin": _money(_dec(rms.get("availableintradaypayin"))),
+            "available_limit_margin": _money(_dec(rms.get("availablelimitmargin"))),
+            "collateral": _money(_dec(rms.get("collateral"))),
+            "utilised_debits": _money(used),
+            "utilised_span": _money(_dec(rms.get("utilisedspan"))),
+            "utilised_option_premium": _money(_dec(rms.get("utilisedoptionpremium"))),
+            "m2m_realised": _money(_dec(rms.get("m2mrealized"))),
+            "m2m_unrealised": _money(_dec(rms.get("m2munrealized"))),
+        },
+    }
