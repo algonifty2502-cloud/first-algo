@@ -229,3 +229,24 @@ def test_broker_refusal_serves_last_real_data_then_reports_error(fake_broker, fa
     monkeypatch.setattr(live, "_STALE_OK_SECONDS", 0.0)
     with pytest.raises(live.LiveAccountError, match="exceeding access rate"):
         live.live_portfolio_summary("u1")
+
+
+def test_live_summary_empty_rms_is_unavailable_not_paper(fake_broker, monkeypatch):
+    adapter, _ = fake_broker
+    monkeypatch.setattr(adapter, "fetch_rms", lambda: {"status": True, "message": "SUCCESS", "data": None})
+    s = live.live_portfolio_summary("u1")
+    assert s["funds_status"] == "UNAVAILABLE"
+    assert s["available_capital"] is None and s["total_capital"] is None and s["used_capital"] is None
+    assert s["funds_message"]
+
+
+def test_live_summary_serves_last_known_funds_when_rms_goes_empty(fake_broker, monkeypatch):
+    adapter, _ = fake_broker
+    first = live.live_portfolio_summary("u1")
+    assert first["funds_status"] == "LIVE"
+    monkeypatch.setattr(adapter, "fetch_rms", lambda: {"status": True, "data": None})
+    live._CACHE.pop(("u1", live._RMS_KEY), None)
+    s = live.live_portfolio_summary("u1")
+    assert s["funds_status"] == "STALE"
+    assert s["available_capital"] == "180500.50"
+    assert "last known" in s["funds_message"]

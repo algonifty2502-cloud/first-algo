@@ -183,13 +183,54 @@ def clear_live_account_cache(user_id: Optional[str] = None) -> None:
         for store in (_CACHE, _LAST_CALL):
             for k in [k for k in store if user_id is None or k[0] == user_id]:
                 store.pop(k, None)
+        for k in [k for k in _LAST_GOOD_RMS if user_id is None or k == user_id]:
+            _LAST_GOOD_RMS.pop(k, None)
 
 
 # ---------------------------------------------------------------------------
 # Raw broker reads
 # ---------------------------------------------------------------------------
-def _rms(user_id, adapter) -> dict[str, Any]:
-    return _fetch(user_id, "funds (getRMS)", adapter.fetch_rms) or {}
+_RMS_KEY = "funds (getRMS)"
+# Last non-empty getRMS payload per user (wall-clock time, data). Angel One sometimes answers
+# getRMS with status=true but data=null (e.g. outside market hours / RMS maintenance); the
+# dashboard then shows the last real funds instead of blanks, clearly marked as stale.
+_LAST_GOOD_RMS: dict[str, tuple[datetime, dict[str, Any]]] = {}
+
+
+def _rms_has_values(data: Any) -> bool:
+    return isinstance(data, dict) and any(data.get(k) not in (None, "") for k in ("net", "availablecash", "utiliseddebits"))
+
+
+def _rms(user_id, adapter) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return (rms, status). status = {state: LIVE|STALE|UNAVAILABLE, message, as_of}."""
+    user_key = user_id or "__default__"
+    error: Optional[str] = None
+    try:
+        data = _fetch(user_id, _RMS_KEY, adapter.fetch_rms)
+    except LiveAccountError as exc:
+        data, error = None, str(exc)
+
+    if _rms_has_values(data):
+        now = datetime.now(timezone.utc)
+        with _CACHE_LOCK:
+            _LAST_GOOD_RMS[user_key] = (now, data)
+        return data, {"state": "LIVE", "message": None, "as_of": now.isoformat()}
+
+    # Empty answer: never keep it cached, so the next poll asks the broker again.
+    with _CACHE_LOCK:
+        _CACHE.pop((user_key, _RMS_KEY), None)
+        last = _LAST_GOOD_RMS.get(user_key)
+    reason = error or "Angel One getRMS returned no funds data"
+    if last:
+        as_of, good = last
+        logger.warning("%s; serving last known funds from %s", reason, as_of.isoformat())
+        return good, {
+            "state": "STALE",
+            "message": f"{reason}. Showing last known funds from {as_of.astimezone(IST).strftime('%H:%M')} IST.",
+            "as_of": as_of.isoformat(),
+        }
+    logger.warning("%s", reason)
+    return {}, {"state": "UNAVAILABLE", "message": f"{reason}. Funds will appear once the broker returns them.", "as_of": None}
 
 
 def _positions(user_id, adapter) -> list[dict[str, Any]]:
@@ -330,7 +371,7 @@ def live_trades(user_id: Optional[str], db: Any = None, trade_date: Optional[str
 
 def live_portfolio_summary(user_id: Optional[str], db: Any = None) -> dict[str, Any]:
     adapter = _connected_angel_adapter(user_id, db)
-    rms = _rms(user_id, adapter)
+    rms, funds_status = _rms(user_id, adapter)
     positions = _positions(user_id, adapter)
     orders = _order_book(user_id, adapter)
     open_rows, closed_rows = _position_rows(positions, orders)
@@ -355,7 +396,7 @@ def live_portfolio_summary(user_id: Optional[str], db: Any = None) -> dict[str, 
     return {
         "total_capital": _money(net) if rms else None,
         "available_capital": _money(available) if rms else None,
-        "used_capital": _money(used),
+        "used_capital": _money(used) if rms else None,
         "reserved_funds": "0.00",
         "current_equity": _money(net) if rms else None,
         "total_charges": "0.00",
@@ -377,6 +418,9 @@ def live_portfolio_summary(user_id: Optional[str], db: Any = None) -> dict[str, 
         "latest_mark_at": datetime.now(timezone.utc).isoformat() if latest_mark else None,
         "source": "BROKER",
         "broker": BrokerType.ANGEL_ONE.value,
+        "funds_status": funds_status["state"],
+        "funds_message": funds_status["message"],
+        "funds_as_of": funds_status["as_of"],
         "funds": {
             "net": _money(net),
             "available_cash": _money(available),

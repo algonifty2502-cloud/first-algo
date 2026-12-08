@@ -12,7 +12,7 @@ type Selected = { contract: Contract; algo_locked: boolean; session_date: string
 type Position = { id: number; instrument_identifier: string; quantity: number; average_entry_price: string; stop_loss_price: string | null; target_price: string | null; opened_at: string; ltp?: string | null; unrealized_pnl?: string | null; source?: string }
 type Order = { order_id: string; instrument_identifier: string; side: string; requested_quantity: number; filled_quantity: number; average_fill_price: string | null; reference_price: string; status: string; rejection_reason?: string | null; order_type?: string; trigger_price?: string | null; charges?: string; exit_reason?: string | null; created_at: string }
 type Trade = { id: number; instrument_identifier: string; entry_quantity: number; exit_quantity: number; average_entry_price: string; average_exit_price: string | null; gross_realized_pnl: string; brokerage?: string; stt?: string; exchange_txn_charges?: string; gst?: string; stamp_duty?: string; sebi_charges?: string; transaction_costs: string; net_realized_pnl: string; exit_reason?: string | null; status: string; opened_at: string; closed_at: string | null }
-type Portfolio = { total_capital: string | null; available_capital: string | null; used_capital: string; reserved_funds?: string; current_equity?: string; total_charges?: string; open_positions: Position[]; closed_positions: number; realized_gross_pnl: string; realized_pnl: string; unrealized_pnl: string | null; daily_realized_pnl: string; daily_unrealized_pnl: string | null; daily_pnl: string; winning_trades: number; losing_trades: number; break_even_trades: number; win_rate_pct: string | null; brokerage_and_cost_estimate: string; cost_estimate_configured: boolean; latest_mark_price: string | null; latest_mark_at: string | null }
+type Portfolio = { total_capital: string | null; available_capital: string | null; used_capital: string | null; source?: string; funds_status?: 'LIVE' | 'STALE' | 'UNAVAILABLE'; funds_message?: string | null; funds_as_of?: string | null; reserved_funds?: string; current_equity?: string; total_charges?: string; open_positions: Position[]; closed_positions: number; realized_gross_pnl: string; realized_pnl: string; unrealized_pnl: string | null; daily_realized_pnl: string; daily_unrealized_pnl: string | null; daily_pnl: string; winning_trades: number; losing_trades: number; break_even_trades: number; win_rate_pct: string | null; brokerage_and_cost_estimate: string; cost_estimate_configured: boolean; latest_mark_price: string | null; latest_mark_at: string | null }
 type Risk = { capital_allocation_pct: string | null; daily_max_loss: string | null; square_off_time: string; emergency_stop: boolean; stop_loss_pct: number; profit_target_pct: number }
 type LogEntry = { id: number; category: string; severity: 'INFO' | 'WARNING' | 'ERROR'; event: string; message: string; instrument_identifier: string | null; details: Record<string, unknown> | null; created_at: string }
 type LiveProviderStatus = { connected: boolean; provider: string | null; status: 'connected' | 'disconnected'; message: string }
@@ -1339,7 +1339,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
         {page === 'overview' && <>
           <section className="metric-grid">
             <Metric label="DAILY P&L" value={money(portfolio?.daily_pnl ?? null)} detail={portfolio?.cost_estimate_configured ? 'Net of estimated costs' : 'Cost rates not configured'} positive={Number(portfolio?.daily_pnl ?? 0) >= 0} />
-            <Metric label="AVAILABLE CAPITAL" value={money(portfolio?.available_capital ?? null)} detail={portfolio?.total_capital ? `₹${Number(portfolio.used_capital).toLocaleString('en-IN')} currently used` : 'Default ₹1,00,000'} />
+            <Metric label="AVAILABLE CAPITAL" value={money(portfolio?.available_capital ?? null)} detail={liveTradingEnabled ? (portfolio?.funds_status === 'UNAVAILABLE' || !portfolio ? 'Demat funds unavailable' : `${portfolio.funds_status === 'STALE' ? 'Last known · ' : 'Demat · '}${money(portfolio.used_capital)} used`) : portfolio?.total_capital ? `₹${Number(portfolio.used_capital ?? 0).toLocaleString('en-IN')} currently used` : 'Default ₹1,00,000'} />
             {(() => {
               const activeExpObj = expiries.find((e) => e.date === selectedExpiry) || expiries[0]
               return (
@@ -1723,30 +1723,30 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">AVAILABLE MARGIN</span>
                       <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#f3f6fa', fontFamily: "'DM Mono', monospace" }}>
-                        {money(portfolio?.available_capital ?? '100000.00')}
+                        {money(liveTradingEnabled ? portfolio?.available_capital : (portfolio?.available_capital ?? '100000.00'))}
                       </strong>
-                      <small style={{ color: '#636f82', fontSize: '9.5px' }}>Free trading cash</small>
+                      <small style={{ color: '#636f82', fontSize: '9.5px' }}>{liveTradingEnabled ? 'Available cash in demat' : 'Free trading cash'}</small>
                     </div>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">USED MARGIN</span>
                       <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: Number(portfolio?.used_capital ?? 0) > 0 ? '#fbbf24' : '#f3f6fa', fontFamily: "'DM Mono', monospace" }}>
-                        {money(portfolio?.used_capital ?? '0.00')}
+                        {money(liveTradingEnabled ? portfolio?.used_capital : (portfolio?.used_capital ?? '0.00'))}
                       </strong>
-                      <small style={{ color: '#636f82', fontSize: '9.5px' }}>Blocked in open position</small>
+                      <small style={{ color: '#636f82', fontSize: '9.5px' }}>{liveTradingEnabled ? 'Utilised debits (broker)' : 'Blocked in open position'}</small>
                     </div>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">CURRENT EQUITY</span>
                       <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#93c5fd', fontFamily: "'DM Mono', monospace" }}>
-                        {money(portfolio?.current_equity ?? portfolio?.total_capital ?? '100000.00')}
+                        {money(liveTradingEnabled ? (portfolio?.current_equity ?? portfolio?.total_capital) : (portfolio?.current_equity ?? portfolio?.total_capital ?? '100000.00'))}
                       </strong>
-                      <small style={{ color: '#636f82', fontSize: '9.5px' }}>Balance + Net P&amp;L</small>
+                      <small style={{ color: '#636f82', fontSize: '9.5px' }}>{liveTradingEnabled ? 'Net funds (broker RMS)' : 'Balance + Net P&L'}</small>
                     </div>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
-                      <span className="eyebrow">STARTING CAPITAL</span>
+                      <span className="eyebrow">{liveTradingEnabled ? 'TOTAL FUNDS' : 'STARTING CAPITAL'}</span>
                       <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#f3f6fa', fontFamily: "'DM Mono', monospace" }}>
-                        {money(portfolio?.total_capital ?? '100000.00')}
+                        {money(liveTradingEnabled ? portfolio?.total_capital : (portfolio?.total_capital ?? '100000.00'))}
                       </strong>
-                      <small style={{ color: '#636f82', fontSize: '9.5px' }}>Allocated virtual fund</small>
+                      <small style={{ color: '#636f82', fontSize: '9.5px' }}>{liveTradingEnabled ? 'Connected demat account' : 'Allocated virtual fund'}</small>
                     </div>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">TOTAL CHARGES</span>
@@ -1758,19 +1758,19 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">REALIZED P&amp;L</span>
                       <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: Number(portfolio?.realized_pnl ?? 0) >= 0 ? '#34d399' : '#f87171', fontFamily: "'DM Mono', monospace" }}>
-                        {money(portfolio?.realized_pnl ?? '0.00')}
+                        {money(liveTradingEnabled ? portfolio?.realized_pnl : (portfolio?.realized_pnl ?? '0.00'))}
                       </strong>
                       <small style={{ color: '#636f82', fontSize: '9.5px' }}>Net of brokerage &amp; taxes</small>
                     </div>
                   </div>
                   <div className="margin-footer-strip">
                     <div style={{ display: 'flex', gap: '18px', flexWrap: 'wrap' }}>
-                      <span>Mode: <strong style={{ color: '#93c5fd' }}>PAPER TRADING (Virtual Funds)</strong></span>
+                      <span>Mode: {liveTradingEnabled ? <strong style={{ color: '#f87171' }}>LIVE TRADING (Demat Funds{portfolio?.funds_status === 'STALE' ? ' · last known' : ''})</strong> : <strong style={{ color: '#93c5fd' }}>PAPER TRADING (Virtual Funds)</strong>}</span>
                       <span>Execution Route: <strong style={{ color: '#f3f6fa' }}>{(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</strong></span>
-                      <span>Margin Utilization: <strong style={{ color: '#f3f6fa' }}>{portfolio?.total_capital && Number(portfolio.total_capital) > 0 ? `${((Number(portfolio.used_capital) / Number(portfolio.total_capital)) * 100).toFixed(1)}%` : '0.0%'}</strong></span>
+                      <span>Margin Utilization: <strong style={{ color: '#f3f6fa' }}>{portfolio?.total_capital && Number(portfolio.total_capital) > 0 ? `${((Number(portfolio.used_capital ?? 0) / Number(portfolio.total_capital)) * 100).toFixed(1)}%` : liveTradingEnabled ? '—' : '0.0%'}</strong></span>
                       <span>Win Rate: <strong style={{ color: '#f3f6fa' }}>{portfolio?.win_rate_pct ? `${portfolio.win_rate_pct}%` : '—'}</strong></span>
                     </div>
-                    <button
+                    {liveTradingEnabled ? (portfolio?.funds_message ? <small style={{ color: '#fbbf24', fontSize: '10px' }}>{portfolio.funds_message}</small> : null) : (<button
                       type="button"
                       className="secondary-button"
                       style={{ padding: '5px 11px', fontSize: '10px', marginTop: 0 }}
@@ -1795,7 +1795,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                       }}
                     >
                       Reset Capital (₹1,00,000)
-                    </button>
+                    </button>)}
                   </div>
                 </div>
               )}
