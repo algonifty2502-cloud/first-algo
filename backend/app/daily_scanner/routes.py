@@ -23,8 +23,8 @@ from app.daily_scanner.schemas import (
     CandleDailyInput,
     LiveTickProcessInput,
 )
-from app.daily_scanner.universe import UniverseDiscoveryEngine
-from app.daily_scanner.scanner_service import DailyScannerService
+from app.daily_scanner.universe import UniverseDiscoveryEngine, UniverseSyncError
+from app.daily_scanner.scanner_service import DailyScannerService, DailyScanUnavailable
 
 router = APIRouter(prefix="/api/v1/daily-scanner", tags=["daily_scanner"])
 
@@ -32,18 +32,26 @@ router = APIRouter(prefix="/api/v1/daily-scanner", tags=["daily_scanner"])
 scanner_service = DailyScannerService()
 
 
+def scanner_db(db: Session = Depends(get_db)) -> Session:
+    """DB session for scanner routes; removes legacy demo data once per user."""
+    scanner_service.purge_legacy_demo_data(db)
+    return db
+
+
 @router.post("/sync-universe")
 def sync_stock_universe(
-    force_download: bool = Query(default=False),
-    db: Session = Depends(get_db),
+    force_download: bool = Query(default=True),
+    db: Session = Depends(scanner_db),
 ) -> Dict[str, Any]:
     """
     Synchronizes eligible NSE Equity and F&O underlying stocks
-    using Angel One SmartAPI scrip master.
+    using the official Angel One SmartAPI instrument master.
     """
     engine = UniverseDiscoveryEngine()
-    result = engine.sync_universe(db, force_download=force_download)
-    return result
+    try:
+        return engine.sync_universe(db, force_download=force_download)
+    except UniverseSyncError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
 
 @router.get("/instruments", response_model=List[InstrumentResponse])
@@ -52,7 +60,7 @@ def list_instruments(
     search: Optional[str] = Query(default=None, max_length=50),
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
-    db: Session = Depends(get_db),
+    db: Session = Depends(scanner_db),
 ) -> List[DailyScannerInstrument]:
     """Lists eligible scanned stock universe instruments."""
     query = db.query(DailyScannerInstrument).filter(DailyScannerInstrument.is_active == True)
@@ -79,19 +87,25 @@ def list_instruments(
 def trigger_daily_scan(
     target_date: Optional[date] = Query(default=None),
     limit: Optional[int] = Query(default=None, ge=1, le=2000),
-    db: Session = Depends(get_db),
+    db: Session = Depends(scanner_db),
 ) -> Dict[str, Any]:
     """
-    Triggers automated daily chart pattern scan across the universe.
+    Starts the daily chart pattern scan across the universe using real
+    Angel One daily candles. Runs in the background; poll /scan-status.
     SIGNAL GENERATION ONLY - ZERO ORDERS PLACED.
     """
-    result = scanner_service.run_daily_scan(db, target_date=target_date, symbols_limit=limit)
-    return result
+    try:
+        return scanner_service.start_daily_scan(db, target_date=target_date, symbols_limit=limit)
+    except DailyScanUnavailable as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except UniverseSyncError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
 
 @router.get("/scan-status", response_model=Optional[ScanJobStatusResponse])
-def get_scan_status(db: Session = Depends(get_db)) -> Optional[DailyScannerScanJob]:
+def get_scan_status(db: Session = Depends(scanner_db)) -> Optional[DailyScannerScanJob]:
     """Returns the latest daily scanning job status and statistics."""
+    scanner_service.reconcile_stale_jobs(db)
     job = (
         db.query(DailyScannerScanJob)
         .order_by(desc(DailyScannerScanJob.started_at))
@@ -107,7 +121,7 @@ def list_signals(
     search: Optional[str] = Query(default=None),
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
-    db: Session = Depends(get_db),
+    db: Session = Depends(scanner_db),
 ) -> List[DailyScannerSignal]:
     """Lists generated daily chart pattern BUY signals."""
     query = db.query(DailyScannerSignal)
@@ -128,7 +142,7 @@ def list_signals(
 
 
 @router.get("/signals/{signal_id}", response_model=DailyScannerSignalResponse)
-def get_signal_details(signal_id: str, db: Session = Depends(get_db)) -> DailyScannerSignal:
+def get_signal_details(signal_id: str, db: Session = Depends(scanner_db)) -> DailyScannerSignal:
     """Retrieves specific signal details."""
     sig = db.query(DailyScannerSignal).filter(DailyScannerSignal.signal_id == signal_id).first()
     if not sig:
@@ -137,7 +151,7 @@ def get_signal_details(signal_id: str, db: Session = Depends(get_db)) -> DailySc
 
 
 @router.get("/summary", response_model=DailyScannerSummaryResponse)
-def get_scanner_summary(db: Session = Depends(get_db)) -> Dict[str, Any]:
+def get_scanner_summary(db: Session = Depends(scanner_db)) -> Dict[str, Any]:
     """Returns aggregated Daily Scanner metrics for UI cards and status headers."""
     return scanner_service.get_summary(db)
 
@@ -145,7 +159,7 @@ def get_scanner_summary(db: Session = Depends(get_db)) -> Dict[str, Any]:
 @router.post("/candles/import")
 def import_daily_candle(
     candle_in: CandleDailyInput,
-    db: Session = Depends(get_db),
+    db: Session = Depends(scanner_db),
 ) -> Dict[str, Any]:
     """Imports or updates a completed 1-Day candle for a stock."""
     inst = (
@@ -179,7 +193,7 @@ def import_daily_candle(
 @router.post("/process-tick")
 def process_live_tick(
     tick_in: LiveTickProcessInput,
-    db: Session = Depends(get_db),
+    db: Session = Depends(scanner_db),
 ) -> Dict[str, Any]:
     """
     Intrabar tick processing endpoint for monitoring Day 2 high breaches,
