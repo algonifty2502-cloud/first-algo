@@ -228,9 +228,15 @@ def _user_lock(user_id: Optional[str]) -> threading.Lock:
         return lock
 
 
-def stop_user_algo(db: Session, user_id: Optional[str]) -> None:
+def stop_user_algo(db: Session, user_id: Optional[str], reason: str = "PAUSED") -> None:
     """Disable CE, PE and legacy strategy engines for the user (no new entries)."""
+    from app.strategy.algo_state import set_algo_running
     from app.strategy.three_candle_service import persist_strategy_setup
+
+    try:
+        set_algo_running(user_id, False, db, reason=reason)
+    except Exception as exc:
+        logger.error("Could not persist algo OFF state (%s) for %s: %s", reason, user_id, exc)
     from app.strategy.user_strategy_registry import get_user_dual_strategy_engines, get_user_strategy_engine
 
     engines = [get_user_strategy_engine(user_id, db)]
@@ -402,11 +408,11 @@ def square_off_all_and_stop_algo(db: Session, user_id: Optional[str], reason: st
 
     with _user_lock(user_id):
         # 1. Stop algo before touching positions -> no new entries can sneak in.
-        stop_user_algo(db, user_id)
+        stop_user_algo(db, user_id, reason)
         held = _acquire_exec_locks(user_id)
         try:
             # Re-assert after locks: a tick may have flipped state while we waited.
-            stop_user_algo(db, user_id)
+            stop_user_algo(db, user_id, reason)
             if is_paper:
                 report.cancelled_orders = _cancel_pending_paper_orders(db)
                 _square_off_paper_positions(db, user_id, reason, report)

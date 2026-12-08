@@ -47,6 +47,7 @@ async def lifespan(_: FastAPI):
         from app.db import Base
         import app.broker.models  # register broker config models
         import app.daily_scanner.models  # register scanner models
+        import app.strategy.algo_state  # register persisted algo run-state model
         Base.metadata.create_all(bind=engine)
         if engine.dialect.name == "postgresql":
             with engine.begin() as conn:
@@ -87,6 +88,22 @@ async def lifespan(_: FastAPI):
             start_angel_one_feed_from_broker()
         except Exception as exc:
             logger.warning("Could not auto-start Angel One feed on startup: %s", exc)
+        try:
+            # Algos that were running before the restart keep running (paused ones stay paused).
+            import threading
+
+            def _resume_algos() -> None:
+                try:
+                    from app.strategy.algo_state import resume_all_running_algos
+                    resumed = resume_all_running_algos()
+                    if resumed:
+                        logger.info("Resumed running algo for %d user(s) after restart", len(resumed))
+                except Exception as resume_exc:
+                    logger.warning("Could not resume running algos: %s", resume_exc)
+
+            threading.Thread(target=_resume_algos, name="algo-resume", daemon=True).start()
+        except Exception as exc:
+            logger.warning("Could not schedule algo resume on startup: %s", exc)
     except Exception:
         logger.exception("Database is unavailable during startup")
     yield

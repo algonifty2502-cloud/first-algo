@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app import db as app_db
 from app.options.models import OptionContractRecord
 from app.strategy.models import StrategySetupRecord
+from app.strategy import algo_state as _algo_state  # noqa: F401  (registers algo_run_state table)
 from app.strategy.three_candle_engine import (
     ThreeCandleSetup,
     ThreeCandleState,
@@ -195,9 +196,11 @@ def get_user_strategy_engine(
             engine = recover_active_strategy_engine(session, instrument_id="NIFTY")
 
     engine.setup.user_id = user_id
-    # The algo is never running when an engine is (re)loaded after login or restart:
-    # it starts only from an explicit "Start Algo" (POST /automation/start).
-    engine.setup.data_feed_valid = False
+    # Running/paused comes only from the persisted switch (Start Algo / Pause / Emergency /
+    # square-off). Sign-in, sign-out or reload never start a paused algo.
+    from app.strategy.algo_state import is_algo_running
+
+    engine.setup.data_feed_valid = is_algo_running(user_id, db)
     with _REGISTRY_LOCK:
         if user_id not in _user_strategy_engines:
             _user_strategy_engines[user_id] = engine
@@ -231,6 +234,9 @@ def get_user_dual_strategy_engines(
             for pos in open_positions
         }
 
+        from app.strategy.algo_state import is_algo_running
+
+        algo_running = is_algo_running(user_id, session)
         engines: dict[str, ThreeCandleStrategyEngine] = {}
         for side in ("CE", "PE"):
             open_pos = open_by_side.get(side)
@@ -252,9 +258,9 @@ def get_user_dual_strategy_engines(
                         eng.setup.stop_loss_level = open_pos.stop_loss_price
                     if eng.setup.target_level is None:
                         eng.setup.target_level = open_pos.target_price
-            # Algo stays OFF until the user clicks "Start Algo" (open positions are still
-            # monitored for SL / target / square-off via has_active_position).
-            eng.setup.data_feed_valid = False
+            # Follow the persisted Start/Pause switch (open positions are still monitored
+            # for SL / target / square-off via has_active_position).
+            eng.setup.data_feed_valid = algo_running
             engines[side] = eng
         return engines
 
@@ -451,8 +457,17 @@ def get_active_dual_engine_contexts() -> list[tuple[str, dict[str, ThreeCandleSt
         return contexts
 
 
-def clear_user_strategy_engine(user_id: str) -> None:
-    """Clear in-memory strategy state for user on logout."""
+def clear_user_strategy_engine(user_id: str, force: bool = False) -> None:
+    """
+    Clear in-memory strategy state for a user on sign-out.
+    A RUNNING algo is kept alive (it must keep trading after sign-out) unless `force` is set.
+    """
+    if not force:
+        from app.strategy.algo_state import is_algo_running
+
+        if is_algo_running(user_id):
+            logger.info("Sign-out for user %s: algo is running, keeping strategy engines active", user_id)
+            return
     with _REGISTRY_LOCK:
         _user_strategy_engines.pop(user_id, None)
         _user_side_engines.pop(user_id, None)

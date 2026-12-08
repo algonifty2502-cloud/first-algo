@@ -374,9 +374,18 @@ def automation_status(db: Session = Depends(get_db)) -> dict:
         is_live_mode = broker_reg.is_live_trading_enabled()
         execution_label = "LIVE TRADING" if is_live_mode else "PAPER TRADING"
 
-        is_algo_active = bool(engine.setup.data_feed_valid) or any(
-            getattr(d.setup, "data_feed_valid", False) for d in dual.values()
-        )
+        # Single source of truth: the persisted Start/Pause switch.
+        from app.strategy.algo_state import is_algo_running, resume_user_algo, sync_engines_with_run_state
+
+        is_algo_active = is_algo_running(user_id, db) if user_id else bool(engine.setup.data_feed_valid)
+        if user_id:
+            if is_algo_active and not get_user_dual_bindings(user_id):
+                # Running algo lost its in-memory contract bindings (server restart): re-attach.
+                try:
+                    resume_user_algo(user_id, db)
+                except Exception as resume_exc:
+                    logger.warning("Algo resume failed for %s: %s", user_id, resume_exc)
+            sync_engines_with_run_state(user_id, db)
         if live_connected:
             reason = f"Angel One live feed connected ({execution_label}). Dual CE & PE strategy monitoring ready."
             start_enabled = True
@@ -389,6 +398,10 @@ def automation_status(db: Session = Depends(get_db)) -> dict:
             reason = "Connect Angel One broker to stream live ticks and execute strategy."
             start_enabled = False
             automation_state = "stopped"
+        if is_algo_active and automation_state != "active":
+            # Algo switch is ON (e.g. broker/feed reconnecting): show it as running so it can be paused.
+            automation_state = "active"
+            reason = f"Algo is running. {reason}"
 
         return {
             "automation": automation_state,
@@ -514,6 +527,18 @@ def start_automation(
         persist_strategy_setup(db, engine.setup)
         for side_engine in dual.values():
             persist_strategy_setup(db, side_engine.setup)
+        from app.strategy.algo_state import set_algo_running
+
+        set_algo_running(
+            user_id,
+            True,
+            db,
+            ce_strike=bindings.get("CE", {}).get("strike"),
+            pe_strike=bindings.get("PE", {}).get("strike"),
+            expiry=(body.expiry if body and body.expiry else bindings.get("CE", {}).get("expiry_date")),
+            ce_lots=body.ce_lots if body else None,
+            pe_lots=body.pe_lots if body else None,
+        )
 
     ce_sym = bindings.get("CE", {}).get("symbol", "NIFTY CE")
     pe_sym = bindings.get("PE", {}).get("symbol", "NIFTY PE")
@@ -537,4 +562,7 @@ def stop_automation(db: Session = Depends(get_db)) -> dict:
         persist_strategy_setup(db, engine.setup)
         for side_engine in dual.values():
             persist_strategy_setup(db, side_engine.setup)
+        from app.strategy.algo_state import set_algo_running
+
+        set_algo_running(user_id, False, db, reason="PAUSED")
     return {"success": True, "message": "Automation stopped for NIFTY CE & NIFTY PE."}

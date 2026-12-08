@@ -244,8 +244,20 @@ def test_watchdog_stops_algo_still_running_while_emergency_stop_active(monkeypat
         engine.dispose()
 
 
-def test_algo_never_auto_starts_after_sign_out_and_sign_in(monkeypatch):
-    """Algo must start only from an explicit Start Algo click: never after login or engine reload."""
+def _relogin(client, client_id: str) -> dict:
+    login = client.post("/api/v1/auth/login", json={"client_id": client_id, "password": "Strong-Password-123!"})
+    assert login.status_code == 200
+    return {"X-CSRF-Token": client.cookies.get("nifty_csrf", "")}
+
+
+def _simulate_server_restart(uid: str) -> None:
+    """Drop every in-memory engine, as a backend restart would."""
+    clear_user_strategy_engine(uid, force=True)
+
+
+def test_paused_algo_stays_paused_after_sign_out_sign_in_and_restart(monkeypatch):
+    from app.strategy.algo_state import set_algo_running
+
     app, factory, engine = create_test_app(monkeypatch)
     client = TestClient(app, base_url="http://testserver")
     user, csrf = setup_user(client, "Manual Start", "SQOFF6", "sq6@example.com")
@@ -254,30 +266,101 @@ def test_algo_never_auto_starts_after_sign_out_and_sign_in(monkeypatch):
         with factory() as session:
             session.info["user_id"] = uid
             _start_algo(uid, session)
-            # Persist the running setups as a live session would
+            set_algo_running(uid, True, session)
+            # Persist running setups exactly like a live session (stale data_feed_valid=True rows)
             from app.strategy.three_candle_service import persist_strategy_setup
             persist_strategy_setup(session, get_user_strategy_engine(uid, session).setup)
             for eng in get_user_dual_strategy_engines(uid, session).values():
                 persist_strategy_setup(session, eng.setup)
 
+        # User pauses the algo
+        assert client.post("/api/v1/strategy/automation/stop", headers=csrf).status_code == 200
+        assert client.get("/api/v1/strategy/automation/status").json()["automation"] != "active"
+
         assert client.post("/api/v1/auth/logout", headers=csrf).status_code == 200
-        login = client.post("/api/v1/auth/login", json={"client_id": "SQOFF6", "password": "Strong-Password-123!"})
-        assert login.status_code == 200
-
-        status = client.get("/api/v1/strategy/automation/status").json()
-        assert status["automation"] != "active"
+        csrf = _relogin(client, "SQOFF6")
+        assert client.get("/api/v1/strategy/automation/status").json()["automation"] != "active"
         with factory() as session:
             session.info["user_id"] = uid
             assert not _algo_running(uid, session)
 
-        # Strategy reset must not start it either
-        csrf2 = {"X-CSRF-Token": client.cookies.get("nifty_csrf", "")}
-        assert client.post("/api/v1/strategy/three-candle/reset", headers=csrf2).status_code == 200
+        # Server restart does not start it either
+        _simulate_server_restart(uid)
+        assert client.get("/api/v1/strategy/automation/status").json()["automation"] != "active"
         with factory() as session:
             session.info["user_id"] = uid
             assert not _algo_running(uid, session)
+
+        # Strategy reset must not start it
+        assert client.post("/api/v1/strategy/three-candle/reset", headers=csrf).status_code == 200
+        assert client.get("/api/v1/strategy/automation/status").json()["automation"] != "active"
     finally:
-        clear_user_strategy_engine(uid)
+        clear_user_strategy_engine(uid, force=True)
+        clear_user_broker_registry(uid)
+        square_off.clear_user_risk_state(uid)
+        engine.dispose()
+
+
+def test_running_algo_keeps_running_through_sign_out_sign_in_and_restart(monkeypatch):
+    from app.strategy.algo_state import is_algo_running, set_algo_running
+
+    app, factory, engine = create_test_app(monkeypatch)
+    client = TestClient(app, base_url="http://testserver")
+    user, csrf = setup_user(client, "Keep Running", "SQOFF7", "sq7@example.com")
+    uid = user["id"]
+    try:
+        with factory() as session:
+            session.info["user_id"] = uid
+            _start_algo(uid, session)
+            set_algo_running(uid, True, session, ce_strike=25950, pe_strike=25600, ce_lots=1, pe_lots=1)
+
+        # Sign out: engines stay in memory and keep receiving ticks
+        assert client.post("/api/v1/auth/logout", headers=csrf).status_code == 200
+        from app.strategy import user_strategy_registry as reg
+        assert uid in reg._user_strategy_engines
+        assert reg._user_strategy_engines[uid].setup.data_feed_valid is True
+        assert uid in [u for u, _, _ in reg.get_active_dual_engine_contexts()]
+
+        # Sign in again: still running
+        csrf = _relogin(client, "SQOFF7")
+        assert client.get("/api/v1/strategy/automation/status").json()["automation"] == "active"
+
+        # Backend restart: running state restored from DB
+        _simulate_server_restart(uid)
+        assert client.get("/api/v1/strategy/automation/status").json()["automation"] == "active"
+        with factory() as session:
+            session.info["user_id"] = uid
+            assert _algo_running(uid, session)
+
+        # Pause -> stays paused
+        assert client.post("/api/v1/strategy/automation/stop", headers=csrf).status_code == 200
+        assert is_algo_running(uid) is False
+        assert client.get("/api/v1/strategy/automation/status").json()["automation"] != "active"
+    finally:
+        clear_user_strategy_engine(uid, force=True)
+        clear_user_broker_registry(uid)
+        square_off.clear_user_risk_state(uid)
+        engine.dispose()
+
+
+def test_emergency_stop_turns_persisted_algo_switch_off(monkeypatch):
+    from app.strategy.algo_state import is_algo_running, set_algo_running
+
+    app, factory, engine = create_test_app(monkeypatch)
+    client = TestClient(app, base_url="http://testserver")
+    user, csrf = setup_user(client, "Switch Off", "SQOFF8", "sq8@example.com")
+    uid = user["id"]
+    try:
+        with factory() as session:
+            session.info["user_id"] = uid
+            _start_algo(uid, session)
+            set_algo_running(uid, True, session)
+        assert client.put("/api/v1/risk/emergency-stop", json={"active": True}, headers=csrf).status_code == 200
+        assert is_algo_running(uid) is False
+        _simulate_server_restart(uid)
+        assert client.get("/api/v1/strategy/automation/status").json()["automation"] != "active"
+    finally:
+        clear_user_strategy_engine(uid, force=True)
         clear_user_broker_registry(uid)
         square_off.clear_user_risk_state(uid)
         engine.dispose()
