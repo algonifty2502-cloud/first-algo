@@ -80,6 +80,7 @@ class BrokerPosition(BaseModel):
 
 class BrokerOrderRequest(BaseModel):
     trading_symbol: str
+    symbol_token: Optional[str] = None  # exchange instrument token (required by Angel One placeOrder)
     exchange: str = "NFO"
     side: OrderSide
     order_type: OrderType = OrderType.MARKET

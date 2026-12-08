@@ -324,18 +324,11 @@ def _square_off_paper_positions(db: Session, user_id: Optional[str], reason: str
 
 
 def _square_off_live_positions(db: Session, user_id: Optional[str], reason: str, report: SquareOffReport) -> None:
-    """LIVE mode: SELL every algo-held option position through the user's routed broker."""
-    from app.broker.base import BrokerOrderRequest, OrderProduct, OrderSide, OrderType
-    from app.broker.registry import get_user_broker_registry
-    from app.strategy.three_candle_service import persist_strategy_setup
-    from app.strategy.user_strategy_registry import (
-        get_user_dual_bindings,
-        get_user_dual_strategy_engines,
-        get_user_strategy_engine,
-    )
+    """LIVE mode: SELL every algo-held option position (demat quantity) through the user's routed broker."""
+    from app.execution.paper_bridge import submit_live_exit
+    from app.strategy.three_candle_engine import ThreeCandleState
+    from app.strategy.user_strategy_registry import get_user_dual_strategy_engines, get_user_strategy_engine
 
-    broker_reg = get_user_broker_registry(user_id)
-    bindings = get_user_dual_bindings(user_id) if user_id else {}
     engines: list[tuple[Optional[str], Any]] = []
     if user_id:
         engines.extend(get_user_dual_strategy_engines(user_id, db).items())
@@ -348,37 +341,32 @@ def _square_off_live_positions(db: Session, user_id: Optional[str], reason: str,
             continue
         symbol = s.selected_contract_id
         seen.add(symbol)
-        meta = bindings.get(side or "", {})
-        qty = max(1, int(meta.get("lots", 1))) * int(meta.get("lot_size", 65))
-        price, source = resolve_strict_live_exit_price(symbol, user_id, db)
+        if s.state == ThreeCandleState.EXIT_ORDER_PENDING:
+            # The strategy's own SELL is already working at the broker; do not double-sell.
+            report.failed.append(FailedPosition(instrument_identifier=symbol, quantity=s.entry_quantity or 0,
+                                                error="Exit order already pending at broker"))
+            continue
         try:
-            resp = broker_reg.route_strategy_order(
-                BrokerOrderRequest(
-                    trading_symbol=symbol,
-                    exchange="NFO",
-                    side=OrderSide.SELL,
-                    quantity=qty,
-                    price=price,
-                    order_type=OrderType.MARKET,
-                    product_type=OrderProduct.MIS,
-                )
-            )
-            fill = resp.average_fill_price or price
-            eng.record_exit_order_submitted(resp.order_id)
-            eng.record_exit_fill(fill or Decimal("0"))
-            persist_strategy_setup(db, s)
+            result = submit_live_exit(db, eng, reason, side=side, wait=True)
+        except Exception as exc:
+            logger.exception("LIVE square-off failed for %s: %s", symbol, exc)
+            report.failed.append(FailedPosition(instrument_identifier=symbol, quantity=s.entry_quantity or 0, error=str(exc)))
+            continue
+        qty = int(result.get("quantity") or 0)
+        if result.get("status") in ("FILLED", "FLAT"):
+            px = result.get("price")
             report.closed.append(
                 ClosedPosition(
                     instrument_identifier=symbol,
                     quantity=qty,
-                    exit_price=str(Decimal(fill).quantize(Decimal("0.01"))) if fill else "MARKET",
-                    price_source="BROKER_FILL" if resp.average_fill_price else source,
-                    order_id=resp.order_id,
+                    exit_price=str(Decimal(str(px)).quantize(Decimal("0.01"))) if px else "MARKET",
+                    price_source="BROKER_FILL" if result.get("status") == "FILLED" else "DEMAT_ALREADY_FLAT",
+                    order_id=result.get("order_id"),
                 )
             )
-        except Exception as exc:
-            logger.exception("LIVE square-off failed for %s: %s", symbol, exc)
-            report.failed.append(FailedPosition(instrument_identifier=symbol, quantity=qty, error=str(exc)))
+        else:
+            report.failed.append(FailedPosition(instrument_identifier=symbol, quantity=qty,
+                                                error=str(result.get("error") or result.get("status"))))
 
 
 def _build_message(report: SquareOffReport) -> str:

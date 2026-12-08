@@ -238,11 +238,37 @@ def get_user_dual_strategy_engines(
 
         algo_running = is_algo_running(user_id, session)
         engines: dict[str, ThreeCandleStrategyEngine] = {}
+        # LIVE positions have no paper record: recover the strike setup that still holds
+        # (or is exiting) a position so SL / target keep protecting the demat after a restart.
+        live_open_by_side: dict[str, str] = {}
+        for rec in session.scalars(
+            select(StrategySetupRecord)
+            .where(
+                StrategySetupRecord.state.in_([
+                    ThreeCandleState.POSITION_OPEN.value,
+                    ThreeCandleState.STOP_LOSS_TRIGGERED.value,
+                    ThreeCandleState.TARGET_TRIGGERED.value,
+                    ThreeCandleState.EXIT_ORDER_PENDING.value,
+                    ThreeCandleState.ORDER_PENDING.value,
+                ]),
+                StrategySetupRecord.selected_contract_id.is_not(None),
+            )
+            .order_by(StrategySetupRecord.created_at.desc())
+        ):
+            rec_side = "PE" if str(rec.selected_contract_id).upper().endswith("PE") else "CE"
+            if rec.instrument_id and not str(rec.instrument_id).startswith("NIFTY_") and rec.instrument_id != "NIFTY":
+                live_open_by_side.setdefault(rec_side, rec.instrument_id)
+
         for side in ("CE", "PE"):
             open_pos = open_by_side.get(side)
-            inst_id = open_pos.instrument_identifier if open_pos else f"NIFTY_{side}"
+            inst_id = open_pos.instrument_identifier if open_pos else live_open_by_side.get(side, f"NIFTY_{side}")
             eng = recover_active_strategy_engine(session, instrument_id=inst_id)
             eng.setup.user_id = user_id
+            if eng.setup.state in (ThreeCandleState.ORDER_PENDING, ThreeCandleState.EXIT_ORDER_PENDING):
+                # Restarted while a broker confirmation was in flight: keep monitoring it as open.
+                # The live exit re-reads the demat quantity, so an unfilled order is closed as FLAT.
+                eng.setup.state = ThreeCandleState.POSITION_OPEN
+                eng.setup.has_active_position = True
             if open_pos is not None:
                 eng.setup.selected_contract_id = open_pos.instrument_identifier
                 eng.setup.has_active_position = True

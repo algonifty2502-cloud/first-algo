@@ -264,11 +264,11 @@ def handle_strategy_signals(
             if is_paper:
                 _execute_paper_exit(session, engine, tick, exit_reason=exit_reason_label)
             else:
-                _execute_live_exit(session, engine, tick, exit_reason=exit_reason_label)
+                _execute_live_exit(session, engine, tick, exit_reason=exit_reason_label, side=side)
 
         # 3. Check Risk Guardrails (Emergency Stop, 15:15 IST Square-off, Daily Max Loss) while position is open
         elif setup.has_active_position:
-            _check_risk_guardrails_and_square_off(session, engine, is_paper, tick=tick)
+            _check_risk_guardrails_and_square_off(session, engine, is_paper, tick=tick, side=side)
 
     try:
         if db is not None:
@@ -291,6 +291,7 @@ def _check_risk_guardrails_and_square_off(
     engine: ThreeCandleStrategyEngine,
     is_paper: bool = True,
     tick: Optional[LiveTick] = None,
+    side: Optional[str] = None,
 ) -> None:
     """Checks risk rules and executes immediate exit if limits or intraday square-off time is reached."""
     if not engine.setup.has_active_position:
@@ -321,7 +322,7 @@ def _check_risk_guardrails_and_square_off(
         if is_paper:
             _execute_paper_exit(db, engine, tick, exit_reason="DAILY_MAX_LOSS")
         else:
-            _execute_live_exit(db, engine, tick, exit_reason="DAILY_MAX_LOSS")
+            _execute_live_exit(db, engine, tick, exit_reason="DAILY_MAX_LOSS", side=side)
         return
 
 
@@ -630,6 +631,110 @@ def _execute_paper_exit(
     )
 
 
+# ---------------------------------------------------------------------------
+# LIVE execution (real Angel One orders -> demat)
+#
+# Rules:
+#  * Entry BUY / exit SELL are real MARKET orders on the bound CE/PE strike (NFO, INTRADAY).
+#  * An order is only treated as filled after the broker's order book says so; the fill
+#    is confirmed on a background thread so ticks for the other side are never stalled.
+#  * An exit always sells the quantity actually held in the demat (getPosition netqty),
+#    capped at the algo's own entry quantity, so it can never create a short position.
+#  * A rejected / unfilled exit keeps the position monitored and is retried.
+# ---------------------------------------------------------------------------
+
+_LIVE_CONFIRM_TIMEOUT_SECONDS = 8.0
+_LIVE_EXIT_RETRY_SECONDS = 2.0
+_LIVE_EXIT_LAST_ATTEMPT: dict[int, float] = {}
+
+
+def _side_of(symbol: Optional[str], side: Optional[str] = None) -> str:
+    if side:
+        return side.upper()
+    return "PE" if (symbol or "").strip().upper().endswith("PE") else "CE"
+
+
+def _live_binding(user_id: Optional[str], symbol: Optional[str], side: Optional[str]) -> dict[str, Any]:
+    """Bound strike metadata (token, lots, lot_size) for this side if it matches `symbol`."""
+    if not user_id:
+        return {}
+    try:
+        from app.strategy.user_strategy_registry import get_user_dual_bindings
+
+        meta = dict(get_user_dual_bindings(user_id).get(_side_of(symbol, side), {}) or {})
+    except Exception:
+        return {}
+    if symbol and meta.get("symbol") and str(meta["symbol"]) != str(symbol):
+        return {"lots": meta.get("lots"), "lot_size": meta.get("lot_size")}
+    return meta
+
+
+def _symbol_token(symbol: str, binding: dict[str, Any]) -> Optional[str]:
+    tok = binding.get("token")
+    if tok and str(tok) not in ("SIM_OPT", "None"):
+        return str(tok)
+    try:
+        from app.options.live_market_service import live_option_service
+
+        inst = live_option_service.get_instrument_by_symbol(symbol)
+        if inst and inst.get("token"):
+            return str(inst["token"])
+    except Exception:
+        pass
+    return None
+
+
+def _routed_adapter(broker_reg: Any) -> Any:
+    try:
+        return broker_reg.get_adapter(broker_reg.selected_broker)
+    except Exception:
+        return None
+
+
+def _final_order_state(adapter: Any, order_id: str) -> Any:
+    """Wait for the broker to finalise the order; cancel it if it is still open after the timeout."""
+    from app.broker.base import OrderStatus
+
+    if adapter is None or not hasattr(adapter, "wait_for_order_final"):
+        return None
+    final = adapter.wait_for_order_final(order_id, timeout_seconds=_LIVE_CONFIRM_TIMEOUT_SECONDS)
+    if final is not None and final.order_status in (OrderStatus.SUBMITTED, OrderStatus.PENDING, OrderStatus.PARTIALLY_FILLED):
+        logger.warning("Live order %s still open after %ss; cancelling remainder.", order_id, _LIVE_CONFIRM_TIMEOUT_SECONDS)
+        if hasattr(adapter, "cancel_live_order"):
+            adapter.cancel_live_order(order_id)
+        final = adapter.wait_for_order_final(order_id, timeout_seconds=3.0) or final
+    return final
+
+
+def _broker_net_qty(adapter: Any, symbol: str) -> Optional[int]:
+    if adapter is None or not hasattr(adapter, "fetch_net_quantity"):
+        return None
+    try:
+        return adapter.fetch_net_quantity(symbol, "NFO")
+    except Exception as exc:
+        logger.warning("Could not read demat net quantity for %s: %s", symbol, exc)
+        return None
+
+
+def _run_with_side_lock(user_id: Optional[str], side: Optional[str], fn) -> None:
+    lock = _get_exec_lock(user_id, side)
+    got = lock.acquire(timeout=15.0)
+    try:
+        with SessionLocal() as session:
+            if user_id:
+                session.info["user_id"] = user_id
+            fn(session)
+    except Exception:
+        logger.exception("Live order confirmation failed")
+    finally:
+        if got:
+            lock.release()
+
+
+def _start_background(name: str, target) -> None:
+    threading.Thread(target=target, name=name, daemon=True).start()
+
+
 def _execute_live_entry(
     db: SessionLocal,
     engine: ThreeCandleStrategyEngine,
@@ -637,8 +742,12 @@ def _execute_live_entry(
     side: Optional[str] = None,
     lots: int = 1,
 ) -> None:
-    """Submits a real BUY order to the connected broker via MultiBrokerRegistry in fractions of a second."""
+    """Places a real MARKET BUY for the bound strike and confirms the fill from the broker order book."""
+    from app.broker.base import BrokerOrderRequest, OrderProduct, OrderSide, OrderStatus, OrderType
+    from app.broker.registry import get_user_broker_registry
+
     setup = engine.setup
+    uid = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
     selected = get_selected_contract(db)
     target_symbol = setup.selected_contract_id or (selected[2].instrument_identifier if selected else None)
     if target_symbol is None:
@@ -646,81 +755,243 @@ def _execute_live_entry(
         logger.warning(setup.status_message)
         return
 
+    option_side = _side_of(target_symbol, side)
+    binding = _live_binding(uid, target_symbol, option_side)
     lot_meta = selected[3] if (selected and selected[2].instrument_identifier == target_symbol) else None
-    lot_size = lot_meta.lot_size if lot_meta else 65
+    lot_size = int(binding.get("lot_size") or (lot_meta.lot_size if lot_meta else 65))
     quantity = max(1, int(lots)) * lot_size
 
-    uid = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
-    fill_price, is_live_broker = resolve_live_option_price(
-        target_symbol,
-        user_id=uid,
-        setup_premium=setup.option_live_premium,
-        tick=tick,
-        is_exit=False,
-        db=db,
+    ref_price, is_live_broker = resolve_live_option_price(
+        target_symbol, user_id=uid, setup_premium=setup.option_live_premium, tick=tick, is_exit=False, db=db,
     )
-    if fill_price is None or fill_price <= 0:
-        if is_live_broker:
-            setup.status_message = f"Live entry blocked: Live rate unavailable for {target_symbol}"
-            logger.warning(setup.status_message)
-            persist_strategy_setup(db, setup)
-            return
-        fill_price = Decimal("125.0000")
+    if ref_price is None or ref_price <= 0:
+        setup.status_message = f"Live entry blocked: Live rate unavailable for {target_symbol}"
+        setup.invalidation_reason = setup.status_message
+        setup.state = ThreeCandleState.INVALIDATED
+        logger.warning(setup.status_message)
+        persist_strategy_setup(db, setup)
+        return
 
-    slippage = (fill_price * Decimal("0.002")).quantize(Decimal("0.05"), rounding=ROUND_HALF_UP)
-    simulated_fill_price = (fill_price + slippage).quantize(Decimal("0.0001"))
-
-    from app.broker.base import BrokerOrderRequest, OrderSide, OrderType, OrderProduct
-    from app.broker.registry import get_user_broker_registry
     req = BrokerOrderRequest(
         trading_symbol=target_symbol,
+        symbol_token=_symbol_token(target_symbol, binding),
         exchange="NFO",
         side=OrderSide.BUY,
         quantity=quantity,
-        price=simulated_fill_price,
+        price=ref_price,
         order_type=OrderType.MARKET,
         product_type=OrderProduct.MIS,
+        client_order_id=f"ALGO{option_side}{setup.setup_id[:8]}",
     )
     try:
-        user_id = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
-        broker_reg = get_user_broker_registry(user_id, db=db)
+        broker_reg = get_user_broker_registry(uid, db=db)
         resp = broker_reg.route_strategy_order(req)
-        setup.selected_contract_id = target_symbol
-        engine.record_entry_order_submitted(resp.order_id)
-        engine.record_entry_fill(resp.average_fill_price or simulated_fill_price, quantity)
-        record_event(
-            db,
-            category="live_execution",
-            event="live_order_submitted",
-            message=f"Live BUY order placed with {resp.broker.value} for {target_symbol}",
-            instrument_identifier=target_symbol,
-            details={"order_id": resp.order_id, "quantity": quantity, "price": str(simulated_fill_price)},
-        )
-        persist_strategy_setup(db, setup)
-        logger.info(
-            "LIVE BUY PLACED: %s @ ₹%s via %s (Order ID: %s)",
-            target_symbol,
-            simulated_fill_price,
-            resp.broker.value,
-            resp.order_id,
-        )
     except Exception as exc:
-        logger.error("Live order submission failed: %s", exc)
+        logger.error("Live BUY submission failed for %s: %s", target_symbol, exc)
         setup.status_message = f"Live BUY order rejected ({target_symbol}): {exc}"
         setup.invalidation_reason = str(exc)
         setup.state = ThreeCandleState.INVALIDATED
         try:
-            record_event(
-                db,
-                category="live_execution",
-                event="live_order_rejected",
-                severity="ERROR",
-                message=setup.status_message,
-                instrument_identifier=target_symbol,
-            )
+            record_event(db, category="live_execution", event="live_order_rejected", severity="ERROR",
+                         message=setup.status_message, instrument_identifier=target_symbol)
             persist_strategy_setup(db, setup)
         except Exception:
             pass
+        return
+
+    setup.selected_contract_id = target_symbol
+    engine.record_entry_order_submitted(resp.order_id)
+    record_event(
+        db, category="live_execution", event="live_order_submitted",
+        message=f"Live BUY {quantity} {target_symbol} sent to {resp.broker.value} (order {resp.order_id})",
+        instrument_identifier=target_symbol,
+        details={"order_id": resp.order_id, "quantity": quantity, "reference_price": str(ref_price), "side": option_side},
+    )
+    persist_strategy_setup(db, setup)
+    logger.warning("LIVE BUY SENT: %s x%s ref ₹%s (order %s)", target_symbol, quantity, ref_price, resp.order_id)
+
+    if not resp.is_live:
+        # Broker adapter filled synchronously (sandbox): record immediately.
+        engine.record_entry_fill(resp.average_fill_price or ref_price, resp.filled_quantity or quantity)
+        persist_strategy_setup(db, setup)
+        return
+
+    adapter = _routed_adapter(broker_reg)
+    order_id = resp.order_id
+
+    def _confirm() -> None:
+        final = _final_order_state(adapter, order_id)
+        held = _broker_net_qty(adapter, target_symbol) if final is None else None
+
+        def _apply(session) -> None:
+            if engine.setup is not setup or setup.state != ThreeCandleState.ORDER_PENDING:
+                return
+            filled = int(final.filled_quantity) if final is not None else 0
+            if final is None and held is not None and held > 0:
+                filled = min(held, quantity)
+            if final is None and held is None:
+                # Broker unreachable: assume filled so SL/target keep protecting it; the exit
+                # path re-checks the demat quantity before selling, so it can never go short.
+                filled = quantity
+            if filled > 0:
+                avg = (final.average_fill_price if final is not None else None) or ref_price
+                engine.record_entry_fill(Decimal(str(avg)), filled)
+                record_event(
+                    session, category="live_execution", event="live_order_filled",
+                    message=f"Live BUY filled: {target_symbol} x{filled} @ ₹{avg}",
+                    instrument_identifier=target_symbol,
+                    details={"order_id": order_id, "filled_quantity": filled, "average_price": str(avg),
+                             "stop_loss": str(setup.stop_loss_level), "target": str(setup.target_level)},
+                )
+                logger.warning("LIVE BUY FILLED: %s x%s @ ₹%s (SL %s / Target %s)",
+                               target_symbol, filled, avg, setup.stop_loss_level, setup.target_level)
+            else:
+                reason = (final.status_message if final is not None else "") or (
+                    final.order_status.value if final is not None else "not filled")
+                setup.state = ThreeCandleState.INVALIDATED
+                setup.invalidation_reason = f"Live BUY not filled: {reason}"
+                setup.status_message = f"Live BUY {target_symbol} not filled ({reason})"
+                record_event(session, category="live_execution", event="live_order_rejected", severity="ERROR",
+                             message=setup.status_message, instrument_identifier=target_symbol,
+                             details={"order_id": order_id})
+                logger.error(setup.status_message)
+            persist_strategy_setup(session, setup)
+            _invalidate_risk_cache(uid)
+
+        _run_with_side_lock(uid, side, _apply)
+
+    _start_background(f"live-buy-confirm-{order_id}", _confirm)
+
+
+def submit_live_exit(
+    db: SessionLocal,
+    engine: ThreeCandleStrategyEngine,
+    exit_reason: str,
+    tick: Optional[LiveTick] = None,
+    side: Optional[str] = None,
+    wait: bool = False,
+) -> dict[str, Any]:
+    """
+    Sell this engine's live position. Quantity = demat net quantity capped at the algo's entry
+    quantity. Returns a result dict: {status: FILLED|SUBMITTED|FLAT|FAILED, ...}.
+    With wait=True the fill is confirmed before returning (used by square-off).
+    """
+    from app.broker.base import BrokerOrderRequest, OrderProduct, OrderSide, OrderType
+    from app.broker.registry import get_user_broker_registry
+
+    setup = engine.setup
+    uid = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
+    symbol = setup.selected_contract_id
+    if not symbol:
+        return {"status": "FAILED", "error": "No contract on setup"}
+    option_side = _side_of(symbol, side)
+    binding = _live_binding(uid, symbol, option_side)
+    expected = setup.entry_quantity or (
+        max(1, int(binding.get("lots") or 1)) * int(binding.get("lot_size") or 65)
+    )
+    prev_state = setup.state
+
+    broker_reg = get_user_broker_registry(uid, db=db)
+    adapter = _routed_adapter(broker_reg)
+    is_live = broker_reg.is_live_trading_enabled()
+    exit_ref, _ = resolve_live_option_price(
+        symbol, user_id=uid, setup_premium=setup.option_live_premium, tick=tick, is_exit=True, db=db,
+    )
+
+    held = _broker_net_qty(adapter, symbol) if is_live else None
+    if held is not None and held <= 0:
+        # Nothing left in the demat (closed manually / already sold): close the algo position, no order.
+        engine.record_exit_order_submitted("DEMAT_FLAT")
+        engine.record_exit_fill(exit_ref or setup.option_entry_avg_price or Decimal("0"))
+        record_event(db, category="live_execution", event="live_exit_skipped", severity="WARNING",
+                     message=f"{symbol}: no open quantity in demat; algo position closed without order ({exit_reason})",
+                     instrument_identifier=symbol)
+        persist_strategy_setup(db, setup)
+        return {"status": "FLAT", "quantity": 0, "price": exit_ref}
+    qty = min(held, expected) if held is not None else expected
+
+    req = BrokerOrderRequest(
+        trading_symbol=symbol,
+        symbol_token=_symbol_token(symbol, binding),
+        exchange="NFO",
+        side=OrderSide.SELL,
+        quantity=qty,
+        price=exit_ref,
+        order_type=OrderType.MARKET,
+        product_type=OrderProduct.MIS,
+        client_order_id=f"EXIT{option_side}{setup.setup_id[:8]}",
+    )
+    try:
+        resp = broker_reg.route_strategy_order(req)
+    except Exception as exc:
+        logger.error("Live SELL (%s) submission failed for %s: %s", exit_reason, symbol, exc)
+        setup.status_message = f"Live SELL exit failed ({symbol}): {exc} — retrying"
+        try:
+            record_event(db, category="live_execution", event="live_exit_rejected", severity="ERROR",
+                         message=setup.status_message, instrument_identifier=symbol)
+            persist_strategy_setup(db, setup)
+        except Exception:
+            pass
+        return {"status": "FAILED", "error": str(exc), "quantity": qty}
+
+    engine.record_exit_order_submitted(resp.order_id)
+    record_event(
+        db, category="live_execution", event="live_exit_submitted",
+        message=f"Live SELL {qty} {symbol} sent ({exit_reason}, order {resp.order_id})",
+        instrument_identifier=symbol,
+        details={"order_id": resp.order_id, "exit_reason": exit_reason, "quantity": qty},
+    )
+    persist_strategy_setup(db, setup)
+    logger.warning("LIVE SELL SENT (%s): %s x%s (order %s)", exit_reason, symbol, qty, resp.order_id)
+
+    if not resp.is_live:
+        engine.record_exit_fill(resp.average_fill_price or exit_ref or Decimal("0"))
+        persist_strategy_setup(db, setup)
+        return {"status": "FILLED", "quantity": qty, "price": resp.average_fill_price or exit_ref, "order_id": resp.order_id}
+
+    order_id = resp.order_id
+    outcome: dict[str, Any] = {"status": "SUBMITTED", "quantity": qty, "order_id": order_id, "price": exit_ref}
+
+    def _apply_final(session, final) -> None:
+        if engine.setup is not setup or setup.state != ThreeCandleState.EXIT_ORDER_PENDING:
+            return
+        filled = int(final.filled_quantity) if final is not None else 0
+        if final is None:
+            # Unknown outcome: trust the demat quantity.
+            left = _broker_net_qty(adapter, symbol)
+            filled = qty if left is not None and left <= max(0, (held or qty) - qty) else 0
+        avg = (final.average_fill_price if final is not None else None) or exit_ref or Decimal("0")
+        if filled >= qty:
+            engine.record_exit_fill(Decimal(str(avg)))
+            record_event(session, category="live_execution", event="live_exit_filled",
+                         message=f"Live SELL filled ({exit_reason}): {symbol} x{filled} @ ₹{avg}",
+                         instrument_identifier=symbol, details={"order_id": order_id})
+            logger.warning("LIVE SELL FILLED (%s): %s x%s @ ₹%s", exit_reason, symbol, filled, avg)
+            outcome.update(status="FILLED", price=avg)
+        else:
+            # Rejected / partial: keep the rest monitored and let the next tick retry the exit.
+            remaining = qty - filled
+            setup.entry_quantity = max(1, (setup.entry_quantity or qty) - filled)
+            setup.state = prev_state if prev_state != ThreeCandleState.EXIT_ORDER_PENDING else ThreeCandleState.POSITION_OPEN
+            reason = (final.status_message if final is not None else "") or "not filled"
+            setup.status_message = f"Live SELL {symbol} not fully filled ({reason}); {remaining} qty still open — retrying"
+            record_event(session, category="live_execution", event="live_exit_rejected", severity="ERROR",
+                         message=setup.status_message, instrument_identifier=symbol, details={"order_id": order_id})
+            logger.error(setup.status_message)
+            outcome.update(status="FAILED", error=reason, filled=filled)
+        persist_strategy_setup(session, setup)
+        _invalidate_risk_cache(uid)
+
+    if wait:
+        _apply_final(db, _final_order_state(adapter, order_id))
+        return outcome
+
+    def _confirm() -> None:
+        final = _final_order_state(adapter, order_id)
+        _run_with_side_lock(uid, side, lambda session: _apply_final(session, final))
+
+    _start_background(f"live-sell-confirm-{order_id}", _confirm)
+    return outcome
 
 
 def _execute_live_exit(
@@ -728,63 +999,15 @@ def _execute_live_exit(
     engine: ThreeCandleStrategyEngine,
     tick: Optional[LiveTick],
     exit_reason: str = "MANUAL_EXIT",
+    side: Optional[str] = None,
 ) -> None:
-    """Submits an immediate SELL square-off order to the user's connected broker via MultiBrokerRegistry."""
+    """Strategy SL / target / max-loss exit: real SELL of the held quantity, throttled retries."""
     setup = engine.setup
-    from app.broker.base import BrokerOrderRequest, OrderSide, OrderType, OrderProduct
-    from app.broker.registry import get_user_broker_registry
-    selected = get_selected_contract(db)
-    symbol = setup.selected_contract_id or (selected[2].instrument_identifier if selected else "NIFTY_ATM_CE")
-    lot_meta = selected[3] if (selected and selected[2].instrument_identifier == symbol) else None
-    quantity = lot_meta.lot_size if lot_meta else 65
-    uid = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
-    exit_price, _ = resolve_live_option_price(
-        symbol,
-        user_id=uid,
-        setup_premium=setup.option_live_premium,
-        tick=tick,
-        is_exit=True,
-        db=db,
-    )
-    if exit_price is None or exit_price <= 0:
-        exit_price = setup.option_entry_avg_price or Decimal("125.00")
-    req = BrokerOrderRequest(
-        trading_symbol=symbol,
-        exchange="NFO",
-        side=OrderSide.SELL,
-        quantity=quantity,
-        price=exit_price,
-        order_type=OrderType.MARKET,
-        product_type=OrderProduct.MIS,
-    )
-    try:
-        user_id = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
-        broker_reg = get_user_broker_registry(user_id, db=db)
-        resp = broker_reg.route_strategy_order(req)
-        engine.record_exit_order_submitted(resp.order_id)
-        engine.record_exit_fill(resp.average_fill_price or exit_price)
-        record_event(
-            db,
-            category="live_execution",
-            event="live_exit_submitted",
-            message=f"Live SELL exit order placed with {resp.broker.value} ({exit_reason})",
-            instrument_identifier=symbol,
-            details={"order_id": resp.order_id, "exit_reason": exit_reason},
-        )
-        persist_strategy_setup(db, setup)
-        logger.info("LIVE SELL PLACED (%s): %s via %s (Order ID: %s)", exit_reason, symbol, resp.broker.value, resp.order_id)
-    except Exception as exc:
-        logger.error("Live exit submission failed: %s", exc)
-        setup.status_message = f"Live SELL exit rejected ({symbol}): {exc}"
-        try:
-            record_event(
-                db,
-                category="live_execution",
-                event="live_exit_rejected",
-                severity="ERROR",
-                message=setup.status_message,
-                instrument_identifier=symbol,
-            )
-            persist_strategy_setup(db, setup)
-        except Exception:
-            pass
+    if setup.state == ThreeCandleState.EXIT_ORDER_PENDING or not setup.has_active_position:
+        return
+    now_mono = time.monotonic()
+    last = _LIVE_EXIT_LAST_ATTEMPT.get(id(engine), 0.0)
+    if now_mono - last < _LIVE_EXIT_RETRY_SECONDS:
+        return
+    _LIVE_EXIT_LAST_ATTEMPT[id(engine)] = now_mono
+    submit_live_exit(db, engine, exit_reason, tick=tick, side=side, wait=False)

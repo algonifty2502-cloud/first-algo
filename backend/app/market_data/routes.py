@@ -81,6 +81,15 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
         is_opt = (tick.token != NIFTY_NSE_TOKEN)
         tick_price = Decimal(str(tick.last_traded_price))
 
+        # Users running the dual CE/PE algo trade ONLY on their selected strikes' own live rate.
+        # Their legacy NIFTY-index engine must never open a trade; it is only kept alive to
+        # protect (SL / target / square-off) a position it may already hold.
+        dual_contexts = get_active_dual_engine_contexts()
+        dual_user_ids = {uid for uid, _engines, _b in dual_contexts}
+
+        def _legacy_may_act(uid: str, eng) -> bool:
+            return uid not in dual_user_ids or bool(eng.setup.has_active_position)
+
         if not is_opt:
             nifty_payload = candle_aggregator.process_tick(tick, instrument_override="NIFTY 50")
             nifty_completed = _payload_completed_candle(nifty_payload)
@@ -94,6 +103,8 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
 
             # Dispatch NIFTY index tick to legacy user engines
             for user_id, user_engine in get_active_user_strategy_engines().items():
+                if not _legacy_may_act(user_id, user_engine):
+                    continue
                 try:
                     if nifty_completed is not None:
                         user_engine.process_candle(nifty_completed)
@@ -118,7 +129,6 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
         three_candle_engine.process_tick(tick_price, tick.exchange_timestamp, is_option_tick=True)
 
         # Dual CE & PE simultaneous strategy evaluation (in-memory sub-ms detection + instant execution)
-        dual_contexts = get_active_dual_engine_contexts()
         for user_id, side_engines, bindings in dual_contexts:
             for side in ("CE", "PE"):
                 side_engine = side_engines.get(side)
@@ -157,6 +167,8 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
 
         # Preserve legacy user_engine option premium tracking
         for user_id, user_engine in get_active_user_strategy_engines().items():
+            if not _legacy_may_act(user_id, user_engine):
+                continue
             try:
                 user_opt_id = user_engine.setup.selected_contract_id
                 if user_opt_id and user_opt_id != opt_id and user_opt_id not in payload_cache:

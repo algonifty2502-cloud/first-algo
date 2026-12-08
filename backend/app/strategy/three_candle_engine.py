@@ -133,6 +133,7 @@ class ThreeCandleSetup:
     option_entry_avg_price: Optional[Decimal] = None
     option_live_premium: Optional[Decimal] = None
     option_exit_avg_price: Optional[Decimal] = None
+    entry_quantity: Optional[int] = None
     order_id: Optional[str] = None
     exit_order_id: Optional[str] = None
 
@@ -340,6 +341,7 @@ class ThreeCandleStrategyEngine:
 
     def record_entry_fill(self, fill_price: Decimal, quantity: int) -> None:
         self.setup.option_entry_avg_price = fill_price
+        self.setup.entry_quantity = int(quantity)
         self.setup.has_active_position = True
         self.setup.state = ThreeCandleState.POSITION_OPEN
         self.setup.status_message = STATUS_MESSAGES[ThreeCandleState.POSITION_OPEN]

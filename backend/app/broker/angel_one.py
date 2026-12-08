@@ -441,9 +441,197 @@ class AngelOneAdapter(BrokerAdapter):
             )
         ]
 
+    # ------------------------------------------------------------------
+    # LIVE order execution (real SmartAPI calls -> reflected in demat)
+    # ------------------------------------------------------------------
+
+    _PRODUCT_MAP = {"MIS": "INTRADAY", "NRML": "CARRYFORWARD", "CNC": "DELIVERY"}
+    _ORDER_TYPE_MAP = {"MARKET": "MARKET", "LIMIT": "LIMIT", "SL": "STOPLOSS_LIMIT", "SL_M": "STOPLOSS_MARKET"}
+
+    @property
+    def can_place_real_orders(self) -> bool:
+        return bool(
+            self._connected
+            and self._jwt_token
+            and self._api_key
+            and (self._live_authenticated or not self._sandbox)
+        )
+
+    @staticmethod
+    def _resolve_symbol_token(order: BrokerOrderRequest) -> Optional[str]:
+        if order.symbol_token:
+            return str(order.symbol_token)
+        try:
+            from app.options.live_market_service import live_option_service
+
+            inst = live_option_service.get_instrument_by_symbol(order.trading_symbol)
+            if inst and inst.get("token"):
+                return str(inst["token"])
+        except Exception as exc:
+            logger.warning("Symbol token lookup failed for %s: %s", order.trading_symbol, exc)
+        return None
+
+    @staticmethod
+    def _fmt_price(value: Optional[Decimal]) -> str:
+        if value is None:
+            return "0"
+        return str(Decimal(value).quantize(Decimal("0.05")))
+
+    def _place_real_order(self, order: BrokerOrderRequest) -> BrokerOrderResponse:
+        """POST /order/v1/placeOrder. Raises on any broker-side rejection of the request."""
+        token = self._resolve_symbol_token(order)
+        if not token:
+            raise ValueError(f"Angel One symbol token not found for {order.trading_symbol}; order NOT placed.")
+        if order.quantity <= 0:
+            raise ValueError(f"Invalid order quantity {order.quantity} for {order.trading_symbol}")
+
+        order_type = self._ORDER_TYPE_MAP.get(order.order_type.value, "MARKET")
+        payload = {
+            "variety": "STOPLOSS" if order_type.startswith("STOPLOSS") else "NORMAL",
+            "tradingsymbol": order.trading_symbol,
+            "symboltoken": token,
+            "transactiontype": order.side.value,
+            "exchange": order.exchange or "NFO",
+            "ordertype": order_type,
+            "producttype": self._PRODUCT_MAP.get(order.product_type.value, "INTRADAY"),
+            "duration": "DAY",
+            "price": "0" if order_type == "MARKET" else self._fmt_price(order.price),
+            "triggerprice": self._fmt_price(order.trigger_price) if order.trigger_price else "0",
+            "squareoff": "0",
+            "stoploss": "0",
+            "quantity": str(int(order.quantity)),
+        }
+        if order.client_order_id:
+            payload["ordertag"] = order.client_order_id[:20]
+
+        logger.warning(
+            "ANGEL ONE LIVE ORDER -> %s %s x%s (%s, token=%s)",
+            order.side.value, order.trading_symbol, order.quantity, order_type, token,
+        )
+        res = self._smartapi_request("/rest/secure/angelbroking/order/v1/placeOrder", payload=payload, method="POST")
+        data = res.get("data") or {}
+        order_id = str(data.get("orderid") or "").strip()
+        if not res.get("status") or not order_id:
+            msg = res.get("message") or "placeOrder failed"
+            code = res.get("errorcode") or ""
+            raise RuntimeError(f"Angel One rejected order request: {msg} {code}".strip())
+
+        response = BrokerOrderResponse(
+            broker=BrokerType.ANGEL_ONE,
+            order_id=order_id,
+            client_order_id=str(data.get("uniqueorderid") or order.client_order_id or ""),
+            trading_symbol=order.trading_symbol,
+            side=order.side,
+            order_status=OrderStatus.SUBMITTED,
+            requested_quantity=order.quantity,
+            filled_quantity=0,
+            average_fill_price=None,
+            status_message="Order accepted by Angel One",
+            is_live=True,
+        )
+        self._orders[order_id] = response
+        return response
+
+    @staticmethod
+    def _map_order_status(raw: str, filled: int, requested: int) -> OrderStatus:
+        s = (raw or "").strip().lower()
+        if s == "complete":
+            return OrderStatus.FILLED
+        if s == "rejected":
+            return OrderStatus.REJECTED
+        if s == "cancelled":
+            return OrderStatus.PARTIALLY_FILLED if filled > 0 else OrderStatus.CANCELLED
+        if filled > 0:
+            return OrderStatus.FILLED if requested and filled >= requested else OrderStatus.PARTIALLY_FILLED
+        return OrderStatus.SUBMITTED
+
+    def fetch_live_order_status(self, order_id: str) -> Optional[BrokerOrderResponse]:
+        """Read the real order state from the Angel One order book."""
+        res = self.fetch_order_book()
+        for row in res.get("data") or []:
+            if str(row.get("orderid")) != str(order_id):
+                continue
+            requested = int(float(row.get("quantity") or 0))
+            filled = int(float(row.get("filledshares") or 0))
+            avg_raw = row.get("averageprice")
+            avg = Decimal(str(avg_raw)) if avg_raw not in (None, "", 0, "0") else None
+            if avg is not None and avg <= 0:
+                avg = None
+            side = OrderSide.SELL if str(row.get("transactiontype", "")).upper() == "SELL" else OrderSide.BUY
+            status = self._map_order_status(str(row.get("orderstatus") or row.get("status") or ""), filled, requested)
+            resp = BrokerOrderResponse(
+                broker=BrokerType.ANGEL_ONE,
+                order_id=str(order_id),
+                client_order_id=str(row.get("uniqueorderid") or ""),
+                trading_symbol=str(row.get("tradingsymbol") or ""),
+                side=side,
+                order_status=status,
+                requested_quantity=requested,
+                filled_quantity=filled,
+                average_fill_price=avg,
+                status_message=str(row.get("text") or row.get("orderstatus") or ""),
+                is_live=True,
+            )
+            self._orders[str(order_id)] = resp
+            return resp
+        return None
+
+    def wait_for_order_final(
+        self, order_id: str, timeout_seconds: float = 8.0, poll_seconds: float = 0.4
+    ) -> Optional[BrokerOrderResponse]:
+        """Poll the order book until the order is complete / rejected / cancelled or timeout."""
+        deadline = time.monotonic() + timeout_seconds
+        last: Optional[BrokerOrderResponse] = None
+        while True:
+            try:
+                last = self.fetch_live_order_status(order_id) or last
+            except Exception as exc:
+                logger.warning("Order status poll failed for %s: %s", order_id, exc)
+            if last is not None and last.order_status in (
+                OrderStatus.FILLED, OrderStatus.REJECTED, OrderStatus.CANCELLED
+            ):
+                return last
+            if time.monotonic() >= deadline:
+                return last
+            time.sleep(poll_seconds)
+
+    def cancel_live_order(self, order_id: str, variety: str = "NORMAL") -> bool:
+        try:
+            res = self._smartapi_request(
+                "/rest/secure/angelbroking/order/v1/cancelOrder",
+                payload={"variety": variety, "orderid": str(order_id)},
+                method="POST",
+            )
+            return bool(res.get("status"))
+        except Exception as exc:
+            logger.error("Cancel order %s failed: %s", order_id, exc)
+            return False
+
+    def fetch_net_quantity(self, trading_symbol: str, exchange: str = "NFO") -> Optional[int]:
+        """Net open quantity for `trading_symbol` in the demat (getPosition). None if unknown."""
+        res = self.fetch_positions()
+        if not res.get("status") and res.get("data") is None:
+            return None
+        total = 0
+        for row in res.get("data") or []:
+            if str(row.get("tradingsymbol", "")).upper() != trading_symbol.upper():
+                continue
+            if exchange and str(row.get("exchange", exchange)).upper() != exchange.upper():
+                continue
+            try:
+                total += int(float(row.get("netqty") or 0))
+            except (TypeError, ValueError):
+                continue
+        return total
+
     def place_order(self, order: BrokerOrderRequest, is_live: bool = False) -> BrokerOrderResponse:
         if not self._connected:
             raise PermissionError("Angel One adapter is not authenticated")
+
+        if is_live:
+            if not self.can_place_real_orders:
+                raise PermissionError("Angel One live session is not authenticated; real order NOT placed.")
+            return self._place_real_order(order)
 
         order_id = f"AO_{uuid4().hex[:10].upper()}"
         fill_price = order.price or Decimal("125.50")

@@ -229,6 +229,15 @@ def simulate_strategy_entry(
                 )
             live_rate = Decimal("125.00")
 
+        if target_engine.setup.has_active_position or target_engine.setup.state in (
+            ThreeCandleState.ORDER_PENDING,
+            ThreeCandleState.EXIT_ORDER_PENDING,
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=f"{target_side} already has an open/pending position on {target_engine.setup.selected_contract_id}.",
+            )
+
         step = max(Decimal("1.00"), (live_rate * Decimal("0.04")).quantize(Decimal("0.05")))
         prev_valid = target_engine.setup.data_feed_valid
         target_engine.setup = ThreeCandleSetup(
@@ -279,7 +288,8 @@ def simulate_strategy_entry(
         target_engine.setup.data_feed_valid = prev_valid
         persist_strategy_setup(db, target_engine.setup)
 
-        if not target_engine.setup.has_active_position:
+        pending_live = target_engine.setup.state == ThreeCandleState.ORDER_PENDING
+        if not target_engine.setup.has_active_position and not pending_live:
             raise HTTPException(
                 status_code=409,
                 detail=target_engine.setup.status_message or f"Order rejected for {target_symbol}.",
@@ -287,7 +297,11 @@ def simulate_strategy_entry(
 
         return {
             "success": True,
-            "message": f"Strategy breakout BUY executed on {target_symbol} @ ₹{target_engine.setup.option_entry_avg_price or breakout_price}.",
+            "message": (
+                f"LIVE BUY order sent to broker for {target_symbol} (order {target_engine.setup.order_id}); awaiting fill confirmation."
+                if pending_live
+                else f"Strategy breakout BUY executed on {target_symbol} @ ₹{target_engine.setup.option_entry_avg_price or breakout_price}."
+            ),
             "setup_state": target_engine.setup.state.value,
             "position_open": target_engine.setup.has_active_position,
             "summary": target_engine.get_dashboard_summary(),
