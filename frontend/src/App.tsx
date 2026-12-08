@@ -174,6 +174,21 @@ type DailyScannerSummaryData = {
   live_feed_connected: boolean
   strategy_version: string
   execution_capability: string
+  scan_status?: string | null
+  scan_error?: string | null
+}
+
+type DailyScannerScanJobItem = {
+  job_id: string
+  status: string
+  total_eligible_stocks: number
+  scanned_stocks: number
+  pending_stocks: number
+  failed_stocks: number
+  setups_found: number
+  signals_generated: number
+  error_summary: string | null
+  already_running?: boolean
 }
 
 type DailyScannerInstrumentItem = {
@@ -595,6 +610,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
   const [scannerStatusFilter, setScannerStatusFilter] = useState<string>('ALL')
   const [scannerActiveTab, setScannerActiveTab] = useState<'signals' | 'universe'>('signals')
   const [isScanning, setIsScanning] = useState(false)
+  const [scanProgress, setScanProgress] = useState<DailyScannerScanJobItem | null>(null)
   const [isSyncingUniverse, setIsSyncingUniverse] = useState(false)
 
   const refreshScanner = useCallback(async () => {
@@ -638,13 +654,31 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     setIsScanning(true)
     setError('')
     try {
-      const res = await request<{ scanned_stocks: number; setups_found: number; signals_generated: number }>('/api/v1/daily-scanner/scan', { method: 'POST' }, 90000)
-      setNotice(`Scan completed: ${res.scanned_stocks} stocks scanned, ${res.setups_found} valid setups, ${res.signals_generated} signals generated.`)
+      const started = await request<DailyScannerScanJobItem>('/api/v1/daily-scanner/scan', { method: 'POST' }, 90000)
+      setScanProgress(started)
+      setNotice(started.already_running
+        ? 'A daily scan is already running. Showing its progress.'
+        : `Daily scan started on ${started.total_eligible_stocks || 'all'} stocks using real Angel One daily candles.`)
+      let current = started
+      while (current.status === 'RUNNING') {
+        await new Promise((resolve) => setTimeout(resolve, 3000))
+        const latest = await request<DailyScannerScanJobItem | null>('/api/v1/daily-scanner/scan-status')
+        if (!latest || latest.job_id !== started.job_id) break
+        current = latest
+        setScanProgress(latest)
+        void refreshScanner()
+      }
+      if (current.status === 'FAILED') {
+        setError(`Daily scan failed: ${current.error_summary ?? 'Angel One data could not be fetched.'}`)
+      } else {
+        setNotice(`Scan completed: ${current.scanned_stocks} stocks scanned, ${current.setups_found} valid setups, ${current.signals_generated} signals generated${current.failed_stocks ? `, ${current.failed_stocks} stocks failed to load` : ''}.`)
+      }
       await refreshScanner()
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Daily scan failed.')
     } finally {
       setIsScanning(false)
+      setScanProgress(null)
     }
   }
 
@@ -2000,17 +2034,19 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                 <button
                   className="primary-button"
                   style={{ padding: '8px 16px', fontSize: '12px' }}
-                  disabled={isScanning}
+                  disabled={isScanning || scannerSummary?.scan_status === 'RUNNING'}
                   onClick={() => void handleRunDailyScan()}
-                  title="Run 1-Day pattern scanner across all eligible stocks"
+                  title="Run 1-Day pattern scanner across all eligible stocks using real Angel One daily candles"
                 >
-                  {isScanning ? 'Scanning…' : '▶ Run Daily Scan'}
+                  {isScanning || scannerSummary?.scan_status === 'RUNNING'
+                    ? `Scanning…${scanProgress && scanProgress.total_eligible_stocks ? ` ${scanProgress.scanned_stocks + scanProgress.failed_stocks}/${scanProgress.total_eligible_stocks}` : ''}`
+                    : '▶ Run Daily Scan'}
                 </button>
               </div>
             </div>
 
-            {/* METRICS ROWS (4 overview + 3 main signal cards) */}
-            <div className="metric-grid scanner-metrics-top">
+            {/* METRICS: Universe, Scanned, today's BUY signals */}
+            <div className="metric-grid scanner-metrics-bottom">
               <div className="metric-card">
                 <span className="eyebrow">UNIVERSE</span>
                 <strong>{scannerSummary?.total_eligible_stocks ?? 0}</strong>
@@ -2022,31 +2058,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                 <small>Coverage {scannerSummary?.total_eligible_stocks ? Math.round(((scannerSummary.scanned_stocks) / scannerSummary.total_eligible_stocks) * 100) : 0}%</small>
               </div>
               <div className="metric-card">
-                <span className="eyebrow">VALID SETUPS</span>
-                <strong style={{ color: '#93c5fd' }}>{scannerSummary?.valid_setups_count ?? 0}</strong>
-                <small>Day 2 Green Close Confirmed</small>
-              </div>
-              <div className="metric-card">
-                <span className="eyebrow">EXPIRED SETUPS</span>
-                <strong style={{ color: '#636f82' }}>{scannerSummary?.expired_setups_count ?? 0}</strong>
-                <small>No Day 3 Breakout</small>
-              </div>
-            </div>
-            <div className="metric-grid scanner-metrics-bottom">
-              <div className="metric-card">
                 <span className="eyebrow">BUY SIGNALS</span>
                 <strong style={{ color: '#34d399' }}>{scannerSummary?.buy_signals_count ?? 0}</strong>
-                <small>Day 3 Breakout Generated</small>
-              </div>
-              <div className="metric-card">
-                <span className="eyebrow">ACTIVE SIGNALS</span>
-                <strong style={{ color: '#fbbf24' }}>{scannerSummary?.active_signals_count ?? 0}</strong>
-                <small>Monitoring Day 3 / SL</small>
-              </div>
-              <div className="metric-card">
-                <span className="eyebrow">SL TRIGGERED</span>
-                <strong style={{ color: '#f87171' }}>{scannerSummary?.sl_triggered_count ?? 0}</strong>
-                <small>&lt; D2_LOW (Informational)</small>
+                <small>Day 3 Breakout · Latest Session</small>
               </div>
             </div>
 

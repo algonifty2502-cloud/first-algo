@@ -78,6 +78,8 @@ class DailyScannerSummaryResponse(BaseModel):
     live_feed_connected: bool
     strategy_version: str = "DAILY_THREE_CANDLE_BREAKOUT_V1"
     execution_capability: str = "SIGNAL_GENERATION_ONLY (NO TRADING / NO ORDERS)"
+    scan_status: Optional[str] = None
+    scan_error: Optional[str] = None
 
 
 class ScanJobStatusResponse(BaseModel):
