@@ -1,5 +1,6 @@
 from datetime import time
 from decimal import Decimal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -55,3 +56,9 @@ class RiskSettingsUpdate(BaseModel):
 
 class EmergencyStopUpdate(BaseModel):
     active: bool
+
+
+class EmergencyStopResult(RiskSettings):
+    """Risk settings plus the square-off report produced when the emergency stop is activated."""
+
+    square_off: dict[str, Any] | None = None

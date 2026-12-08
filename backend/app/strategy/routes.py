@@ -155,8 +155,10 @@ def reset_strategy_engine(db: Session = Depends(get_db)) -> dict:
     has_open_pos = bool(
         db.scalar(select(PaperPositionRecord.id).where(PaperPositionRecord.status == "OPEN").limit(1))
     )
+    was_running = engine.setup.data_feed_valid
     engine.setup = ThreeCandleSetup(instrument_id="NIFTY")
     engine.setup.user_id = user_id
+    engine.setup.data_feed_valid = was_running  # reset must never start the algo
     engine.setup.has_active_position = has_open_pos
     persist_strategy_setup(db, engine.setup)
 
@@ -277,6 +279,12 @@ def simulate_strategy_entry(
         target_engine.setup.data_feed_valid = prev_valid
         persist_strategy_setup(db, target_engine.setup)
 
+        if not target_engine.setup.has_active_position:
+            raise HTTPException(
+                status_code=409,
+                detail=target_engine.setup.status_message or f"Order rejected for {target_symbol}.",
+            )
+
         return {
             "success": True,
             "message": f"Strategy breakout BUY executed on {target_symbol} @ ₹{target_engine.setup.option_entry_avg_price or breakout_price}.",
@@ -337,11 +345,12 @@ def automation_status(db: Session = Depends(get_db)) -> dict:
     try:
         from app.market_data.angel_one_feed import angel_one_feed
         from app.broker.base import BrokerType
+        from app.risk.square_off import latest_risk_event
 
         user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
         engine = get_user_strategy_engine(user_id, db if hasattr(db, "info") else None)
         dual = get_user_dual_strategy_engines(user_id, db if hasattr(db, "info") else None) if user_id else {}
-        broker_reg = get_user_broker_registry(user_id)
+        broker_reg = get_user_broker_registry(user_id, db if hasattr(db, "info") else None)
 
         dash = engine.get_dashboard_summary()
         if dual:
@@ -406,6 +415,7 @@ def automation_status(db: Session = Depends(get_db)) -> dict:
             "reason": reason,
             "execution_mode": "LIVE" if is_live_mode else "PAPER",
             "live_order_execution": is_live_mode,
+            "risk_event": latest_risk_event(user_id),
         }
     except Exception as exc:
         logger.exception("Error reading automation_status: %s", exc)
@@ -429,6 +439,27 @@ def automation_status(db: Session = Depends(get_db)) -> dict:
         }
 
 
+def _assert_algo_start_allowed(db: Session) -> None:
+    """Strict guard: never start the algo while emergency stop is active or after square-off time."""
+    from app.risk.service import read_risk_settings
+    from app.risk.square_off import intraday_square_off_window_closed
+
+    risk = read_risk_settings(db)
+    if risk.emergency_stop:
+        raise HTTPException(
+            status_code=409,
+            detail="Emergency stop is ACTIVE. Reset the emergency stop before starting the algo.",
+        )
+    if intraday_square_off_window_closed(db):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Intraday square-off time ({risk.square_off_time.strftime('%H:%M')} IST) has passed. "
+                "Algo cannot be started again today."
+            ),
+        )
+
+
 @router.post("/automation/start")
 def start_automation(
     body: Optional[AutomationStartRequest] = None,
@@ -440,6 +471,9 @@ def start_automation(
 
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
     engine = get_user_strategy_engine(user_id, db if hasattr(db, "info") else None)
+
+    if hasattr(db, "info"):
+        _assert_algo_start_allowed(db)
 
     if not angel_one_feed.connected:
         res = start_angel_one_feed_from_broker(user_id=user_id)

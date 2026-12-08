@@ -632,3 +632,107 @@ def test_14_selected_strike_rate_drives_buy_sell_sl_and_target(monkeypatch):
         angel_one_feed.last_ltp.pop(ce_sym, None)
         app.dependency_overrides.pop(app_db.get_db, None)
         test_engine.dispose()
+
+
+def test_15_insufficient_capital_records_rejected_order_and_notifies(monkeypatch):
+    """TEST 15: Insufficient available capital records a REJECTED order and surfaces explicit reason."""
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from fastapi import Request
+    import app.db as app_db
+    import app.execution.paper_bridge as paper_bridge
+    from app.auth import routes as auth_routes
+    from app.execution.models import PaperOrderRecord, PaperPositionRecord
+    from app.main import app
+    from app.market_data.angel_one_feed import angel_one_feed
+    from app.options.live_market_service import live_option_service
+    from app.portfolio.schemas import PortfolioAccountUpdate
+    from app.portfolio.service import update_portfolio_account
+    from app.strategy.user_strategy_registry import clear_user_strategy_engine
+
+    monkeypatch.setattr(auth_routes.settings, "auth_cookie_secure", False)
+    test_engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(test_engine)
+    factory = sessionmaker(bind=test_engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+    monkeypatch.setattr(app_db, "SessionLocal", factory)
+    monkeypatch.setattr(paper_bridge, "SessionLocal", factory)
+    monkeypatch.setattr(paper_bridge, "square_off_due", lambda *_: False)
+
+    ce_sym = "NIFTY15DEC2625900CE"
+    ce_tok = "990201"
+    pe_sym = "NIFTY15DEC2625600PE"
+    pe_tok = "990202"
+    angel_one_feed.last_ltp[ce_tok] = Decimal("200.00")
+    angel_one_feed.last_ltp[ce_sym] = Decimal("200.00")
+
+    monkeypatch.setattr(
+        live_option_service,
+        "find_nearest_contract",
+        lambda strike, expiry, opt_type: (
+            {"symbol": ce_sym, "token": ce_tok, "strike": 25900.0, "expiry_date": "2026-12-15"}
+            if opt_type == "CE"
+            else {"symbol": pe_sym, "token": pe_tok, "strike": 25600.0, "expiry_date": "2026-12-15"}
+        ),
+    )
+    monkeypatch.setattr(
+        live_option_service,
+        "get_instrument_by_symbol",
+        lambda sym: (
+            {"symbol": ce_sym, "token": ce_tok, "strike": 25900.0, "expiry_date": "2026-12-15"}
+            if sym == ce_sym
+            else ({"symbol": pe_sym, "token": pe_tok, "strike": 25600.0, "expiry_date": "2026-12-15"} if sym == pe_sym else None)
+        ),
+    )
+
+    def _override_db(request: Request = None):
+        session = factory()
+        if request is not None and getattr(getattr(request, "state", None), "user_id", None):
+            session.info["user_id"] = request.state.user_id
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[app_db.get_db] = _override_db
+    user_id = None
+    try:
+        client = TestClient(app, base_url="http://testserver")
+        assert client.post(
+            "/api/v1/auth/signup",
+            json={"full_name": "Low Cap", "client_id": "LC101", "email": "lc@example.com", "password": "Strong-Password-123!"},
+        ).status_code == 201
+        login = client.post("/api/v1/auth/login", json={"client_id": "LC101", "password": "Strong-Password-123!"})
+        assert login.status_code == 200
+        user_id = login.json()["user"]["id"]
+        csrf = client.cookies.get("nifty_csrf", "")
+
+        # Set capital to only ₹1,000 while 1 lot @ ₹200 = ₹13,000
+        with factory() as session:
+            session.info["user_id"] = user_id
+            update_portfolio_account(session, PortfolioAccountUpdate(total_capital=Decimal("1000.00")))
+
+        res = client.post(
+            "/api/v1/strategy/three-candle/simulate-entry",
+            json={"side": "CE", "ce_strike": 25900, "pe_strike": 25600, "expiry": "2026-12-15"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert res.status_code == 409
+        assert "Insufficient available capital" in res.json()["detail"]
+
+        with factory() as session:
+            session.info["user_id"] = user_id
+            rej = session.scalar(select(PaperOrderRecord).where(PaperOrderRecord.status == "REJECTED"))
+            assert rej is not None
+            assert rej.rejection_reason is not None
+            assert "Insufficient available capital" in rej.rejection_reason
+            assert session.scalar(select(PaperPositionRecord).where(PaperPositionRecord.status == "OPEN")) is None
+    finally:
+        if user_id:
+            clear_user_strategy_engine(user_id)
+        angel_one_feed.last_ltp.pop(ce_tok, None)
+        angel_one_feed.last_ltp.pop(ce_sym, None)
+        app.dependency_overrides.pop(app_db.get_db, None)
+        test_engine.dispose()

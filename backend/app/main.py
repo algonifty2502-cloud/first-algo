@@ -56,6 +56,7 @@ async def lifespan(_: FastAPI):
                 ).scalar()
                 if not has_new_ck:
                     conn.execute(text("ALTER TABLE paper_positions ADD CONSTRAINT ck_paper_position_slot_valid CHECK (slot_id IN (1, 2))"))
+                conn.execute(text("ALTER TABLE broker_account_configs ADD COLUMN IF NOT EXISTS encrypted_session_json TEXT"))
         logger.info("Database connectivity and schema verified")
         # Pre-warm additional pooled DB connections in background so initial requests avoid cold TLS handshakes
         if engine.dialect.name != "sqlite":
@@ -77,6 +78,11 @@ async def lifespan(_: FastAPI):
 
             threading.Thread(target=_warm_pool, daemon=True).start()
         try:
+            from app.risk.square_off import square_off_watchdog
+            square_off_watchdog.start()
+        except Exception as exc:
+            logger.warning("Could not start intraday square-off watchdog: %s", exc)
+        try:
             from app.market_data.routes import start_angel_one_feed_from_broker
             start_angel_one_feed_from_broker()
         except Exception as exc:
@@ -84,6 +90,11 @@ async def lifespan(_: FastAPI):
     except Exception:
         logger.exception("Database is unavailable during startup")
     yield
+    try:
+        from app.risk.square_off import square_off_watchdog
+        square_off_watchdog.stop()
+    except Exception:
+        pass
     try:
         from app.market_data.angel_one_feed import angel_one_feed
         angel_one_feed.stop()

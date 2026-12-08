@@ -10,7 +10,7 @@ type Health = { status: string; database: string }
 type Contract = { snapshot_id: string; instrument_identifier: string; underlying: string; option_type: string; strike_price: string; expiry: string; lot_size: number; reference_spot: string; is_atm: boolean; source: string }
 type Selected = { contract: Contract; algo_locked: boolean; session_date: string }
 type Position = { id: number; instrument_identifier: string; quantity: number; average_entry_price: string; stop_loss_price: string; target_price: string; opened_at: string }
-type Order = { order_id: string; instrument_identifier: string; side: string; requested_quantity: number; filled_quantity: number; average_fill_price: string | null; reference_price: string; status: string; order_type?: string; trigger_price?: string | null; charges?: string; exit_reason?: string | null; created_at: string }
+type Order = { order_id: string; instrument_identifier: string; side: string; requested_quantity: number; filled_quantity: number; average_fill_price: string | null; reference_price: string; status: string; rejection_reason?: string | null; order_type?: string; trigger_price?: string | null; charges?: string; exit_reason?: string | null; created_at: string }
 type Trade = { id: number; instrument_identifier: string; entry_quantity: number; exit_quantity: number; average_entry_price: string; average_exit_price: string | null; gross_realized_pnl: string; brokerage?: string; stt?: string; exchange_txn_charges?: string; gst?: string; stamp_duty?: string; sebi_charges?: string; transaction_costs: string; net_realized_pnl: string; exit_reason?: string | null; status: string; opened_at: string; closed_at: string | null }
 type Portfolio = { total_capital: string | null; available_capital: string | null; used_capital: string; reserved_funds?: string; current_equity?: string; total_charges?: string; open_positions: Position[]; closed_positions: number; realized_gross_pnl: string; realized_pnl: string; unrealized_pnl: string | null; daily_realized_pnl: string; daily_unrealized_pnl: string | null; daily_pnl: string; winning_trades: number; losing_trades: number; break_even_trades: number; win_rate_pct: string | null; brokerage_and_cost_estimate: string; cost_estimate_configured: boolean; latest_mark_price: string | null; latest_mark_at: string | null }
 type Risk = { capital_allocation_pct: string | null; daily_max_loss: string | null; square_off_time: string; emergency_stop: boolean; stop_loss_pct: number; profit_target_pct: number }
@@ -112,7 +112,20 @@ type AutomationStatus = {
   reason: string
   execution_mode: string
   live_order_execution: boolean
+  risk_event?: SquareOffReport | null
 }
+type SquareOffReport = {
+  reason: 'EMERGENCY_STOP' | 'INTRADAY_SQUARE_OFF' | string
+  triggered_at: string
+  execution_mode: string
+  algo_stopped: boolean
+  closed: { instrument_identifier: string; quantity: number; exit_price: string; price_source: string; order_id?: string | null; realized_pnl?: string | null }[]
+  failed: { instrument_identifier: string; quantity: number; error: string }[]
+  cancelled_orders: string[]
+  message: string
+  event_id?: number | null
+}
+type EmergencyStopResult = Risk & { square_off?: SquareOffReport | null }
 type BrokerType = 'ANGEL_ONE' | 'ZERODHA' | 'MOTILAL_OSWAL'
 type BrokerConnection = { broker: BrokerType; display_name: string; connected: boolean; account_id_masked: string | null; token_expiry: string | null; execution_mode: string; live_trading_enabled: boolean; is_selected_for_execution: boolean; available_funds: string | null; used_margin: string | null; positions_count: number; orders_count: number; blockers: string[]; message: string }
 type MultiBrokerSummary = { selected_broker: BrokerType; execution_mode: string; live_trading_enabled: boolean; brokers: BrokerConnection[] }
@@ -329,6 +342,7 @@ export default function App() {
   type AuthState = { status: 'LOADING' | 'AUTHENTICATED' | 'UNAUTHENTICATED' | 'UNAVAILABLE'; user?: AppUser }
   const [auth, setAuth] = useState<AuthState>({ status: 'LOADING' })
   const [retryAuthCheck, setRetryAuthCheck] = useState(0)
+  const [authNotice, setAuthNotice] = useState('')
   const [screen, setScreen] = useState<'sign_in' | 'sign_up' | 'forgot' | 'reset' | 'verify'>('sign_in')
   const [token, setToken] = useState('')
 
@@ -382,17 +396,20 @@ export default function App() {
 
   if (auth.status === 'LOADING') return <div className="auth-screen"><div className="auth-card"><span className="brand-mark">N</span><p>Checking your secure session…</p></div></div>
   if (auth.status === 'UNAVAILABLE') return <div className="auth-screen"><section className="auth-card"><div className="auth-brand"><span className="brand-mark">N</span><span>NIFTY <small>SYSTEM DESK</small></span></div><h1>Can’t verify your session</h1><p className="auth-copy">The server did not confirm your session. Your sign-in state has been kept; check the connection and try again.</p><button className="primary-button auth-submit" onClick={() => setRetryAuthCheck((value) => value + 1)}>Retry connection</button><button className="auth-back" onClick={() => setAuth({ status: 'UNAUTHENTICATED' })}>Go to sign in</button></section></div>
-  if (auth.status === 'UNAUTHENTICATED') return <AuthScreen screen={screen} setScreen={setScreen} token={token} setToken={setToken} onSignedIn={(user) => setAuth({ status: 'AUTHENTICATED', user })} />
-  return <DashboardApp user={auth.user!} onSignOut={() => setAuth({ status: 'UNAUTHENTICATED' })} />
+  if (auth.status === 'UNAUTHENTICATED') return <AuthScreen screen={screen} setScreen={setScreen} token={token} setToken={setToken} externalNotice={authNotice} onSignedIn={(user) => { setAuthNotice(''); setAuth({ status: 'AUTHENTICATED', user }) }} />
+  return <DashboardApp user={auth.user!} onSignOut={(reason?: string) => { setAuthNotice(reason || ''); setAuth({ status: 'UNAUTHENTICATED' }) }} />
 }
 
-function AuthScreen({ screen, setScreen, token, setToken, onSignedIn }: {
+function AuthScreen({ screen, setScreen, token, setToken, externalNotice, onSignedIn }: {
   screen: 'sign_in' | 'sign_up' | 'forgot' | 'reset' | 'verify'
   setScreen: (screen: 'sign_in' | 'sign_up' | 'forgot' | 'reset' | 'verify') => void
-  token: string; setToken: (token: string) => void; onSignedIn: (user: AppUser) => void
+  token: string; setToken: (token: string) => void; externalNotice?: string; onSignedIn: (user: AppUser) => void
 }) {
   const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
+  const [notice, setNotice] = useState(externalNotice || '')
+  useEffect(() => {
+    if (externalNotice) setNotice(externalNotice)
+  }, [externalNotice])
   const [resetUrl, setResetUrl] = useState('')
   const [busy, setBusy] = useState(false)
   const [showPassword, setShowPassword] = useState(false)
@@ -468,7 +485,7 @@ function AuthScreen({ screen, setScreen, token, setToken, onSignedIn }: {
   </section></main>
 }
 
-function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => void }) {
+function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?: string) => void }) {
   const [page, setPage] = useState<Page>('overview')
   const [health, setHealth] = useState<Health | null>(null)
   const [liveProvider, setLiveProvider] = useState<LiveProviderStatus>({ connected: false, provider: null, status: 'disconnected', message: 'Live market data is not connected.' })
@@ -481,6 +498,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const [selected, setSelected] = useState<Selected | null>(null)
   const [contracts, setContracts] = useState<Contract[]>([])
   const [orders, setOrders] = useState<Order[]>([])
+  const sessionIstDateRef = useRef<string>(getTodayDateString())
   const [todayIstDate, setTodayIstDate] = useState<string>(() => getTodayDateString())
   const [orderHistoryDate, setOrderHistoryDate] = useState<string>(() => getTodayDateString())
   const [orderHistoryResult, setOrderHistoryResult] = useState<{ date: string; rows: Order[] } | null>(null)
@@ -492,6 +510,10 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
   const [marginHistoryError, setMarginHistoryError] = useState('')
   const [toasts, setToasts] = useState<ToastItem[]>([])
   const notifiedPositionIdsRef = useRef<Set<number>>(new Set())
+  const seenRiskEventsRef = useRef<Set<string>>(new Set())
+  const ordersHydratedRef = useRef(false)
+  const notifiedOrderFailuresRef = useRef<Set<string>>(new Set())
+  const notifiedEngineErrorsRef = useRef<Set<string>>(new Set())
   const [trades, setTrades] = useState<Trade[]>([])
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [error, setErrorState] = useState('')
@@ -512,6 +534,18 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
       }
       const last = prev[prev.length - 1]
       if (last && last.message === trimmed && last.tone === tone) {
+        return prev
+      }
+      if (
+        tone === 'error' &&
+        prev.some(
+          (item) =>
+            item.tone === 'error' &&
+            (item.message === trimmed ||
+              (item.message.length > 18 && trimmed.includes(item.message)) ||
+              (trimmed.length > 18 && item.message.includes(trimmed))),
+        )
+      ) {
         return prev
       }
       return [...prev.slice(-4), { id, message: trimmed, tone, durationMs, dedupeKey }]
@@ -733,6 +767,58 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     await Promise.allSettled(calls)
   }, [applyPortfolio])
 
+  const riskEventKey = (ev: SquareOffReport) => `${ev.reason}|${ev.triggered_at}`
+
+  const markRiskEventSeen = useCallback((ev: SquareOffReport) => {
+    const key = riskEventKey(ev)
+    seenRiskEventsRef.current.add(key)
+    try { localStorage.setItem('nifty.lastRiskEvent', key) } catch { /* storage unavailable */ }
+  }, [])
+
+  const announceSquareOff = useCallback((ev: SquareOffReport) => {
+    markRiskEventSeen(ev)
+    const title = ev.reason === 'EMERGENCY_STOP' ? '⚠ EMERGENCY STOP' : '⏰ INTRADAY SQUARE-OFF'
+    const tone: ToastTone = ev.failed?.length ? 'error' : (ev.reason === 'EMERGENCY_STOP' ? 'error' : 'success')
+    pushToast(`${title} — ${ev.message}`, tone, `risk-${riskEventKey(ev)}`)
+  }, [markRiskEventSeen, pushToast])
+
+  // Show the square-off notification produced by the server (emergency stop or square-off time)
+  useEffect(() => {
+    const ev = automationStatus?.risk_event
+    if (!ev) return
+    const key = riskEventKey(ev)
+    if (seenRiskEventsRef.current.has(key)) return
+    let lastSeen: string | null = null
+    try { lastSeen = localStorage.getItem('nifty.lastRiskEvent') } catch { lastSeen = null }
+    const ageMs = Date.now() - new Date(ev.triggered_at).getTime()
+    if (lastSeen === key || ageMs > 30 * 60 * 1000) {
+      seenRiskEventsRef.current.add(key)
+      return
+    }
+    announceSquareOff(ev)
+    void syncExecutionState(true)
+    void request<Risk>('/api/v1/risk/settings').then(applyRisk).catch(() => undefined)
+  }, [automationStatus?.risk_event, announceSquareOff, syncExecutionState, applyRisk])
+
+  const toggleEmergencyStop = useCallback(async () => {
+    const activating = !risk?.emergency_stop
+    setSaving(true); setError(''); setNotice('')
+    try {
+      const updated = await request<EmergencyStopResult>('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: activating }) })
+      applyRisk(updated)
+      if (activating && updated.square_off) {
+        announceSquareOff(updated.square_off)
+      } else if (!activating) {
+        setNotice('Emergency stop reset. Start the algo again manually when ready.')
+      }
+      await syncExecutionState(true)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Emergency stop request failed')
+    } finally {
+      setSaving(false)
+    }
+  }, [risk?.emergency_stop, applyRisk, announceSquareOff, syncExecutionState, setError, setNotice])
+
   useEffect(() => { void refresh() }, [refresh])
 
   // Sync simultaneous CE & PE live premiums when strikes/expiry change or feed runs
@@ -773,6 +859,10 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
     const syncToday = () => {
       const next = getTodayDateString()
       setTodayIstDate((prev) => (prev === next ? prev : next))
+      if (next !== sessionIstDateRef.current) {
+        void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined)
+        onSignOut('Daily session expired at 12:00 AM IST. Please sign in again.')
+      }
     }
     const timer = setTimeout(syncToday, msUntilNextIstMidnight())
     const interval = setInterval(syncToday, 30000)
@@ -780,7 +870,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
       clearTimeout(timer)
       clearInterval(interval)
     }
-  }, [todayIstDate])
+  }, [todayIstDate, onSignOut])
 
   useEffect(() => {
     if (page !== 'orders') return
@@ -843,7 +933,12 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
         await refresh()
       }
     }
-    catch (reason) { setError(reason instanceof Error ? reason.message : 'The request could not be completed') }
+    catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'The request could not be completed')
+      if (after) {
+        try { await after() } catch { /* ignore post-error sync errors */ }
+      }
+    }
     finally { setSaving(false) }
   }
 
@@ -1049,6 +1144,65 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
       )
     }
   }, [portfolio?.open_positions, pushToast])
+
+  useEffect(() => {
+    if (loading) return
+    if (!ordersHydratedRef.current) {
+      ordersHydratedRef.current = true
+      for (const ord of orders) {
+        if (ord.status === 'REJECTED' || ord.status === 'CANCELLED') {
+          notifiedOrderFailuresRef.current.add(`${ord.order_id}:${ord.status}`)
+        }
+      }
+      return
+    }
+
+    for (const ord of orders) {
+      if (ord.status !== 'REJECTED' && ord.status !== 'CANCELLED') continue
+      const key = `${ord.order_id}:${ord.status}`
+      if (notifiedOrderFailuresRef.current.has(key)) continue
+      notifiedOrderFailuresRef.current.add(key)
+
+      const reason = ord.rejection_reason?.trim()
+      if (ord.status === 'CANCELLED') {
+        pushToast(
+          `Order cancelled (${ord.side} ${ord.instrument_identifier})${reason ? ` — ${reason}` : '.'}`,
+          'error',
+          `ord-fail-${key}`,
+        )
+      } else if (reason && /insufficient|capital|funds|exceeds available/i.test(reason)) {
+        pushToast(
+          `Order invalid (Insufficient available capital) — ${ord.side} ${ord.instrument_identifier}: ${reason}`,
+          'error',
+          `ord-fail-${key}`,
+        )
+      } else {
+        pushToast(
+          `Order rejected — ${ord.side} ${ord.instrument_identifier}: ${reason || 'Rejected by execution / risk rules.'}`,
+          'error',
+          `ord-fail-${key}`,
+        )
+      }
+    }
+  }, [orders, loading, pushToast])
+
+  useEffect(() => {
+    const candidates = [
+      automationStatus?.ce_setup?.status_message,
+      automationStatus?.pe_setup?.status_message,
+      automationStatus?.three_candle_setup?.status_message,
+    ]
+    for (const rawMsg of candidates) {
+      if (!rawMsg) continue
+      const msg = rawMsg.trim()
+      if (!/(rejected|blocked|invalid\s*\(|live order failed|live .* unavailable|insufficient available capital)/i.test(msg)) {
+        continue
+      }
+      if (notifiedEngineErrorsRef.current.has(msg)) continue
+      notifiedEngineErrorsRef.current.add(msg)
+      pushToast(msg, 'error', `engine-err-${msg}`)
+    }
+  }, [automationStatus, pushToast])
 
   const nav: Array<[Page, string, string]> = [
     ['overview', 'Overview', '⌂'],
@@ -1646,10 +1800,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                     type="button"
                     className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'}
                     disabled={saving}
-                    onClick={() => void runAction(async () => {
-                      const updated = await request<Risk>('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) })
-                      applyRisk(updated)
-                    }, risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.', () => undefined)}
+                    onClick={() => void toggleEmergencyStop()}
                   >
                     {risk?.emergency_stop ? 'Reset Emergency' : '⚠ Emergency Stop'}
                   </button>
@@ -2112,7 +2263,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                       <div className="broker-meta-item"><span>Used Margin:</span><strong>{money(b.used_margin)}</strong></div>
                       <div className="broker-meta-item"><span>Open Positions:</span><strong>{b.positions_count}</strong></div>
                       <div className="broker-meta-item"><span>Orders Today:</span><strong>{b.orders_count}</strong></div>
-                      <div className="broker-meta-item"><span>Session Valid:</span><strong>{b.token_expiry ? dateTime(b.token_expiry) : 'No active token'}</strong></div>
+                      <div className="broker-meta-item"><span>Session Valid:</span><strong>{b.connected ? 'Persistent (Until Disconnected)' : b.token_expiry ? dateTime(b.token_expiry) : 'No active token'}</strong></div>
                     </div>
                     <div className="notice-strip" style={{ fontSize: 10, marginTop: 8 }}>{b.message}</div>
                   </div>
@@ -2279,10 +2430,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
                 <Guard label="Open positions" value="Concurrent CE + PE (max 1 CE + 1 PE)" />
                 <Guard label="Emergency stop" value={risk?.emergency_stop ? 'ACTIVE (TRADING BLOCKED)' : 'Inactive'} />
               </div>
-              <button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} style={{ marginTop: '16px' }} disabled={saving} onClick={() => void runAction(async () => {
-                const updated = await request<Risk>('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) })
-                applyRisk(updated)
-              }, risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.', () => undefined)}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Activate emergency stop'}</button>
+              <button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} style={{ marginTop: '16px' }} disabled={saving} onClick={() => void toggleEmergencyStop()}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Activate emergency stop'}</button>
             </section>
           </div>
         )}
@@ -2472,7 +2620,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
             </section>
           )
         })()}
-        {page === 'system' && <div className="settings-grid"><section className="panel full-panel"><span className="eyebrow">SYSTEM CONNECTIONS</span><h2>Service status</h2><div className="guardrail-list"><Guard label="API" value={health?.status === 'ok' ? 'Connected' : error ? 'Unavailable' : 'Checking'} /><Guard label="Database" value={health?.database ?? 'Checking'} /><Guard label="Execution mode" value={multiBrokers?.execution_mode ?? 'PAPER'} /><Guard label="Algorithm" value="Stopped" /><Guard label="Market data" value={liveProvider.connected ? 'Connected' : 'LIVE DATA NOT CONNECTED'} /></div><button className="secondary-button" onClick={() => void refresh()} disabled={loading}>{loading ? 'Checking…' : 'Refresh connections'}</button></section><section className="panel full-panel"><span className="eyebrow">ORDER SAFETY</span><h2>Live execution safeguards</h2><div className="guardrail-list"><Guard label="Mode" value="PAPER only" /><Guard label="Live broker requests" value="Disabled" /><Guard label="Emergency stop" value={risk?.emergency_stop ? 'Active' : 'Inactive'} /></div><button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} disabled={saving} onClick={() => void runAction(async () => { const updated = await request<Risk>('/api/v1/risk/emergency-stop', { method: 'PUT', body: JSON.stringify({ active: !risk?.emergency_stop }) }); applyRisk(updated); }, risk?.emergency_stop ? 'Emergency stop reset.' : 'Emergency stop activated.', () => undefined)}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Emergency Stop'}</button></section><section className="panel full-panel log-panel"><div className="panel-head"><div><span className="eyebrow">PERSISTED AUDIT EVENTS</span><h2>System logs</h2></div><button className="text-action" onClick={() => void request<LogEntry[]>('/api/v1/system/logs?limit=200').then(setLogs).catch((reason) => setError(reason instanceof Error ? reason.message : 'Could not load system logs'))}>Refresh logs ↻</button></div>{logs.length ? <div className="log-list">{logs.map((log) => <article className="log-entry" key={log.id}><span className={`log-level ${log.severity.toLowerCase()}`}>{log.severity}</span><div className="log-copy"><div><strong>{log.event.replaceAll('_', ' ')}</strong><span>{log.category}</span></div><p>{log.message}</p>{log.instrument_identifier && <small>{log.instrument_identifier}</small>}</div><time>{dateTime(log.created_at)}</time></article>)}</div> : <Empty title="No audit events recorded" detail="User settings, market data imports, contract selection, and paper execution activity will appear here." />}</section></div>}
+        {page === 'system' && <div className="settings-grid"><section className="panel full-panel"><span className="eyebrow">SYSTEM CONNECTIONS</span><h2>Service status</h2><div className="guardrail-list"><Guard label="API" value={health?.status === 'ok' ? 'Connected' : error ? 'Unavailable' : 'Checking'} /><Guard label="Database" value={health?.database ?? 'Checking'} /><Guard label="Execution mode" value={multiBrokers?.execution_mode ?? 'PAPER'} /><Guard label="Algorithm" value="Stopped" /><Guard label="Market data" value={liveProvider.connected ? 'Connected' : 'LIVE DATA NOT CONNECTED'} /></div><button className="secondary-button" onClick={() => void refresh()} disabled={loading}>{loading ? 'Checking…' : 'Refresh connections'}</button></section><section className="panel full-panel"><span className="eyebrow">ORDER SAFETY</span><h2>Live execution safeguards</h2><div className="guardrail-list"><Guard label="Mode" value="PAPER only" /><Guard label="Live broker requests" value="Disabled" /><Guard label="Emergency stop" value={risk?.emergency_stop ? 'Active' : 'Inactive'} /></div><button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} disabled={saving} onClick={() => void toggleEmergencyStop()}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Emergency Stop'}</button></section><section className="panel full-panel log-panel"><div className="panel-head"><div><span className="eyebrow">PERSISTED AUDIT EVENTS</span><h2>System logs</h2></div><button className="text-action" onClick={() => void request<LogEntry[]>('/api/v1/system/logs?limit=200').then(setLogs).catch((reason) => setError(reason instanceof Error ? reason.message : 'Could not load system logs'))}>Refresh logs ↻</button></div>{logs.length ? <div className="log-list">{logs.map((log) => <article className="log-entry" key={log.id}><span className={`log-level ${log.severity.toLowerCase()}`}>{log.severity}</span><div className="log-copy"><div><strong>{log.event.replaceAll('_', ' ')}</strong><span>{log.category}</span></div><p>{log.message}</p>{log.instrument_identifier && <small>{log.instrument_identifier}</small>}</div><time>{dateTime(log.created_at)}</time></article>)}</div> : <Empty title="No audit events recorded" detail="User settings, market data imports, contract selection, and paper execution activity will appear here." />}</section></div>}
         <footer className="page-footer"><span>Paper environment · live order execution disabled</span><span>{loading ? 'Updating…' : `Updated ${new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}`}</span></footer>
       </section>
     </main>
@@ -2484,7 +2632,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: () => voi
 function Metric({ label, value, detail, positive }: { label: string; value: string; detail: string; positive?: boolean }) { return <article className="metric-card"><div className="metric-top"><span>{label}</span><i className="metric-icon">↗</i></div><strong className={positive == null ? '' : positive ? 'positive' : 'negative'}>{value}</strong><small>{detail}</small></article> }
 function Guard({ label, value }: { label: string; value: string }) { return <div className="guard-row"><span>{label}</span><strong>{value}</strong></div> }
 function Field({ label, value, onChange, placeholder, type = 'number', required = false }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; type?: string; required?: boolean }) { return <label className="field"><span>{label}</span><input type={type} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} required={required} min={type === 'number' ? '0' : undefined} step={type === 'number' ? 'any' : undefined} /></label> }
-function Status({ value }: { value: string }) { return <span className={`status-badge ${value.toLowerCase()}`}>{value.replace('_', ' ')}</span> }
+function Status({ value, title }: { value: string; title?: string }) { return <span className={`status-badge ${value.toLowerCase()}`} title={title}>{value.replace('_', ' ')}</span> }
 function OrdersTable({
   rows,
   broker = 'ANGEL_ONE',
@@ -2526,7 +2674,7 @@ function OrdersTable({
               <td><span className={`side ${r.side.toLowerCase()}`}>{r.side}</span></td>
               <td>{r.filled_quantity > 0 ? `${r.filled_quantity} / ${r.requested_quantity}` : r.requested_quantity}</td>
               <td style={{ fontWeight: 600, color: '#f3f6fa' }}>{money(r.average_fill_price ?? r.reference_price)}</td>
-              <td><Status value={r.status} /></td>
+              <td><Status value={r.status} title={r.rejection_reason ?? undefined} /></td>
               {expanded && <td>{r.trigger_price ? `₹${r.trigger_price}` : '—'}</td>}
               {expanded && <td>{money(r.charges ?? '0.00')}</td>}
               <td style={{ fontSize: '10px', color: '#636f82' }}>{dateTime(r.created_at)}</td>

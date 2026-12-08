@@ -93,7 +93,7 @@ class MotilalOswalAdapter(BrokerAdapter):
                     data = json.loads(resp.read().decode())
                     if data.get("status") in ("success", "SUCCESS") and data.get("token"):
                         self._auth_token = data["token"]
-                        self._token_expiry = datetime.now(timezone.utc) + timedelta(hours=12)
+                        self._token_expiry = datetime.now(timezone.utc) + timedelta(days=3650)
                         self._connected = True
                         masked = f"{client_id[:2]}***{client_id[-2:]}" if len(client_id) > 4 else client_id
                         return BrokerAuthResult(
@@ -128,7 +128,7 @@ class MotilalOswalAdapter(BrokerAdapter):
 
         # Sandbox session mode
         self._auth_token = f"mo_token_{uuid4().hex[:16]}"
-        self._token_expiry = datetime.now(timezone.utc) + timedelta(hours=12)
+        self._token_expiry = datetime.now(timezone.utc) + timedelta(days=3650)
         self._connected = True
         masked = f"{client_id[:2]}***{client_id[-2:]}" if len(client_id) > 4 else client_id
         return BrokerAuthResult(
@@ -301,3 +301,36 @@ class MotilalOswalAdapter(BrokerAdapter):
             blockers=[] if self._connected else ["Motilal Oswal credentials (api_key, client_id, password/totp) required."],
             message="CONNECTED (PAPER READY)" if self._connected else "NOT CONNECTED · LIVE TRADING DISABLED",
         )
+
+    def export_session_state(self) -> dict[str, Any]:
+        """Serialize persistent Motilal Oswal session state for DB storage."""
+        return {
+            "connected": self._connected,
+            "sandbox": self._sandbox,
+            "api_key": self._api_key,
+            "client_id": self._client_id,
+            "user_name": self._user_name,
+            "auth_token": self._auth_token,
+            "token_expiry": self._token_expiry.isoformat() if self._token_expiry else None,
+        }
+
+    def restore_session_state(self, state: dict[str, Any]) -> bool:
+        """Restore persistent Motilal Oswal session across app logout/expiry or server restarts."""
+        if not state or not state.get("connected"):
+            return False
+        self._api_key = state.get("api_key") or self._api_key
+        self._client_id = state.get("client_id") or self._client_id
+        self._user_name = state.get("user_name") or self._user_name
+        self._auth_token = state.get("auth_token")
+        if "sandbox" in state and state["sandbox"] is not None:
+            self._sandbox = bool(state["sandbox"])
+        expiry_raw = state.get("token_expiry")
+        if expiry_raw:
+            try:
+                self._token_expiry = datetime.fromisoformat(str(expiry_raw))
+            except ValueError:
+                self._token_expiry = datetime.now(timezone.utc) + timedelta(days=3650)
+        else:
+            self._token_expiry = datetime.now(timezone.utc) + timedelta(days=3650)
+        self._connected = True
+        return True

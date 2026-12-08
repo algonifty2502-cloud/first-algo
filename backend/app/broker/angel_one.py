@@ -7,6 +7,7 @@ import json
 import logging
 import struct
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -143,7 +144,7 @@ class AngelOneAdapter(BrokerAdapter):
                         self._jwt_token = tokens.get("jwtToken")
                         self._refresh_token = tokens.get("refreshToken")
                         self._feed_token = tokens.get("feedToken")
-                        self._token_expiry = datetime.now(timezone.utc) + timedelta(hours=24)
+                        self._token_expiry = datetime.now(timezone.utc) + timedelta(days=3650)
                         self._connected = True
                         self._live_authenticated = True
                         masked = f"{client_code[:2]}***{client_code[-2:]}" if len(client_code) > 4 else client_code
@@ -198,7 +199,7 @@ class AngelOneAdapter(BrokerAdapter):
         if self._sandbox:
             self._jwt_token = f"ao_sim_jwt_{uuid4().hex[:12]}"
             self._feed_token = f"ao_sim_feed_{uuid4().hex[:12]}"
-            self._token_expiry = datetime.now(timezone.utc) + timedelta(hours=24)
+            self._token_expiry = datetime.now(timezone.utc) + timedelta(days=3650)
             self._connected = True
             masked = f"{client_code[:2]}***{client_code[-2:]}" if len(client_code) > 4 else client_code
             return BrokerAuthResult(
@@ -216,6 +217,46 @@ class AngelOneAdapter(BrokerAdapter):
             error="CREDENTIALS_INCOMPLETE",
         )
 
+    def _refresh_jwt_token(self) -> bool:
+        """Refresh Angel One JWT using saved refresh_token without requiring manual re-login."""
+        if not self._refresh_token or not self._api_key:
+            return False
+        try:
+            settings = get_settings()
+            static_ip = settings.angel_one_static_ip or "106.215.155.225"
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "X-UserType": "USER",
+                "X-SourceID": "WEB",
+                "X-ClientLocalIP": "127.0.0.1",
+                "X-ClientPublicIP": static_ip,
+                "X-MACAddress": "fe80::1",
+                "X-PrivateKey": self._api_key,
+            }
+            if self._jwt_token:
+                headers["Authorization"] = (
+                    self._jwt_token if self._jwt_token.startswith("Bearer ") else f"Bearer {self._jwt_token}"
+                )
+            req = urllib.request.Request(
+                f"{self.BASE_URL}/rest/auth/angelbroking/jwt/v1/generateTokens",
+                data=json.dumps({"refreshToken": self._refresh_token}).encode(),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode())
+                if data.get("status") and data.get("data"):
+                    tokens = data["data"]
+                    self._jwt_token = tokens.get("jwtToken") or self._jwt_token
+                    self._refresh_token = tokens.get("refreshToken") or self._refresh_token
+                    self._feed_token = tokens.get("feedToken") or self._feed_token
+                    self._token_expiry = datetime.now(timezone.utc) + timedelta(days=3650)
+                    return True
+        except Exception as exc:
+            logger.warning("Angel One JWT token refresh failed: %s", exc)
+        return False
+
     def _smartapi_request(self, path: str, payload: dict | None = None, method: str = "GET") -> dict[str, Any]:
         """Execute an authenticated request against official Angel One SmartAPI endpoints."""
         if not self._connected or not self._jwt_token or not self._api_key:
@@ -223,29 +264,41 @@ class AngelOneAdapter(BrokerAdapter):
 
         settings = get_settings()
         static_ip = settings.angel_one_static_ip or "106.215.155.225"
-        auth_header = self._jwt_token if self._jwt_token.startswith("Bearer ") else f"Bearer {self._jwt_token}"
 
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Authorization": auth_header,
-            "X-PrivateKey": self._api_key,
-            "X-UserType": "USER",
-            "X-SourceID": "WEB",
-            "X-ClientLocalIP": "127.0.0.1",
-            "X-ClientPublicIP": static_ip,
-            "X-MACAddress": "fe80::1",
-        }
+        def _do_request() -> dict[str, Any]:
+            assert self._jwt_token is not None and self._api_key is not None
+            auth_header = self._jwt_token if self._jwt_token.startswith("Bearer ") else f"Bearer {self._jwt_token}"
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": auth_header,
+                "X-PrivateKey": self._api_key,
+                "X-UserType": "USER",
+                "X-SourceID": "WEB",
+                "X-ClientLocalIP": "127.0.0.1",
+                "X-ClientPublicIP": static_ip,
+                "X-MACAddress": "fe80::1",
+            }
+            data_bytes = json.dumps(payload).encode() if payload is not None else None
+            req = urllib.request.Request(
+                f"{self.BASE_URL}{path}",
+                data=data_bytes,
+                headers=headers,
+                method=method,
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read().decode())
 
-        data_bytes = json.dumps(payload).encode() if payload is not None else None
-        req = urllib.request.Request(
-            f"{self.BASE_URL}{path}",
-            data=data_bytes,
-            headers=headers,
-            method=method,
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode())
+        try:
+            data = _do_request()
+            err_code = str(data.get("errorcode") or "")
+            if err_code in {"AG8001", "AB1010"} and self._refresh_token and self._refresh_jwt_token():
+                data = _do_request()
+            return data
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and self._refresh_token and self._refresh_jwt_token():
+                return _do_request()
+            raise
 
     def fetch_profile(self) -> dict[str, Any]:
         """Fetch actual user profile from Angel One."""
@@ -504,3 +557,42 @@ class AngelOneAdapter(BrokerAdapter):
             blockers=[] if self._connected else ["Angel One SmartAPI credentials (api_key, client_code, totp) not authenticated."],
             message="CONNECTED (LIVE FEED AUTHENTICATED)" if self._connected and self._live_authenticated else "CONNECTED (PAPER READY)" if self._connected else "NOT CONNECTED · LIVE TRADING DISABLED",
         )
+
+    def export_session_state(self) -> dict[str, Any]:
+        """Serialize persistent broker session credentials/tokens for DB storage."""
+        return {
+            "connected": self._connected,
+            "sandbox": self._sandbox,
+            "live_authenticated": self._live_authenticated,
+            "api_key": self._api_key,
+            "client_code": self._client_code,
+            "client_name": self._client_name,
+            "jwt_token": self._jwt_token,
+            "refresh_token": self._refresh_token,
+            "feed_token": self._feed_token,
+            "token_expiry": self._token_expiry.isoformat() if self._token_expiry else None,
+        }
+
+    def restore_session_state(self, state: dict[str, Any]) -> bool:
+        """Restore persistent broker session across app logout/expiry or server restarts."""
+        if not state or not state.get("connected"):
+            return False
+        self._api_key = state.get("api_key") or self._api_key
+        self._client_code = state.get("client_code") or self._client_code
+        self._client_name = state.get("client_name") or self._client_name
+        self._jwt_token = state.get("jwt_token")
+        self._refresh_token = state.get("refresh_token")
+        self._feed_token = state.get("feed_token")
+        self._live_authenticated = bool(state.get("live_authenticated", False))
+        if "sandbox" in state and state["sandbox"] is not None:
+            self._sandbox = bool(state["sandbox"])
+        expiry_raw = state.get("token_expiry")
+        if expiry_raw:
+            try:
+                self._token_expiry = datetime.fromisoformat(str(expiry_raw))
+            except ValueError:
+                self._token_expiry = datetime.now(timezone.utc) + timedelta(days=3650)
+        else:
+            self._token_expiry = datetime.now(timezone.utc) + timedelta(days=3650)
+        self._connected = True
+        return True

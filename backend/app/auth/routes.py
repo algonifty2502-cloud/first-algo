@@ -7,11 +7,12 @@ import re
 import secrets
 import smtplib
 import threading
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time as dt_time, timedelta
 from email.message import EmailMessage
 from typing import Annotated
 from uuid import uuid4
 import time
+from zoneinfo import ZoneInfo
 
 import jwt
 from argon2 import PasswordHasher, Type
@@ -32,10 +33,11 @@ router = APIRouter(prefix="/api/v1/auth", tags=["authentication"])
 settings = get_settings()
 hasher = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=2, type=Type.ID)
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+MARKET_TZ = ZoneInfo("Asia/Kolkata")
 _AUTH_CACHE_TTL_SECONDS = 3.0
 _AUTH_CACHE_LOCK = threading.Lock()
-# Maps (sid, sub) -> (cached_at_monotonic, expires_at, user_snapshot_dict)
-_AUTH_CACHE: dict[tuple[str, str], tuple[float, datetime, dict[str, object]]] = {}
+# Maps (sid, sub) -> (cached_at_monotonic, expires_at, created_at, user_snapshot_dict)
+_AUTH_CACHE: dict[tuple[str, str], tuple[float, datetime, datetime, dict[str, object]]] = {}
 
 
 def _evict_auth_cache(sid: str | None = None, user_id: str | None = None) -> None:
@@ -101,6 +103,21 @@ def _expired(value: datetime) -> bool:
     return _as_utc(value) <= _now()
 
 
+def _next_ist_midnight_utc(now_utc: datetime | None = None) -> datetime:
+    """Return the upcoming 12:00 AM IST midnight boundary converted to UTC."""
+    cur = now_utc or _now()
+    cur_ist = _as_utc(cur).astimezone(MARKET_TZ)
+    next_midnight_ist = datetime.combine(cur_ist.date() + timedelta(days=1), dt_time.min, tzinfo=MARKET_TZ)
+    return next_midnight_ist.astimezone(UTC)
+
+
+def _same_ist_day(created_at: datetime | None, now_utc: datetime | None = None) -> bool:
+    if created_at is None:
+        return True
+    cur = now_utc or _now()
+    return _as_utc(created_at).astimezone(MARKET_TZ).date() == _as_utc(cur).astimezone(MARKET_TZ).date()
+
+
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -136,13 +153,24 @@ def _public_user(user: UserRecord) -> dict:
             "email": user.email, "role": user.role}
 
 
-def _cookies(response: Response, access: str, refresh: str, csrf: str) -> None:
+def _cookies(
+    response: Response,
+    access: str,
+    refresh: str,
+    csrf: str,
+    session_expires_at: datetime | None = None,
+) -> None:
     common = {"secure": settings.auth_cookie_secure, "samesite": settings.auth_cookie_samesite,
               "path": "/", "domain": None}
+    day_max_age = (
+        max(1, int((_as_utc(session_expires_at) - _now()).total_seconds()))
+        if session_expires_at is not None
+        else settings.auth_refresh_days * 86400
+    )
     response.set_cookie("nifty_access", access, httponly=True, max_age=settings.auth_access_minutes * 60, **common)
-    response.set_cookie("nifty_refresh", refresh, httponly=True, max_age=settings.auth_refresh_days * 86400, **common)
-    response.set_cookie("nifty_csrf", csrf, httponly=False, max_age=settings.auth_refresh_days * 86400, **common)
-    response.set_cookie("nifty_logged_in", "1", httponly=False, max_age=settings.auth_refresh_days * 86400, **common)
+    response.set_cookie("nifty_refresh", refresh, httponly=True, max_age=day_max_age, **common)
+    response.set_cookie("nifty_csrf", csrf, httponly=False, max_age=day_max_age, **common)
+    response.set_cookie("nifty_logged_in", "1", httponly=False, max_age=day_max_age, **common)
 
 
 def _clear_cookies(response: Response) -> None:
@@ -202,13 +230,23 @@ def _rate_limit(db: Session, scope: str, value: str, maximum: int, window_second
     db.commit()
 
 
-def _session_pair(db: Session, user: UserRecord) -> tuple[str, str]:
+def _session_pair(
+    db: Session,
+    user: UserRecord,
+    session_expires_at: datetime | None = None,
+) -> tuple[str, str, datetime]:
     sid, refresh_jti = str(uuid4()), str(uuid4())
-    refresh = _jwt(user, sid, "refresh", timedelta(days=settings.auth_refresh_days), refresh_jti)
+    now = _now()
+    midnight_exp = _as_utc(session_expires_at) if session_expires_at is not None else _next_ist_midnight_utc(now)
+    expires_at = min(now + timedelta(days=settings.auth_refresh_days), midnight_exp)
+    refresh_ttl = max(timedelta(seconds=1), expires_at - now)
+    access_ttl = min(timedelta(minutes=settings.auth_access_minutes), refresh_ttl)
+
+    refresh = _jwt(user, sid, "refresh", refresh_ttl, refresh_jti)
     db.add(AuthSessionRecord(id=sid, user_id=user.id, jti=refresh_jti, hashed_refresh_token=_digest(refresh),
-                             expires_at=_now() + timedelta(days=settings.auth_refresh_days)))
-    access = _jwt(user, sid, "access", timedelta(minutes=settings.auth_access_minutes))
-    return access, refresh
+                             expires_at=expires_at))
+    access = _jwt(user, sid, "access", access_ttl)
+    return access, refresh, expires_at
 
 
 async def require_authenticated_user(request: Request, db: Session = Depends(get_db)) -> UserRecord:
@@ -231,8 +269,8 @@ async def require_authenticated_user(request: Request, db: Session = Depends(get
         with _AUTH_CACHE_LOCK:
             cached = _AUTH_CACHE.get(cache_key)
         if cached and (now_mono - cached[0]) <= _AUTH_CACHE_TTL_SECONDS:
-            _, exp_dt, snap = cached
-            if not _expired(exp_dt) and snap["is_active"]:
+            _, exp_dt, created_dt, snap = cached
+            if not _expired(exp_dt) and _same_ist_day(created_dt) and snap["is_active"]:
                 user_obj = UserRecord(
                     id=str(snap["id"]),
                     full_name=str(snap["full_name"]),
@@ -252,15 +290,23 @@ async def require_authenticated_user(request: Request, db: Session = Depends(get
         .where(AuthSessionRecord.id == sid, UserRecord.id == sub)
     ).first()
     session_row, user = row if row else (None, None)
-    if not session_row or session_row.revoked_at or _expired(session_row.expires_at) or not user or not user.is_active:
+    if (
+        not session_row
+        or session_row.revoked_at
+        or _expired(session_row.expires_at)
+        or not _same_ist_day(session_row.created_at)
+        or not user
+        or not user.is_active
+    ):
         _evict_auth_cache(sid=sid, user_id=sub)
-        raise HTTPException(status_code=401, detail="Authentication required")
+        raise HTTPException(status_code=401, detail="Daily session expired. Please sign in again.")
 
     if use_cache:
         with _AUTH_CACHE_LOCK:
             _AUTH_CACHE[cache_key] = (
                 time.monotonic(),
                 session_row.expires_at,
+                session_row.created_at,
                 {
                     "id": user.id,
                     "full_name": user.full_name,
@@ -312,9 +358,9 @@ def login(body: LoginBody, request: Request, response: Response, db: Session = D
     if not user or not valid or not user.is_active:
         raise HTTPException(status_code=401, detail="Client ID or password is incorrect")
     user.last_login_at = _now()
-    access, refresh = _session_pair(db, user)
+    access, refresh, expires_at = _session_pair(db, user)
     db.commit()
-    _cookies(response, access, refresh, secrets.token_urlsafe(32))
+    _cookies(response, access, refresh, secrets.token_urlsafe(32), session_expires_at=expires_at)
     return {"user": _public_user(user)}
 
 
@@ -331,12 +377,20 @@ def refresh(request: Request, response: Response, db: Session = Depends(get_db))
         _clear_cookies(response)
         raise HTTPException(status_code=401, detail="Session has expired. Sign in again.")
     user = db.get(UserRecord, claims["sub"])
-    if not row or row.jti != claims["jti"] or row.hashed_refresh_token != _digest(raw) or _expired(row.expires_at) or not user or not user.is_active:
+    if (
+        not row
+        or row.jti != claims["jti"]
+        or row.hashed_refresh_token != _digest(raw)
+        or _expired(row.expires_at)
+        or not _same_ist_day(row.created_at)
+        or not user
+        or not user.is_active
+    ):
         _clear_cookies(response)
-        raise HTTPException(status_code=401, detail="Authentication required")
+        raise HTTPException(status_code=401, detail="Daily session expired at 12:00 AM IST. Sign in again.")
     row.revoked_at = _now()
-    access, new_refresh = _session_pair(db, user)
-    _cookies(response, access, new_refresh, secrets.token_urlsafe(32))
+    access, new_refresh, expires_at = _session_pair(db, user, session_expires_at=row.expires_at)
+    _cookies(response, access, new_refresh, secrets.token_urlsafe(32), session_expires_at=expires_at)
     db.commit()
     _evict_auth_cache(sid=claims["sid"])
     return {"user": _public_user(user)}
@@ -370,12 +424,11 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)) 
             row.revoked_at = _now()
             db.commit()
 
-    # Clear user-scoped in-memory state on logout
+    # Preserve connected multi-broker accounts across daily login resets and manual sign-outs;
+    # broker connections stay active until the user explicitly disconnects them in Multi-Broker.
     if user_id:
         try:
-            from app.broker.registry import clear_user_broker_registry
             from app.strategy.user_strategy_registry import clear_user_strategy_engine
-            clear_user_broker_registry(user_id)
             clear_user_strategy_engine(user_id)
         except Exception:
             pass

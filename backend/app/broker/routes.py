@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.broker.base import BrokerType
+from app.broker.crypto import encrypt_broker_session
 from app.broker.models import BrokerAccountConfigRecord
 from app.broker.registry import get_user_broker_registry, multi_broker_registry
 from app.db import get_db
@@ -42,7 +43,7 @@ class EnableLiveTradingRequest(BaseModel):
 def get_multi_broker_summary(db: Session = Depends(get_db)) -> dict[str, Any]:
     """Retrieve connection and status summary for Angel One, Zerodha, and Motilal Oswal for the authenticated user."""
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
-    registry = get_user_broker_registry(user_id)
+    registry = get_user_broker_registry(user_id, db=db)
     return registry.get_summary()
 
 
@@ -50,7 +51,7 @@ def get_multi_broker_summary(db: Session = Depends(get_db)) -> dict[str, Any]:
 def set_active_broker(body: SetActiveBrokerRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
     """Select the active execution broker for the authenticated user."""
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
-    registry = get_user_broker_registry(user_id)
+    registry = get_user_broker_registry(user_id, db=db)
     try:
         res = registry.set_selected_broker(body.broker)
         # Persist active route preference in DB (ensure only 1 broker is active route for this user)
@@ -82,7 +83,7 @@ def enable_live_trading(
 ) -> dict[str, Any]:
     """Enable LIVE trading for the authenticated user's selected broker."""
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
-    registry = get_user_broker_registry(user_id)
+    registry = get_user_broker_registry(user_id, db=db)
     req = body or EnableLiveTradingRequest(confirmation=False)
     if not req.confirmation:
         raise HTTPException(status_code=409, detail="Explicit user confirmation flag required to enable live trading.")
@@ -107,7 +108,7 @@ def disable_live_trading(
 ) -> dict[str, Any]:
     """Revert authenticated user's execution mode back to safe PAPER trading."""
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
-    registry = get_user_broker_registry(user_id)
+    registry = get_user_broker_registry(user_id, db=db)
     res = registry.disable_live_trading()
     if user_id:
         active_b = registry.selected_broker.value
@@ -131,7 +132,7 @@ def connect_broker(
 ) -> dict[str, Any]:
     """Authenticate and connect to a specific broker for the authenticated user."""
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
-    registry = get_user_broker_registry(user_id)
+    registry = get_user_broker_registry(user_id, db=db)
     try:
         adapter = registry.get_adapter(broker_type)
         credentials = {
@@ -148,11 +149,13 @@ def connect_broker(
         if not result.success:
             raise HTTPException(status_code=400, detail=result.message)
 
-        # Persist connection state for this user
+        # Persist connection state & encrypted tokens for this user (stays connected until manually disconnected)
         if user_id:
             masked_key = f"{body.api_key[:4]}...{body.api_key[-4:]}" if len(body.api_key) > 8 else "****"
             cfg = db.scalar(select(BrokerAccountConfigRecord).where(BrokerAccountConfigRecord.broker == broker_type.value))
             client_code_val = getattr(result, "account_id_masked", None) or body.client_code
+            export_fn = getattr(adapter, "export_session_state", None)
+            encrypted_blob = encrypt_broker_session(export_fn()) if callable(export_fn) else None
             if cfg is None:
                 cfg = BrokerAccountConfigRecord(
                     user_id=user_id,
@@ -161,6 +164,7 @@ def connect_broker(
                     api_key_masked=masked_key,
                     connected=True,
                     token_expiry=result.token_expiry,
+                    encrypted_session_json=encrypted_blob,
                 )
                 db.add(cfg)
             else:
@@ -168,6 +172,7 @@ def connect_broker(
                 cfg.api_key_masked = masked_key
                 cfg.connected = True
                 cfg.token_expiry = result.token_expiry
+                cfg.encrypted_session_json = encrypted_blob
             db.commit()
 
         if broker_type == BrokerType.ANGEL_ONE and result.success:
@@ -186,17 +191,22 @@ def connect_broker(
 def disconnect_broker(broker_type: BrokerType, db: Session = Depends(get_db)) -> dict[str, Any]:
     """Disconnect and invalidate session for a broker for the authenticated user."""
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
-    registry = get_user_broker_registry(user_id)
+    registry = get_user_broker_registry(user_id, db=db)
     try:
         adapter = registry.get_adapter(broker_type)
         adapter.disconnect()
+        if registry.selected_broker == broker_type and registry.is_live_trading_enabled():
+            registry.disable_live_trading()
 
-        # Update persisted DB config
+        # Update persisted DB config (explicit manual disconnect clears saved session)
         if user_id:
             cfg = db.scalar(select(BrokerAccountConfigRecord).where(BrokerAccountConfigRecord.broker == broker_type.value))
             if cfg:
                 cfg.connected = False
                 cfg.token_expiry = None
+                cfg.encrypted_session_json = None
+                cfg.live_trading_enabled = False
+                cfg.execution_mode = "PAPER"
                 db.commit()
 
         if broker_type == BrokerType.ANGEL_ONE:
@@ -219,7 +229,7 @@ def disconnect_broker(broker_type: BrokerType, db: Session = Depends(get_db)) ->
 def test_broker_connection(broker_type: BrokerType, db: Session = Depends(get_db)) -> dict[str, Any]:
     """Test API connection and handshake with broker for the authenticated user."""
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
-    registry = get_user_broker_registry(user_id)
+    registry = get_user_broker_registry(user_id, db=db)
     try:
         adapter = registry.get_adapter(broker_type)
         return adapter.test_connection()
@@ -230,7 +240,7 @@ def test_broker_connection(broker_type: BrokerType, db: Session = Depends(get_db
 @router.get("/{broker_type}/profile")
 def get_broker_profile(broker_type: BrokerType, db: Session = Depends(get_db)) -> dict[str, Any]:
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
-    registry = get_user_broker_registry(user_id)
+    registry = get_user_broker_registry(user_id, db=db)
     try:
         adapter = registry.get_adapter(broker_type)
         return adapter.get_profile().model_dump()
@@ -241,7 +251,7 @@ def get_broker_profile(broker_type: BrokerType, db: Session = Depends(get_db)) -
 @router.get("/{broker_type}/funds")
 def get_broker_funds(broker_type: BrokerType, db: Session = Depends(get_db)) -> dict[str, Any]:
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
-    registry = get_user_broker_registry(user_id)
+    registry = get_user_broker_registry(user_id, db=db)
     try:
         adapter = registry.get_adapter(broker_type)
         return adapter.get_funds().model_dump()
@@ -252,7 +262,7 @@ def get_broker_funds(broker_type: BrokerType, db: Session = Depends(get_db)) -> 
 @router.get("/{broker_type}/positions")
 def get_broker_positions(broker_type: BrokerType, db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
-    registry = get_user_broker_registry(user_id)
+    registry = get_user_broker_registry(user_id, db=db)
     try:
         adapter = registry.get_adapter(broker_type)
         return [p.model_dump() for p in adapter.get_positions()]
@@ -263,7 +273,7 @@ def get_broker_positions(broker_type: BrokerType, db: Session = Depends(get_db))
 @router.get("/{broker_type}/orders")
 def get_broker_orders(broker_type: BrokerType, db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
-    registry = get_user_broker_registry(user_id)
+    registry = get_user_broker_registry(user_id, db=db)
     try:
         adapter = registry.get_adapter(broker_type)
         return [o.model_dump() for o in adapter.get_orders()]
@@ -274,7 +284,7 @@ def get_broker_orders(broker_type: BrokerType, db: Session = Depends(get_db)) ->
 @router.get("/{broker_type}/trades")
 def get_broker_trades(broker_type: BrokerType, db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
-    registry = get_user_broker_registry(user_id)
+    registry = get_user_broker_registry(user_id, db=db)
     try:
         adapter = registry.get_adapter(broker_type)
         return [t.model_dump() for t in adapter.get_trade_book()]
@@ -327,7 +337,7 @@ def connect() -> dict:
 @legacy_motilal_router.post("/test-connection")
 def legacy_motilal_test_connection(db: Session = Depends(get_db)) -> dict[str, Any]:
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
-    registry = get_user_broker_registry(user_id)
+    registry = get_user_broker_registry(user_id, db=db)
     return registry.get_adapter(BrokerType.MOTILAL_OSWAL).test_connection()
 
 

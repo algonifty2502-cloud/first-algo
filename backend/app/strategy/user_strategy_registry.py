@@ -195,6 +195,9 @@ def get_user_strategy_engine(
             engine = recover_active_strategy_engine(session, instrument_id="NIFTY")
 
     engine.setup.user_id = user_id
+    # The algo is never running when an engine is (re)loaded after login or restart:
+    # it starts only from an explicit "Start Algo" (POST /automation/start).
+    engine.setup.data_feed_valid = False
     with _REGISTRY_LOCK:
         if user_id not in _user_strategy_engines:
             _user_strategy_engines[user_id] = engine
@@ -249,8 +252,9 @@ def get_user_dual_strategy_engines(
                         eng.setup.stop_loss_level = open_pos.stop_loss_price
                     if eng.setup.target_level is None:
                         eng.setup.target_level = open_pos.target_price
-            else:
-                eng.setup.data_feed_valid = False
+            # Algo stays OFF until the user clicks "Start Algo" (open positions are still
+            # monitored for SL / target / square-off via has_active_position).
+            eng.setup.data_feed_valid = False
             engines[side] = eng
         return engines
 

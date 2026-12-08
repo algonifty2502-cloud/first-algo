@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any, Optional
 
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app import db as app_db
 from app.broker.angel_one import AngelOneAdapter
 from app.broker.base import (
     BrokerAdapter,
@@ -17,6 +22,8 @@ from app.broker.base import (
     BrokerType,
     ExecutionMode,
 )
+from app.broker.crypto import decrypt_broker_session
+from app.broker.models import BrokerAccountConfigRecord
 from app.broker.motilal_oswal import MotilalOswalAdapter
 from app.broker.zerodha import ZerodhaKiteAdapter
 
@@ -186,11 +193,90 @@ multi_broker_registry = MultiBrokerRegistry(sandbox=True)
 
 # User-scoped MultiBrokerRegistry instances for strict multi-user isolation
 _user_broker_registries: dict[str, MultiBrokerRegistry] = {}
+_REGISTRY_LOCK = threading.RLock()
 
 
-def get_user_broker_registry(user_id: Optional[str] = None) -> MultiBrokerRegistry:
+def _restore_registry_from_db(
+    user_id: str,
+    reg: MultiBrokerRegistry,
+    db: Optional[Session] = None,
+) -> None:
+    """Restore persisted broker connections, tokens, and route/live flags for this user."""
+    own_session = db is None
+    session = db
+    if own_session:
+        try:
+            session = app_db.SessionLocal()
+            session.info["user_id"] = user_id
+        except Exception as exc:
+            logger.debug("Could not open session to restore broker registry for %s: %s", user_id, exc)
+            return
+
+    assert session is not None
+    try:
+        rows = list(
+            session.scalars(
+                select(BrokerAccountConfigRecord).where(BrokerAccountConfigRecord.user_id == user_id)
+            )
+        )
+        if not rows:
+            return
+
+        selected_cfg: Optional[BrokerAccountConfigRecord] = None
+        for row in rows:
+            try:
+                btype = BrokerType(row.broker)
+            except ValueError:
+                continue
+
+            if row.is_active_route:
+                reg._selected_broker = btype
+                selected_cfg = row
+
+            if row.connected:
+                adapter = reg.get_adapter(btype)
+                state = decrypt_broker_session(row.encrypted_session_json) or {
+                    "connected": True,
+                    "client_code": row.client_code,
+                    "client_id": row.client_code,
+                    "user_id": row.client_code,
+                    "token_expiry": row.token_expiry,
+                }
+                restore_fn = getattr(adapter, "restore_session_state", None)
+                restored = bool(restore_fn(state)) if callable(restore_fn) else False
+                if restored and btype == BrokerType.ANGEL_ONE and state.get("live_authenticated"):
+                    try:
+                        from app.market_data.routes import start_angel_one_feed_from_broker
+                        start_angel_one_feed_from_broker(user_id=user_id, adapter=adapter)
+                    except Exception as feed_exc:
+                        logger.debug("Could not auto-start Angel One feed on restore for %s: %s", user_id, feed_exc)
+
+        if (
+            selected_cfg is not None
+            and selected_cfg.connected
+            and selected_cfg.live_trading_enabled
+            and selected_cfg.execution_mode == "LIVE"
+        ):
+            if reg.get_adapter(reg._selected_broker).get_status(is_selected=True).connected:
+                reg._execution_mode = ExecutionMode.LIVE
+                reg._live_trading_enabled = True
+    except Exception as exc:
+        logger.debug("Broker registry restore skipped for user %s: %s", user_id, exc)
+    finally:
+        if own_session and session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+
+def get_user_broker_registry(
+    user_id: Optional[str] = None,
+    db: Optional[Session] = None,
+) -> MultiBrokerRegistry:
     """
     Retrieve or create an isolated MultiBrokerRegistry for the authenticated user.
+    Restores persistent broker connections from the database when first loaded.
     Guarantees:
       - User X and User Y have completely independent broker connections, tokens, and execution modes.
       - Never shares broker sessions or live trading authorization across users.
@@ -198,16 +284,20 @@ def get_user_broker_registry(user_id: Optional[str] = None) -> MultiBrokerRegist
     if not user_id:
         return multi_broker_registry
 
-    if user_id not in _user_broker_registries:
-        _user_broker_registries[user_id] = MultiBrokerRegistry(sandbox=True)
-        logger.info("Initialized isolated MultiBrokerRegistry for user %s", user_id)
+    with _REGISTRY_LOCK:
+        if user_id not in _user_broker_registries:
+            reg = MultiBrokerRegistry(sandbox=True)
+            _restore_registry_from_db(user_id, reg, db=db)
+            _user_broker_registries[user_id] = reg
+            logger.info("Initialized isolated MultiBrokerRegistry for user %s", user_id)
 
-    return _user_broker_registries[user_id]
+        return _user_broker_registries[user_id]
 
 
 def clear_user_broker_registry(user_id: str) -> None:
-    """Disconnect and remove user's broker registry upon logout or session invalidation."""
-    reg = _user_broker_registries.pop(user_id, None)
+    """Disconnect and remove user's in-memory broker registry (explicit manual teardown/tests only)."""
+    with _REGISTRY_LOCK:
+        reg = _user_broker_registries.pop(user_id, None)
     if reg:
         for adapter in reg._adapters.values():
             try:

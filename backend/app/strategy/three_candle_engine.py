@@ -268,7 +268,8 @@ class ThreeCandleStrategyEngine:
         Process a real-time live tick for intrabar monitoring.
         """
         s = self.setup
-        if not s.data_feed_valid:
+        # Algo stopped: ignore ticks, except to keep protecting an already open position (SL / target).
+        if not s.data_feed_valid and not s.has_active_position:
             return s
 
         if is_option_tick:

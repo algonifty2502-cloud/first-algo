@@ -81,7 +81,10 @@ def place_paper_order(db: Session, request: PaperOrderRequest) -> PaperOrderReco
         if registered_contract is not None:
             lot_size = 65
 
-    if lot_size is None:
+    # A closing SELL must always be allowed for any open position (square-off / emergency stop),
+    # even when that contract is no longer the session's selected contract. The open-position
+    # match and quantity checks below still apply.
+    if lot_size is None and request.side != "SELL":
         return _reject_order(db, order, "contract is not the selected contract for this session")
     if request.side == "BUY" and request.quantity % lot_size != 0:
         return _reject_order(db, order, "order quantity must be a whole number of lots")
@@ -111,6 +114,15 @@ def place_paper_order(db: Session, request: PaperOrderRequest) -> PaperOrderReco
         daily_net_pnl = _daily_net_pnl(db)
         if daily_loss_limit_hit(daily_net_pnl, risk_settings):
             return _reject_order(db, order, "daily maximum loss reached")
+        from app.portfolio.service import portfolio_summary
+        avail_capital = portfolio_summary(db).available_capital
+        required_funds = (request.reference_price * Decimal(request.quantity)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if avail_capital is not None and required_funds > avail_capital:
+            return _reject_order(
+                db,
+                order,
+                f"Insufficient available capital: Required ₹{required_funds} exceeds available ₹{avail_capital}",
+            )
     else:
         if open_position is None or open_position.instrument_identifier != request.instrument_identifier:
             return _reject_order(db, order, "no matching open position to close")

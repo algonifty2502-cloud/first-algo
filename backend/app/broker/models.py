@@ -2,7 +2,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Optional
 
-from sqlalchemy import Boolean, DateTime, Integer, Numeric, String, UniqueConstraint, func
+from sqlalchemy import Boolean, DateTime, Integer, Numeric, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base, TenantScopedMixin
@@ -29,6 +29,7 @@ class BrokerAccountConfigRecord(TenantScopedMixin, Base):
     live_trading_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     available_funds: Mapped[Optional[Decimal]] = mapped_column(Numeric(14, 2), nullable=True)
     used_margin: Mapped[Optional[Decimal]] = mapped_column(Numeric(14, 2), nullable=True)
+    encrypted_session_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

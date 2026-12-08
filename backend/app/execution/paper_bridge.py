@@ -142,7 +142,7 @@ def resolve_live_option_price(
             from app.broker.registry import get_user_broker_registry
             from app.market_data.angel_one_feed import angel_one_feed
 
-            reg = get_user_broker_registry(user_id)
+            reg = get_user_broker_registry(user_id, db=db)
             adapter = reg.get_adapter(BrokerType.ANGEL_ONE)
             is_live_broker = bool(
                 getattr(adapter, "_connected", False)
@@ -300,22 +300,16 @@ def _check_risk_guardrails_and_square_off(
     risk_settings = read_risk_settings(db)
     now_utc = datetime.now(timezone.utc)
 
-    # 1. Emergency stop
+    # 1 & 2. Emergency stop / intraday square-off time: stop the whole algo and square off
+    # EVERY open position (all strikes) at live rates via the central square-off routine.
+    reason = None
     if risk_settings.emergency_stop:
-        logger.warning("Emergency stop triggered! Square-off open position.")
-        if is_paper:
-            _execute_paper_exit(db, engine, tick, exit_reason="EMERGENCY_STOP")
-        else:
-            _execute_live_exit(db, engine, tick, exit_reason="EMERGENCY_STOP")
-        return
-
-    # 2. Intraday square-off (default 15:15 IST)
-    if square_off_due(now_utc, risk_settings.square_off_time):
-        logger.info("Mandatory intraday square-off (15:15 IST) due! Closing position.")
-        if is_paper:
-            _execute_paper_exit(db, engine, tick, exit_reason="INTRADAY_SQUARE_OFF")
-        else:
-            _execute_live_exit(db, engine, tick, exit_reason="INTRADAY_SQUARE_OFF")
+        reason = "EMERGENCY_STOP"
+    elif square_off_due(now_utc, risk_settings.square_off_time):
+        reason = "INTRADAY_SQUARE_OFF"
+    if reason is not None:
+        engine.setup.data_feed_valid = False
+        _trigger_full_square_off(uid, reason)
         return
 
     # 3. Maximum daily loss
@@ -329,6 +323,38 @@ def _check_risk_guardrails_and_square_off(
         else:
             _execute_live_exit(db, engine, tick, exit_reason="DAILY_MAX_LOSS")
         return
+
+
+_PENDING_FULL_SQUARE_OFF: set[str] = set()
+_PENDING_FULL_SQUARE_OFF_GUARD = threading.Lock()
+
+
+def _trigger_full_square_off(user_id: Optional[str], reason: str) -> None:
+    """
+    Run the full square-off on a background thread. The caller holds this side's execution
+    lock, and the square-off needs every side's lock, so it must not run inline here.
+    """
+    key = user_id or "__default__"
+    with _PENDING_FULL_SQUARE_OFF_GUARD:
+        if key in _PENDING_FULL_SQUARE_OFF:
+            return
+        _PENDING_FULL_SQUARE_OFF.add(key)
+
+    def _run() -> None:
+        from app.risk.square_off import square_off_all_and_stop_algo
+
+        try:
+            with SessionLocal() as session:
+                if user_id:
+                    session.info["user_id"] = user_id
+                square_off_all_and_stop_algo(session, user_id, reason)
+        except Exception:
+            logger.exception("Full square-off (%s) failed for user %s", reason, user_id)
+        finally:
+            with _PENDING_FULL_SQUARE_OFF_GUARD:
+                _PENDING_FULL_SQUARE_OFF.discard(key)
+
+    threading.Thread(target=_run, name=f"square-off-{reason}-{key}", daemon=True).start()
 
 
 def _execute_paper_entry(
@@ -418,16 +444,39 @@ def _execute_paper_entry(
     required_funds = (simulated_fill_price * Decimal(quantity)).quantize(Decimal("0.01"))
 
     if avail_capital is not None and required_funds > avail_capital:
-        setup.status_message = f"Paper entry blocked: Required ₹{required_funds} exceeds available ₹{avail_capital}"
-        logger.warning(setup.status_message)
+        reason = f"Insufficient available capital: Required ₹{required_funds} exceeds available ₹{avail_capital}"
+        setup.status_message = f"Order invalid ({reason})"
+        setup.invalidation_reason = reason
+        setup.state = ThreeCandleState.INVALIDATED
+        logger.warning("PAPER BUY REJECTED (%s): %s", target_symbol, reason)
+        from app.execution.models import PaperOrderRecord
+        rejected_order = PaperOrderRecord(
+            order_id=f"PAPER-REJ-{uuid.uuid4().hex[:14].upper()}",
+            client_order_id=f"PAPER-REJ-{setup.setup_id[:8]}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}",
+            instrument_identifier=target_symbol,
+            side="BUY",
+            requested_quantity=quantity,
+            filled_quantity=0,
+            average_fill_price=None,
+            reference_price=simulated_fill_price,
+            status="REJECTED",
+            rejection_reason=reason[:240],
+            order_type="MARKET",
+            trigger_price=setup.last_tick_price or setup.entry_trigger_level,
+            strategy_id=strategy_tag,
+            broker_reference="PAPER_MODE",
+        )
+        db.add(rejected_order)
         record_event(
             db,
             category="paper_execution",
-            event="insufficient_virtual_funds",
-            message=setup.status_message,
+            event="order_rejected",
+            severity="WARNING",
+            message=reason,
             instrument_identifier=target_symbol,
+            details={"order_id": rejected_order.order_id, "required_funds": str(required_funds), "available_capital": str(avail_capital)},
         )
-        db.commit()
+        persist_strategy_setup(db, setup)
         return
 
     client_order_id = f"PAPER-BUY-{setup.setup_id[:8]}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
@@ -455,8 +504,11 @@ def _execute_paper_entry(
         order = apply_paper_fill(db, order.order_id, fill_req)
 
     if order.status == "REJECTED":
-        setup.status_message = f"Paper BUY order rejected: {order.rejection_reason or 'rejected'}"
-        logger.warning("PAPER BUY REJECTED for %s: %s", target_symbol, order.rejection_reason)
+        reason = order.rejection_reason or "rejected"
+        setup.status_message = f"Order rejected ({target_symbol}): {reason}"
+        setup.invalidation_reason = reason
+        setup.state = ThreeCandleState.INVALIDATED
+        logger.warning("PAPER BUY REJECTED for %s: %s", target_symbol, reason)
         persist_strategy_setup(db, setup)
         return
 
@@ -631,7 +683,7 @@ def _execute_live_entry(
     )
     try:
         user_id = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
-        broker_reg = get_user_broker_registry(user_id)
+        broker_reg = get_user_broker_registry(user_id, db=db)
         resp = broker_reg.route_strategy_order(req)
         setup.selected_contract_id = target_symbol
         engine.record_entry_order_submitted(resp.order_id)
@@ -654,7 +706,21 @@ def _execute_live_entry(
         )
     except Exception as exc:
         logger.error("Live order submission failed: %s", exc)
-        setup.status_message = f"Live order failed: {exc}"
+        setup.status_message = f"Live BUY order rejected ({target_symbol}): {exc}"
+        setup.invalidation_reason = str(exc)
+        setup.state = ThreeCandleState.INVALIDATED
+        try:
+            record_event(
+                db,
+                category="live_execution",
+                event="live_order_rejected",
+                severity="ERROR",
+                message=setup.status_message,
+                instrument_identifier=target_symbol,
+            )
+            persist_strategy_setup(db, setup)
+        except Exception:
+            pass
 
 
 def _execute_live_exit(
@@ -693,7 +759,7 @@ def _execute_live_exit(
     )
     try:
         user_id = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
-        broker_reg = get_user_broker_registry(user_id)
+        broker_reg = get_user_broker_registry(user_id, db=db)
         resp = broker_reg.route_strategy_order(req)
         engine.record_exit_order_submitted(resp.order_id)
         engine.record_exit_fill(resp.average_fill_price or exit_price)
@@ -709,3 +775,16 @@ def _execute_live_exit(
         logger.info("LIVE SELL PLACED (%s): %s via %s (Order ID: %s)", exit_reason, symbol, resp.broker.value, resp.order_id)
     except Exception as exc:
         logger.error("Live exit submission failed: %s", exc)
+        setup.status_message = f"Live SELL exit rejected ({symbol}): {exc}"
+        try:
+            record_event(
+                db,
+                category="live_execution",
+                event="live_exit_rejected",
+                severity="ERROR",
+                message=setup.status_message,
+                instrument_identifier=symbol,
+            )
+            persist_strategy_setup(db, setup)
+        except Exception:
+            pass

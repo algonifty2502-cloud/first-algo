@@ -349,7 +349,7 @@ def angel_one_feed_status(
     from app.options.live_market_service import live_option_service
 
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
-    broker_reg = get_user_broker_registry(user_id)
+    broker_reg = get_user_broker_registry(user_id, db=db)
     adapter = broker_reg.get_adapter(BrokerType.ANGEL_ONE)
     user_engine = get_user_strategy_engine(user_id, db=db) if user_id else three_candle_engine
     is_live_adapter = getattr(adapter, "_connected", False) and (
@@ -675,7 +675,7 @@ def read_candles(
             from app.options.live_market_service import live_option_service
 
             user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
-            adapter = get_user_broker_registry(user_id).get_adapter(BrokerType.ANGEL_ONE)
+            adapter = get_user_broker_registry(user_id, db=db).get_adapter(BrokerType.ANGEL_ONE)
             is_live_adapter = getattr(adapter, "_connected", False) and (
                 getattr(adapter, "_live_authenticated", False) or not getattr(adapter, "_sandbox", True)
             )

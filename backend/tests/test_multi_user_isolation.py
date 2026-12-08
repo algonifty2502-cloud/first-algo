@@ -270,6 +270,9 @@ def test_user_strategy_automation_and_engine_are_isolated(monkeypatch):
     reg_a.setup.data_feed_valid = False
     reg_b.setup.data_feed_valid = False
 
+    # Keep this isolation test independent of the wall-clock square-off cutoff
+    monkeypatch.setattr("app.risk.square_off.intraday_square_off_window_closed", lambda db, now=None: False)
+
     # User A starts automation
     start_a = client_a.post("/api/v1/strategy/automation/start", headers=csrf_a)
     assert start_a.status_code == 200

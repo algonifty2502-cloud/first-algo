@@ -240,3 +240,30 @@ def test_user_scoped_orm_queries_isolate_candle_records(database):
     assert [item.close for item in db.scalars(select(CandleRecord)).all()] == [100]
     db.info["user_id"] = beta.id
     assert [item.close for item in db.scalars(select(CandleRecord)).all()] == [200]
+
+
+def test_daily_session_expires_at_next_ist_midnight_and_rejects_previous_day(database):
+    db, _ = database
+    signup(db)
+    _, cookies = login(db)
+    session_row = db.scalar(select(AuthSessionRecord))
+    assert session_row is not None
+
+    # Next IST midnight from current IST date must match stored expires_at (in naive/UTC form)
+    expected_expiry_utc = auth_routes._next_ist_midnight_utc()
+    stored_expiry = session_row.expires_at.replace(tzinfo=UTC) if session_row.expires_at.tzinfo is None else session_row.expires_at
+    assert abs((stored_expiry - expected_expiry_utc).total_seconds()) < 5
+
+    # Simulate midnight rollover (session issued yesterday IST, expired at 12:00 AM IST)
+    session_row.created_at = datetime.now(UTC) - timedelta(days=1)
+    session_row.expires_at = datetime.now(UTC) - timedelta(seconds=10)
+    db.commit()
+    auth_routes._AUTH_CACHE.clear()
+
+    with pytest.raises(HTTPException) as req_exc:
+        get_coro_result(auth_routes.require_authenticated_user(make_request(cookies), db))
+    assert req_exc.value.status_code == 401
+
+    with pytest.raises(HTTPException) as ref_exc:
+        auth_routes.refresh(make_request(cookies), Response(), db)
+    assert ref_exc.value.status_code == 401

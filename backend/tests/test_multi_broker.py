@@ -185,3 +185,106 @@ def test_multi_broker_registry_routing_and_safeguards():
     disable_info = registry.disable_live_trading()
     assert disable_info["live_trading_enabled"] is False
     assert registry.execution_mode == ExecutionMode.PAPER
+
+
+def test_connected_brokers_persist_across_logout_restart_until_manual_disconnect(monkeypatch):
+    from fastapi import Depends, FastAPI, Request
+    from fastapi.testclient import TestClient
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from app.auth import routes as auth_routes
+    from app.broker import registry as broker_registry
+    from app.broker import routes as broker_routes
+    from app.broker.models import BrokerAccountConfigRecord
+    from app.db import Base, get_db
+
+    monkeypatch.setattr(auth_routes.settings, "auth_jwt_secret", "persist-test-jwt-secret-32-chars-long!!")
+    monkeypatch.setattr(auth_routes.settings, "auth_cookie_secure", False)
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False)
+    monkeypatch.setattr("app.db.SessionLocal", factory)
+
+    def override_db(request: Request = None):
+        session = factory()
+        if request is not None and getattr(getattr(request, "state", None), "user_id", None):
+            session.info["user_id"] = request.state.user_id
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app = FastAPI()
+    app.include_router(auth_routes.router)
+    app.include_router(broker_routes.router, dependencies=[Depends(auth_routes.require_authenticated_user)])
+    app.dependency_overrides[get_db] = override_db
+
+    client = TestClient(app, base_url="http://testserver")
+    assert client.post("/api/v1/auth/signup", json={
+        "full_name": "Persist User",
+        "client_id": "PERSIST1",
+        "email": "persist@example.com",
+        "password": "Strong-Password-123!",
+    }).status_code == 201
+    login_res = client.post("/api/v1/auth/login", json={
+        "client_id": "PERSIST1",
+        "password": "Strong-Password-123!",
+    })
+    assert login_res.status_code == 200
+    user_id = login_res.json()["user"]["id"]
+    csrf = {"X-CSRF-Token": client.cookies.get("nifty_csrf", "")}
+
+    # Connect Angel One and Zerodha, and route to Zerodha
+    assert client.post("/api/v1/brokers/ANGEL_ONE/connect", json={
+        "api_key": "ao_persist_key",
+        "client_code": "AO9988",
+    }, headers=csrf).status_code == 200
+    assert client.post("/api/v1/brokers/ZERODHA/connect", json={
+        "api_key": "zk_persist_key",
+        "client_code": "ZK7766",
+    }, headers=csrf).status_code == 200
+    assert client.put("/api/v1/brokers/active", json={"broker": "ZERODHA"}, headers=csrf).status_code == 200
+
+    # Logout MUST NOT disconnect connected brokers
+    assert client.post("/api/v1/auth/logout", headers=csrf).status_code == 200
+
+    # Simulate backend process restart (evict in-memory registry cache)
+    broker_registry._user_broker_registries.pop(user_id, None)
+
+    # Re-login (e.g. next day / months later) -> brokers restore automatically from encrypted DB state
+    relogin = client.post("/api/v1/auth/login", json={
+        "client_id": "PERSIST1",
+        "password": "Strong-Password-123!",
+    })
+    assert relogin.status_code == 200
+    csrf2 = {"X-CSRF-Token": client.cookies.get("nifty_csrf", "")}
+
+    summary = client.get("/api/v1/brokers/summary").json()
+    assert summary["selected_broker"] == "ZERODHA"
+    by_broker = {b["broker"]: b for b in summary["brokers"]}
+    assert by_broker["ANGEL_ONE"]["connected"] is True
+    assert by_broker["ZERODHA"]["connected"] is True
+
+    # Only manual disconnect clears connection & encrypted session
+    assert client.post("/api/v1/brokers/ANGEL_ONE/disconnect", headers=csrf2).status_code == 200
+    summary_after = client.get("/api/v1/brokers/summary").json()
+    by_broker_after = {b["broker"]: b for b in summary_after["brokers"]}
+    assert by_broker_after["ANGEL_ONE"]["connected"] is False
+    assert by_broker_after["ZERODHA"]["connected"] is True
+
+    with factory() as s:
+        ao_row = s.scalar(select(BrokerAccountConfigRecord).where(
+            BrokerAccountConfigRecord.user_id == user_id,
+            BrokerAccountConfigRecord.broker == "ANGEL_ONE",
+        ))
+        zk_row = s.scalar(select(BrokerAccountConfigRecord).where(
+            BrokerAccountConfigRecord.user_id == user_id,
+            BrokerAccountConfigRecord.broker == "ZERODHA",
+        ))
+        assert ao_row is not None and ao_row.connected is False and ao_row.encrypted_session_json is None
+        assert zk_row is not None and zk_row.connected is True and zk_row.encrypted_session_json is not None
+
+    broker_registry.clear_user_broker_registry(user_id)

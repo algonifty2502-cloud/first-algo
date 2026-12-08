@@ -116,7 +116,7 @@ class ZerodhaKiteAdapter(BrokerAdapter):
                         self._public_token = token_data.get("public_token")
                         self._user_id = token_data.get("user_id", "ZK_USER")
                         self._user_name = token_data.get("user_name", "Zerodha Trader")
-                        self._token_expiry = datetime.now(timezone.utc).replace(hour=23, minute=59, second=59)
+                        self._token_expiry = datetime.now(timezone.utc) + timedelta(days=3650)
                         self._connected = True
                         masked = f"{self._user_id[:2]}***{self._user_id[-2:]}" if len(self._user_id) > 4 else self._user_id
                         return BrokerAuthResult(
@@ -152,7 +152,7 @@ class ZerodhaKiteAdapter(BrokerAdapter):
         # Sandbox / mock session fallback
         self._user_id = credentials.get("user_id") or f"ZR{uuid4().hex[:4].upper()}"
         self._access_token = f"kite_access_{uuid4().hex[:16]}"
-        self._token_expiry = datetime.now(timezone.utc).replace(hour=23, minute=59, second=59)
+        self._token_expiry = datetime.now(timezone.utc) + timedelta(days=3650)
         self._connected = True
         masked = f"{self._user_id[:2]}***{self._user_id[-2:]}" if len(self._user_id) > 4 else self._user_id
         return BrokerAuthResult(
@@ -327,3 +327,38 @@ class ZerodhaKiteAdapter(BrokerAdapter):
             blockers=[] if self._connected else ["Kite Connect credentials (api_key, api_secret, request_token) required."],
             message="CONNECTED (PAPER READY)" if self._connected else "NOT CONNECTED · LIVE TRADING DISABLED",
         )
+
+    def export_session_state(self) -> dict[str, Any]:
+        """Serialize persistent Zerodha session state for DB storage."""
+        return {
+            "connected": self._connected,
+            "sandbox": self._sandbox,
+            "api_key": self._api_key,
+            "user_id": self._user_id,
+            "user_name": self._user_name,
+            "access_token": self._access_token,
+            "public_token": self._public_token,
+            "token_expiry": self._token_expiry.isoformat() if self._token_expiry else None,
+        }
+
+    def restore_session_state(self, state: dict[str, Any]) -> bool:
+        """Restore persistent Zerodha session across app logout/expiry or server restarts."""
+        if not state or not state.get("connected"):
+            return False
+        self._api_key = state.get("api_key") or self._api_key
+        self._user_id = state.get("user_id") or self._user_id
+        self._user_name = state.get("user_name") or self._user_name
+        self._access_token = state.get("access_token")
+        self._public_token = state.get("public_token")
+        if "sandbox" in state and state["sandbox"] is not None:
+            self._sandbox = bool(state["sandbox"])
+        expiry_raw = state.get("token_expiry")
+        if expiry_raw:
+            try:
+                self._token_expiry = datetime.fromisoformat(str(expiry_raw))
+            except ValueError:
+                self._token_expiry = datetime.now(timezone.utc) + timedelta(days=3650)
+        else:
+            self._token_expiry = datetime.now(timezone.utc) + timedelta(days=3650)
+        self._connected = True
+        return True

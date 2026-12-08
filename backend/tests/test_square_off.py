@@ -1,0 +1,283 @@
+"""Emergency Stop and intraday square-off: every open position closes at its strike's live rate
+and the algo is stopped (also when nothing is open)."""
+from datetime import date, datetime, time, timezone
+from decimal import Decimal
+
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from app.execution.models import PaperOrderRecord, PaperPositionRecord
+from app.execution.schemas import PaperFillRequest, PaperOrderRequest
+from app.execution.service import apply_paper_fill, place_paper_order
+from app.market_data.candle_aggregator import candle_aggregator
+from app.options.schemas import SimulatedMasterRequest
+from app.options.service import build_simulated_master
+from app.portfolio.schemas import PortfolioAccountUpdate
+from app.portfolio.service import update_portfolio_account
+from app.broker.registry import clear_user_broker_registry
+from app.risk import square_off
+from app.risk.schemas import RiskSettingsUpdate
+from app.risk.service import update_risk_settings
+from app.strategy.user_strategy_registry import (
+    clear_user_strategy_engine,
+    get_user_dual_strategy_engines,
+    get_user_strategy_engine,
+)
+from tests.test_multi_user_isolation import create_test_app, setup_user
+
+
+def _open_ce_and_pe(session) -> tuple[str, str]:
+    symbols = {}
+    for side in ("CE", "PE"):
+        _sid, _c, _s, entries = build_simulated_master(
+            session,
+            SimulatedMasterRequest(
+                reference_spot=Decimal("25900"),
+                strike_step=Decimal("50"),
+                lot_size=65,
+                expiry=date(2099, 1, 29),
+                option_type=side,
+            ),
+        )
+        symbols[side] = next(e for e in entries if e.is_atm).instrument_identifier
+    update_portfolio_account(session, PortfolioAccountUpdate(total_capital=Decimal("500000.00")))
+    for side, entry_px in (("CE", Decimal("150")), ("PE", Decimal("140"))):
+        order = place_paper_order(session, PaperOrderRequest(
+            client_order_id=f"so-test-buy-{side}",
+            instrument_identifier=symbols[side],
+            side="BUY",
+            quantity=65,
+            reference_price=entry_px,
+            strategy_id=f"THREE_CANDLE_{side}",
+        ))
+        apply_paper_fill(session, order.order_id, PaperFillRequest(
+            client_fill_id=f"so-test-fill-{side}", quantity=65, price=entry_px,
+        ))
+    return symbols["CE"], symbols["PE"]
+
+
+def _set_live_ltp(symbol: str, price: str) -> None:
+    candle_aggregator._last_ltp[symbol] = Decimal(price)
+    candle_aggregator._last_tick_time[symbol] = datetime.now(timezone.utc)
+
+
+def _start_algo(user_id: str, session) -> None:
+    get_user_strategy_engine(user_id, session).setup.data_feed_valid = True
+    for eng in get_user_dual_strategy_engines(user_id, session).values():
+        eng.setup.data_feed_valid = True
+
+
+def _algo_running(user_id: str, session) -> bool:
+    engines = [get_user_strategy_engine(user_id, session), *get_user_dual_strategy_engines(user_id, session).values()]
+    return any(e.setup.data_feed_valid for e in engines)
+
+
+def test_emergency_stop_squares_off_all_positions_at_live_rate_and_stops_algo(monkeypatch):
+    app, factory, engine = create_test_app(monkeypatch)
+    client = TestClient(app, base_url="http://testserver")
+    user, csrf = setup_user(client, "Square Off", "SQOFF1", "sq1@example.com")
+    uid = user["id"]
+    try:
+        with factory() as session:
+            session.info["user_id"] = uid
+            ce, pe = _open_ce_and_pe(session)
+            _start_algo(uid, session)
+        _set_live_ltp(ce, "171.35")
+        _set_live_ltp(pe, "118.60")
+
+        resp = client.put("/api/v1/risk/emergency-stop", json={"active": True}, headers=csrf)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["emergency_stop"] is True
+        report = body["square_off"]
+        assert report["reason"] == "EMERGENCY_STOP"
+        assert report["algo_stopped"] is True
+        assert report["failed"] == []
+        closed = {c["instrument_identifier"]: c for c in report["closed"]}
+        assert closed[ce]["exit_price"] == "171.35"
+        assert closed[pe]["exit_price"] == "118.60"
+        assert closed[ce]["price_source"] == "LIVE_TICK"
+
+        with factory() as session:
+            session.info["user_id"] = uid
+            assert session.scalar(select(PaperPositionRecord).where(PaperPositionRecord.status == "OPEN")) is None
+            sells = list(session.scalars(select(PaperOrderRecord).where(PaperOrderRecord.side == "SELL")))
+            assert {o.exit_reason for o in sells} == {"EMERGENCY_STOP"}
+            assert {o.status for o in sells} == {"FILLED"}
+            assert not _algo_running(uid, session)
+
+        # Notification exposed to the dashboard
+        assert square_off.latest_risk_event(uid)["reason"] == "EMERGENCY_STOP"
+
+        # Algo cannot be restarted while emergency stop is active
+        start = client.post("/api/v1/strategy/automation/start", headers=csrf)
+        assert start.status_code == 409
+        assert "Emergency stop" in start.json()["detail"]
+    finally:
+        for sym in list(candle_aggregator._last_ltp):
+            if sym.startswith("SIM:"):
+                candle_aggregator._last_ltp.pop(sym, None)
+                candle_aggregator._last_tick_time.pop(sym, None)
+        clear_user_strategy_engine(uid)
+        clear_user_broker_registry(uid)
+        square_off.clear_user_risk_state(uid)
+        engine.dispose()
+
+
+def test_emergency_stop_without_positions_still_stops_algo(monkeypatch):
+    app, factory, engine = create_test_app(monkeypatch)
+    client = TestClient(app, base_url="http://testserver")
+    user, csrf = setup_user(client, "No Pos", "SQOFF2", "sq2@example.com")
+    uid = user["id"]
+    try:
+        with factory() as session:
+            session.info["user_id"] = uid
+            _start_algo(uid, session)
+            assert _algo_running(uid, session)
+
+        resp = client.put("/api/v1/risk/emergency-stop", json={"active": True}, headers=csrf)
+        assert resp.status_code == 200
+        report = resp.json()["square_off"]
+        assert report["closed"] == [] and report["algo_stopped"] is True
+        assert "no open positions" in report["message"].lower()
+
+        with factory() as session:
+            session.info["user_id"] = uid
+            assert not _algo_running(uid, session)
+    finally:
+        clear_user_strategy_engine(uid)
+        clear_user_broker_registry(uid)
+        square_off.clear_user_risk_state(uid)
+        engine.dispose()
+
+
+def test_intraday_square_off_time_closes_everything_and_stops_running_algo(monkeypatch):
+    app, factory, engine = create_test_app(monkeypatch)
+    client = TestClient(app, base_url="http://testserver")
+    user, csrf = setup_user(client, "Cutoff", "SQOFF3", "sq3@example.com")
+    uid = user["id"]
+    try:
+        with factory() as session:
+            session.info["user_id"] = uid
+            update_risk_settings(session, RiskSettingsUpdate(square_off_time=time(15, 25)))
+            ce, pe = _open_ce_and_pe(session)
+            _start_algo(uid, session)
+        _set_live_ltp(ce, "160.10")
+        _set_live_ltp(pe, "131.45")
+
+        # 15:24 IST -> nothing happens
+        before = datetime(2026, 12, 8, 9, 54, tzinfo=timezone.utc)
+        assert [r for u, r in square_off.run_intraday_square_off_check(now=before) if u == uid] == []
+        with factory() as session:
+            session.info["user_id"] = uid
+            assert _algo_running(uid, session)
+
+        # 15:25 IST -> mandatory square-off of all positions + algo stop
+        at_cutoff = datetime(2026, 12, 8, 9, 55, tzinfo=timezone.utc)
+        results = [r for u, r in square_off.run_intraday_square_off_check(now=at_cutoff) if u == uid]
+        assert len(results) == 1
+        report = results[0]
+        assert report.reason == "INTRADAY_SQUARE_OFF"
+        assert {c.instrument_identifier: c.exit_price for c in report.closed} == {ce: "160.10", pe: "131.45"}
+
+        with factory() as session:
+            session.info["user_id"] = uid
+            assert session.scalar(select(PaperPositionRecord).where(PaperPositionRecord.status == "OPEN")) is None
+            assert not _algo_running(uid, session)
+
+        status = client.get("/api/v1/strategy/automation/status").json()
+        assert status["risk_event"]["reason"] == "INTRADAY_SQUARE_OFF"
+
+        # Stopped algo is not processed again
+        square_off._INTRADAY_LAST_ATTEMPT.pop(uid, None)
+        assert [r for u, r in square_off.run_intraday_square_off_check(now=at_cutoff) if u == uid] == []
+    finally:
+        for sym in list(candle_aggregator._last_ltp):
+            if sym.startswith("SIM:"):
+                candle_aggregator._last_ltp.pop(sym, None)
+                candle_aggregator._last_tick_time.pop(sym, None)
+        clear_user_strategy_engine(uid)
+        clear_user_broker_registry(uid)
+        square_off.clear_user_risk_state(uid)
+        engine.dispose()
+
+
+def test_algo_start_blocked_after_square_off_time(monkeypatch):
+    app, factory, engine = create_test_app(monkeypatch)
+    client = TestClient(app, base_url="http://testserver")
+    user, csrf = setup_user(client, "Late", "SQOFF4", "sq4@example.com")
+    uid = user["id"]
+    try:
+        monkeypatch.setattr(square_off, "intraday_square_off_window_closed", lambda db, now=None: True)
+        start = client.post("/api/v1/strategy/automation/start", headers=csrf)
+        assert start.status_code == 409
+        assert "square-off time" in start.json()["detail"]
+    finally:
+        clear_user_strategy_engine(uid)
+        clear_user_broker_registry(uid)
+        engine.dispose()
+
+
+def test_watchdog_stops_algo_still_running_while_emergency_stop_active(monkeypatch):
+    app, factory, engine = create_test_app(monkeypatch)
+    client = TestClient(app, base_url="http://testserver")
+    user, csrf = setup_user(client, "Stale", "SQOFF5", "sq5@example.com")
+    uid = user["id"]
+    try:
+        from app.risk.service import set_emergency_stop
+
+        with factory() as session:
+            session.info["user_id"] = uid
+            set_emergency_stop(session, True)  # flag set without the square-off (old behaviour)
+            _start_algo(uid, session)
+        before_cutoff = datetime(2026, 12, 8, 5, 0, tzinfo=timezone.utc)  # 10:30 IST
+        results = [r for u, r in square_off.run_intraday_square_off_check(now=before_cutoff) if u == uid]
+        assert len(results) == 1 and results[0].reason == "EMERGENCY_STOP"
+        with factory() as session:
+            session.info["user_id"] = uid
+            assert not _algo_running(uid, session)
+        assert client.get("/api/v1/strategy/automation/status").json()["automation"] != "active"
+    finally:
+        clear_user_strategy_engine(uid)
+        clear_user_broker_registry(uid)
+        square_off.clear_user_risk_state(uid)
+        engine.dispose()
+
+
+def test_algo_never_auto_starts_after_sign_out_and_sign_in(monkeypatch):
+    """Algo must start only from an explicit Start Algo click: never after login or engine reload."""
+    app, factory, engine = create_test_app(monkeypatch)
+    client = TestClient(app, base_url="http://testserver")
+    user, csrf = setup_user(client, "Manual Start", "SQOFF6", "sq6@example.com")
+    uid = user["id"]
+    try:
+        with factory() as session:
+            session.info["user_id"] = uid
+            _start_algo(uid, session)
+            # Persist the running setups as a live session would
+            from app.strategy.three_candle_service import persist_strategy_setup
+            persist_strategy_setup(session, get_user_strategy_engine(uid, session).setup)
+            for eng in get_user_dual_strategy_engines(uid, session).values():
+                persist_strategy_setup(session, eng.setup)
+
+        assert client.post("/api/v1/auth/logout", headers=csrf).status_code == 200
+        login = client.post("/api/v1/auth/login", json={"client_id": "SQOFF6", "password": "Strong-Password-123!"})
+        assert login.status_code == 200
+
+        status = client.get("/api/v1/strategy/automation/status").json()
+        assert status["automation"] != "active"
+        with factory() as session:
+            session.info["user_id"] = uid
+            assert not _algo_running(uid, session)
+
+        # Strategy reset must not start it either
+        csrf2 = {"X-CSRF-Token": client.cookies.get("nifty_csrf", "")}
+        assert client.post("/api/v1/strategy/three-candle/reset", headers=csrf2).status_code == 200
+        with factory() as session:
+            session.info["user_id"] = uid
+            assert not _algo_running(uid, session)
+    finally:
+        clear_user_strategy_engine(uid)
+        clear_user_broker_registry(uid)
+        square_off.clear_user_risk_state(uid)
+        engine.dispose()
