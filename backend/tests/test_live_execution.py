@@ -38,7 +38,7 @@ class FakeSmartApi(AngelOneAdapter):
         self.outcomes: list[str] = []  # per order: "complete" | "rejected"
         self.fill_price = Decimal("101.50")
 
-    def _smartapi_request(self, path, payload=None, method="GET"):
+    def _smartapi_request(self, path, payload=None, method="GET", timeout=10.0):
         if path.endswith("/placeOrder"):
             self.placed.append(dict(payload))
             oid = f"ORD{len(self.placed)}"
@@ -241,3 +241,117 @@ def test_c2_breaking_c1_high_never_places_an_order(live_user):
     assert eng.setup.state == ThreeCandleState.INVALIDATED
     handle_strategy_signals(eng, _tick("112.05", t0 + timedelta(minutes=5, seconds=10)), user_id=uid, side="CE", lots=2)
     assert fake.placed == []
+
+
+# --- Angel One error replies must never look like "flat demat" or a placed order ---------------
+_GATEWAY_INVALID_TOKEN = {"success": False, "message": "Invalid Token", "errorCode": "AG8001", "data": ""}
+
+
+def _adapter_replying(reply):
+    a = AngelOneAdapter(sandbox=False)
+    a._smartapi_request = lambda *args, **kwargs: reply
+    return a
+
+
+def test_net_quantity_unknown_when_session_invalid():
+    assert _adapter_replying(_GATEWAY_INVALID_TOKEN).fetch_net_quantity("NIFTY15DEC2625600CE") is None
+
+
+def test_net_quantity_zero_when_demat_genuinely_flat():
+    assert _adapter_replying({"status": True, "message": "SUCCESS", "errorcode": "", "data": None}).fetch_net_quantity("NIFTY15DEC2625600CE") == 0
+
+
+def test_order_status_unknown_when_session_invalid():
+    assert _adapter_replying(_GATEWAY_INVALID_TOKEN).fetch_live_order_status("123") is None
+
+
+def test_place_order_raises_with_gateway_error_code():
+    from app.broker.base import BrokerOrderRequest, OrderSide, OrderType
+
+    a = _adapter_replying(_GATEWAY_INVALID_TOKEN)
+    req = BrokerOrderRequest(trading_symbol="NIFTY15DEC2625600CE", symbol_token="52788", exchange="NFO",
+                             side=OrderSide.BUY, quantity=65, order_type=OrderType.MARKET)
+    with pytest.raises(RuntimeError, match="AG8001"):
+        a._place_real_order(req)
+
+
+# --- placeOrder network failures: retry only when Angel One never got the order ---------------
+import ssl as _ssl
+import urllib.error as _urlerr
+
+
+def _buy_req():
+    from app.broker.base import BrokerOrderRequest, OrderSide, OrderType
+
+    return BrokerOrderRequest(trading_symbol="NIFTY15DEC2625900CE", symbol_token="52790", exchange="NFO",
+                              side=OrderSide.BUY, quantity=65, order_type=OrderType.MARKET,
+                              client_order_id="ALGOCEabcd1234")
+
+
+def _fast(a, monkeypatch):
+    monkeypatch.setattr(a, "_PLACE_RETRY_DELAY_SECONDS", 0, raising=False)
+    monkeypatch.setattr(a, "_PLACE_LOOKUP_DELAY_SECONDS", 0, raising=False)
+    return a
+
+
+def test_place_order_retries_after_tls_handshake_timeout(monkeypatch):
+    a = _fast(AngelOneAdapter(sandbox=False), monkeypatch)
+    calls = []
+
+    def fake(path, payload=None, method="GET", timeout=10.0):
+        calls.append(path)
+        if len(calls) == 1:
+            raise _urlerr.URLError(TimeoutError("_ssl.c:993: The handshake operation timed out"))
+        return {"status": True, "message": "SUCCESS", "data": {"orderid": "OID1"}}
+
+    a._smartapi_request = fake
+    resp = a._place_real_order(_buy_req())
+    assert resp.order_id == "OID1" and len(calls) == 2
+
+
+def test_place_order_gives_up_cleanly_when_unreachable(monkeypatch):
+    a = _fast(AngelOneAdapter(sandbox=False), monkeypatch)
+    sent = []
+
+    def fake(path, payload=None, method="GET", timeout=10.0):
+        sent.append(path)
+        raise _urlerr.URLError(_ssl.SSLError("handshake timed out"))
+
+    a._smartapi_request = fake
+    with pytest.raises(RuntimeError, match="NOT placed"):
+        a._place_real_order(_buy_req())
+    assert len(sent) == 3
+
+
+def test_place_order_lost_reply_is_recovered_from_order_book_not_resent(monkeypatch):
+    a = _fast(AngelOneAdapter(sandbox=False), monkeypatch)
+    placed = []
+    now_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%d-%b-%Y %H:%M:%S")
+
+    def fake(path, payload=None, method="GET", timeout=10.0):
+        if path.endswith("placeOrder"):
+            placed.append(payload)
+            raise TimeoutError("The read operation timed out")
+        return {"status": True, "data": [{"orderid": "OID9", "ordertag": "ALGOCEabcd1234",
+                                           "tradingsymbol": "NIFTY15DEC2625900CE", "transactiontype": "BUY",
+                                           "updatetime": now_ist}]}
+
+    a._smartapi_request = fake
+    resp = a._place_real_order(_buy_req())
+    assert resp.order_id == "OID9" and len(placed) == 1
+
+
+def test_place_order_lost_reply_without_book_entry_is_not_resent(monkeypatch):
+    a = _fast(AngelOneAdapter(sandbox=False), monkeypatch)
+    placed = []
+
+    def fake(path, payload=None, method="GET", timeout=10.0):
+        if path.endswith("placeOrder"):
+            placed.append(payload)
+            raise TimeoutError("The read operation timed out")
+        return {"status": True, "data": None}
+
+    a._smartapi_request = fake
+    with pytest.raises(RuntimeError, match="NOT placed"):
+        a._place_real_order(_buy_req())
+    assert len(placed) == 1

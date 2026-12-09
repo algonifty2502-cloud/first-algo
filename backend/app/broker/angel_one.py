@@ -257,7 +257,7 @@ class AngelOneAdapter(BrokerAdapter):
             logger.warning("Angel One JWT token refresh failed: %s", exc)
         return False
 
-    def _smartapi_request(self, path: str, payload: dict | None = None, method: str = "GET") -> dict[str, Any]:
+    def _smartapi_request(self, path: str, payload: dict | None = None, method: str = "GET", timeout: float = 10.0) -> dict[str, Any]:
         """Execute an authenticated request against official Angel One SmartAPI endpoints."""
         if not self._connected or not self._jwt_token or not self._api_key:
             raise PermissionError("Angel One SmartAPI is not authenticated")
@@ -286,7 +286,7 @@ class AngelOneAdapter(BrokerAdapter):
                 headers=headers,
                 method=method,
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode())
 
         try:
@@ -459,6 +459,22 @@ class AngelOneAdapter(BrokerAdapter):
         )
 
     @staticmethod
+    def _reply_error(res: Any) -> Optional[str]:
+        """
+        Error text if a SmartAPI reply is a failure, else None. Angel One answers either
+        {status, message, errorcode, data} or, from its API gateway (e.g. expired token),
+        {success: false, message, errorCode, data: ""}.
+        """
+        if not isinstance(res, dict):
+            return "unexpected response"
+        code = str(res.get("errorcode") or res.get("errorCode") or "").strip()
+        if res.get("status") is False or res.get("success") is False or (code and code != "0"):
+            return f"{res.get('message') or 'request failed'}{f' ({code})' if code else ''}"
+        if "status" not in res and "success" not in res:
+            return "unexpected response"
+        return None
+
+    @staticmethod
     def _resolve_symbol_token(order: BrokerOrderRequest) -> Optional[str]:
         if order.symbol_token:
             return str(order.symbol_token)
@@ -477,6 +493,88 @@ class AngelOneAdapter(BrokerAdapter):
         if value is None:
             return "0"
         return str(Decimal(value).quantize(Decimal("0.05")))
+
+    # placeOrder network handling. Attempts only repeat when the request provably never reached
+    # Angel One (connect / TLS handshake / send failed), so a retry can never double an order.
+    _PLACE_ATTEMPTS = 3
+    _PLACE_TIMEOUT_SECONDS = 6.0
+    _PLACE_RETRY_DELAY_SECONDS = 0.7
+    _PLACE_LOOKUP_ATTEMPTS = 4
+    _PLACE_LOOKUP_DELAY_SECONDS = 1.0
+
+    @staticmethod
+    def _order_book_time(row: dict[str, Any]) -> Optional[datetime]:
+        from zoneinfo import ZoneInfo
+
+        for key in ("updatetime", "exchorderupdatetime", "exchtime"):
+            raw = str(row.get(key) or "").strip()
+            if not raw:
+                continue
+            try:
+                return datetime.strptime(raw, "%d-%b-%Y %H:%M:%S").replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+            except ValueError:
+                continue
+        return None
+
+    def _find_recent_order(self, order: BrokerOrderRequest, tag: str, since: datetime) -> Optional[str]:
+        """Order id of the order we just sent (same tag / symbol / side, placed after `since`), if Angel One has it."""
+        for attempt in range(self._PLACE_LOOKUP_ATTEMPTS):
+            if attempt:
+                time.sleep(self._PLACE_LOOKUP_DELAY_SECONDS)
+            try:
+                res = self.fetch_order_book()
+            except Exception as exc:
+                logger.warning("Order book lookup after lost placeOrder reply failed: %s", exc)
+                continue
+            if self._reply_error(res):
+                continue
+            for row in res.get("data") or []:
+                if str(row.get("ordertag") or "") != tag:
+                    continue
+                if str(row.get("tradingsymbol") or "").upper() != order.trading_symbol.upper():
+                    continue
+                if str(row.get("transactiontype") or "").upper() != order.side.value:
+                    continue
+                placed_at = self._order_book_time(row)
+                if placed_at is not None and placed_at < since - timedelta(seconds=5):
+                    continue
+                oid = str(row.get("orderid") or "").strip()
+                if oid and oid not in self._orders:
+                    return oid
+        return None
+
+    def _submit_place_order(self, order: BrokerOrderRequest, payload: dict[str, Any]) -> dict[str, Any]:
+        path = "/rest/secure/angelbroking/order/v1/placeOrder"
+        tag = str(payload.get("ordertag") or "")
+        since = datetime.now(timezone.utc)
+        for attempt in range(1, self._PLACE_ATTEMPTS + 1):
+            try:
+                return self._smartapi_request(path, payload=payload, method="POST", timeout=self._PLACE_TIMEOUT_SECONDS)
+            except urllib.error.HTTPError:
+                raise  # Angel One answered: its reply decides, never resend.
+            except urllib.error.URLError as exc:
+                # urllib wraps only connect / TLS handshake / send failures in URLError:
+                # Angel One never received this order, so sending it again is safe.
+                if attempt < self._PLACE_ATTEMPTS:
+                    logger.warning("Angel One placeOrder unreachable (%s); retry %s/%s",
+                                   exc.reason, attempt + 1, self._PLACE_ATTEMPTS)
+                    time.sleep(self._PLACE_RETRY_DELAY_SECONDS)
+                    continue
+                raise RuntimeError(
+                    f"Angel One unreachable after {self._PLACE_ATTEMPTS} attempts ({exc.reason}); order NOT placed."
+                ) from exc
+            except (TimeoutError, ConnectionError, OSError) as exc:
+                # The order was sent but the reply was lost: it may exist. Never resend; look it up.
+                logger.error("Angel One placeOrder reply lost (%s); checking order book for tag %s", exc, tag)
+                found = self._find_recent_order(order, tag, since) if tag else None
+                if found:
+                    logger.warning("Recovered order %s from order book after lost placeOrder reply", found)
+                    return {"status": True, "message": "RECOVERED", "data": {"orderid": found}}
+                raise RuntimeError(
+                    f"Angel One did not answer placeOrder ({exc}) and the order is not in the order book; "
+                    "order treated as NOT placed. Check the Angel One order book."
+                ) from exc
+        raise RuntimeError("Angel One placeOrder failed")  # pragma: no cover
 
     def _place_real_order(self, order: BrokerOrderRequest) -> BrokerOrderResponse:
         """POST /order/v1/placeOrder. Raises on any broker-side rejection of the request."""
@@ -509,13 +607,12 @@ class AngelOneAdapter(BrokerAdapter):
             "ANGEL ONE LIVE ORDER -> %s %s x%s (%s, token=%s)",
             order.side.value, order.trading_symbol, order.quantity, order_type, token,
         )
-        res = self._smartapi_request("/rest/secure/angelbroking/order/v1/placeOrder", payload=payload, method="POST")
+        res = self._submit_place_order(order, payload)
         data = res.get("data") or {}
         order_id = str(data.get("orderid") or "").strip()
         if not res.get("status") or not order_id:
-            msg = res.get("message") or "placeOrder failed"
-            code = res.get("errorcode") or ""
-            raise RuntimeError(f"Angel One rejected order request: {msg} {code}".strip())
+            err = self._reply_error(res) or (res.get("message") or "placeOrder failed")
+            raise RuntimeError(f"Angel One rejected order request: {err}")
 
         response = BrokerOrderResponse(
             broker=BrokerType.ANGEL_ONE,
@@ -549,6 +646,10 @@ class AngelOneAdapter(BrokerAdapter):
     def fetch_live_order_status(self, order_id: str) -> Optional[BrokerOrderResponse]:
         """Read the real order state from the Angel One order book."""
         res = self.fetch_order_book()
+        if self._reply_error(res):
+            # Order book unreadable (e.g. session expired): status unknown, not "missing".
+            logger.warning("Angel One order book unreadable for %s: %s", order_id, self._reply_error(res))
+            return None
         for row in res.get("data") or []:
             if str(row.get("orderid")) != str(order_id):
                 continue
@@ -611,7 +712,11 @@ class AngelOneAdapter(BrokerAdapter):
     def fetch_net_quantity(self, trading_symbol: str, exchange: str = "NFO") -> Optional[int]:
         """Net open quantity for `trading_symbol` in the demat (getPosition). None if unknown."""
         res = self.fetch_positions()
-        if not res.get("status") and res.get("data") is None:
+        err = self._reply_error(res)
+        if err:
+            # Never report 0 when the demat could not be read: the exit path would treat it as
+            # "already flat" and skip the real SELL. None = unknown -> sell the algo quantity.
+            logger.warning("Angel One positions unreadable for %s: %s", trading_symbol, err)
             return None
         total = 0
         for row in res.get("data") or []:

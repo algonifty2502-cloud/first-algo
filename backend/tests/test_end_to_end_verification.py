@@ -430,3 +430,66 @@ def test_live_execution_single_open_position_rule():
     req2 = BrokerOrderRequest(trading_symbol="NIFTY_CE", side=OrderSide.BUY, quantity=65, price=Decimal("105"))
     with pytest.raises(ValueError, match="One-open-position rule violated"):
         registry.route_strategy_order(req2)
+
+
+# ===========================================================================
+# PAPER STRATEGY EXECUTION: selected strike live rate, lots x exchange lot size
+# ===========================================================================
+
+def _paper_two_lot_session():
+    from app.options.service import select_contract_quick
+
+    eng = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(eng)
+    session = Session(eng)
+    # Overview selection for 2 lots: the snapshot stores the TOTAL quantity (2 x 65 = 130).
+    _sel, _entry, contract, snapshot = select_contract_quick(session, SimulatedMasterRequest(
+        reference_spot=Decimal("24500"), strike_step=Decimal("50"), lot_size=130,
+        expiry=date(2099, 1, 29), option_type="CE",
+    ))
+    assert snapshot.lot_size == 130
+    update_portfolio_account(session, PortfolioAccountUpdate(total_capital=Decimal("100000.00")))
+    return eng, session, contract.instrument_identifier
+
+
+def _triggered_engine(symbol):
+    strat = ThreeCandleStrategyEngine(instrument_id=symbol)
+    strat.setup.selected_contract_id = symbol
+    strat.setup.state = ThreeCandleState.ENTRY_TRIGGERED
+    strat.setup.data_feed_valid = True
+    return strat
+
+
+def test_paper_strategy_buy_two_lots_buys_130_at_selected_strike_tick():
+    from app.execution.paper_bridge import _execute_paper_entry
+
+    eng, session, symbol = _paper_two_lot_session()
+    try:
+        strat = _triggered_engine(symbol)
+        tick = LiveTick(token="SIM_OPT", exchange_type=2, last_traded_price=Decimal("200.00"))
+        _execute_paper_entry(session, strat, tick, side="CE", lots=2)
+
+        pos = session.scalar(select(PaperPositionRecord).where(PaperPositionRecord.status == "OPEN"))
+        assert pos is not None and pos.instrument_identifier == symbol
+        assert pos.quantity == 130  # 2 lots x 65, not 2 x 130
+        assert pos.average_entry_price == Decimal("200.4000")  # live tick + 0.2% slippage
+        assert strat.setup.has_active_position and strat.setup.entry_quantity == 130
+    finally:
+        session.close()
+        eng.dispose()
+
+
+def test_paper_strategy_buy_never_fills_at_made_up_price():
+    from app.execution.paper_bridge import _execute_paper_entry
+
+    eng, session, symbol = _paper_two_lot_session()
+    try:
+        strat = _triggered_engine(symbol)
+        _execute_paper_entry(session, strat, None, side="CE", lots=1)
+
+        assert session.scalar(select(PaperOrderRecord)) is None
+        assert not strat.setup.has_active_position
+        assert "live rate unavailable" in (strat.setup.status_message or "")
+    finally:
+        session.close()
+        eng.dispose()

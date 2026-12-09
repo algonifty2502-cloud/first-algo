@@ -74,12 +74,16 @@ def place_paper_order(db: Session, request: PaperOrderRequest) -> PaperOrderReco
 
     selected = get_selected_contract(db)
     lot_size: int | None = None
-    if selected is not None and selected[2].instrument_identifier == request.instrument_identifier:
+    if order.strategy_id in ("THREE_CANDLE_CE", "THREE_CANDLE_PE") and db.get(
+        OptionContractRecord, request.instrument_identifier
+    ) is not None:
+        # Strategy orders are sized as lots x exchange lot size; validate against that lot size
+        # (the selection snapshot holds the total quantity, not the per-lot size).
+        from app.execution.paper_bridge import paper_lot_size
+
+        lot_size = paper_lot_size(request.instrument_identifier)
+    elif selected is not None and selected[2].instrument_identifier == request.instrument_identifier:
         lot_size = selected[3].lot_size
-    elif order.strategy_id in ("THREE_CANDLE_CE", "THREE_CANDLE_PE"):
-        registered_contract = db.get(OptionContractRecord, request.instrument_identifier)
-        if registered_contract is not None:
-            lot_size = 65
 
     # A closing SELL must always be allowed for any open position (square-off / emergency stop),
     # even when that contract is no longer the session's selected contract. The open-position

@@ -506,6 +506,32 @@ function AuthScreen({ screen, setScreen, token, setToken, externalNotice, onSign
   </section></main>
 }
 
+const OVERVIEW_SELECTION_PREFIX = 'nifty.overviewSelection.'
+type OverviewSelection = { ceStrike: string; peStrike: string; ceLots: number; peLots: number }
+function readOverviewSelection(key: string): OverviewSelection | null {
+  try {
+    const raw = JSON.parse(localStorage.getItem(key) ?? 'null')
+    if (!raw || typeof raw !== 'object') return null
+    const strike = (v: unknown) => (typeof v === 'string' && /^\d+$/.test(v) ? v : undefined)
+    const lots = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v >= 1 ? v : undefined)
+    const ceStrike = strike(raw.ceStrike), peStrike = strike(raw.peStrike)
+    if (!ceStrike || !peStrike) return null
+    return { ceStrike, peStrike, ceLots: lots(raw.ceLots) ?? 1, peLots: lots(raw.peLots) ?? 1 }
+  } catch {
+    return null
+  }
+}
+// Sign out wipes storage but keeps the saved CE/PE strike + lot choices (no secrets in them).
+function clearStorageKeepingOverviewSelection() {
+  const keep: [string, string][] = []
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i)
+    if (k && k.startsWith(OVERVIEW_SELECTION_PREFIX)) keep.push([k, localStorage.getItem(k) ?? ''])
+  }
+  localStorage.clear()
+  keep.forEach(([k, v]) => localStorage.setItem(k, v))
+}
+
 function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?: string) => void }) {
   const [page, setPage] = useState<Page>('overview')
   const [health, setHealth] = useState<Health | null>(null)
@@ -592,10 +618,18 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
   const [feedStarting, setFeedStarting] = useState(false)
   const [activeOptionSide, setActiveOptionSide] = useState<'CE' | 'PE'>('CE')
   const [strategySideTab, setStrategySideTab] = useState<'CE' | 'PE'>('CE')
-  const [ceStrike, setCeStrike] = useState('25600')
-  const [peStrike, setPeStrike] = useState('25600')
-  const [ceLots, setCeLots] = useState(1)
-  const [peLots, setPeLots] = useState(1)
+  // CE / PE strike + lots survive refresh, Start Algo and re-login (per user, this browser).
+  const overviewSelectionKey = `${OVERVIEW_SELECTION_PREFIX}${user.client_id}`
+  const [savedSelection] = useState(() => readOverviewSelection(overviewSelectionKey))
+  const [ceStrike, setCeStrike] = useState(savedSelection?.ceStrike ?? '25600')
+  const [peStrike, setPeStrike] = useState(savedSelection?.peStrike ?? '25600')
+  const [ceLots, setCeLots] = useState(savedSelection?.ceLots ?? 1)
+  const [peLots, setPeLots] = useState(savedSelection?.peLots ?? 1)
+  useEffect(() => {
+    try {
+      localStorage.setItem(overviewSelectionKey, JSON.stringify({ ceStrike, peStrike, ceLots, peLots }))
+    } catch { /* storage unavailable */ }
+  }, [overviewSelectionKey, ceStrike, peStrike, ceLots, peLots])
   const [customCeRate, setCustomCeRate] = useState<string>('')
   const [customPeRate, setCustomPeRate] = useState<string>('')
   const [overviewTab, setOverviewTab] = useState<'order' | 'position' | 'margin'>('order')
@@ -1335,7 +1369,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
       </div>
     </aside>
     <main className="main-area">
-      <header className="topbar"><div><span className="crumb">WORKSPACE /</span> {pageTitle(page)}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(() => { try { localStorage.clear(); sessionStorage.clear(); } catch { } document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; onSignOut() }) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
+      <header className="topbar"><div><span className="crumb">WORKSPACE /</span> {pageTitle(page)}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(() => { try { clearStorageKeepingOverviewSelection(); sessionStorage.clear(); } catch { } document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; onSignOut() }) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
       <section className="content">
         <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? (liveTradingEnabled ? 'Your live demat trading workspace at a glance.' : 'Your paper trading workspace at a glance.') : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#34d399' : '#fbbf24' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<button className="secondary-button" style={{ padding: '6px 14px', fontSize: '11px' }} disabled={saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.', () => syncExecutionState(false))} title="Pause automated strategy execution">Pause Algo</button>) : (<div style={{ display: 'flex', gap: '8px' }}><button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/start', { method: 'POST', body: JSON.stringify({ ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined, ce_lots: ceLots, pe_lots: peLots }) }), 'Dual Algo started! Monitoring NIFTY CE & PE live ticks.', () => syncExecutionState(false))} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button><button type="button" className="secondary-button" style={{ padding: '6px 12px', fontSize: '11px', borderColor: 'rgba(96, 165, 250, 0.36)', color: '#93c5fd', background: 'rgba(96, 165, 250, 0.1)' }} disabled={saving} onClick={() => void runAction(async () => { await request('/api/v1/strategy/three-candle/simulate-entry', { method: 'POST', body: JSON.stringify({ side: 'CE', ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined }) }); setOverviewTab('position'); }, '3-Candle strategy breakout confirmed on selected strike! Virtual BUY order filled.', () => syncExecutionState(false))} title="Execute strategy buy entry on selected strike price">⚡ Test Breakout BUY</button></div>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
         {page === 'overview' && <>

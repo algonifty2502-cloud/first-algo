@@ -358,6 +358,20 @@ def _trigger_full_square_off(user_id: Optional[str], reason: str) -> None:
     threading.Thread(target=_run, name=f"square-off-{reason}-{key}", daemon=True).start()
 
 
+def paper_lot_size(symbol: str) -> int:
+    """Exchange lot size of an option contract (Angel One scrip master), 65 if unknown."""
+    try:
+        from app.options.live_market_service import live_option_service
+
+        inst = live_option_service.get_instrument_by_symbol(symbol)
+        size = int(float((inst or {}).get("lotsize") or 0))
+        if size > 0:
+            return size
+    except Exception:
+        pass
+    return 65
+
+
 def _execute_paper_entry(
     db: SessionLocal,
     engine: ThreeCandleStrategyEngine,
@@ -383,9 +397,10 @@ def _execute_paper_entry(
     if target_symbol is None and selected is not None:
         _selection, _snapshot, selected_contract, lot_meta = selected
         target_symbol = selected_contract.instrument_identifier
-        lot_size = lot_meta.lot_size if lot_meta else 65
-    elif selected is not None and selected[2].instrument_identifier == target_symbol:
-        lot_size = selected[3].lot_size if selected[3] else 65
+    # The selection snapshot stores the TOTAL quantity (lots x lot size); `lots` is applied
+    # below, so the per-lot size must be the exchange lot size, not the snapshot value.
+    if target_symbol is not None:
+        lot_size = paper_lot_size(target_symbol)
 
     if target_symbol is None:
         try:
@@ -428,12 +443,11 @@ def _execute_paper_entry(
     )
 
     if fill_price is None or fill_price <= 0:
-        if is_live_broker:
-            setup.status_message = f"Entry blocked: Live rate unavailable for {target_symbol}"
-            logger.warning(setup.status_message)
-            persist_strategy_setup(db, setup)
-            return
-        fill_price = Decimal("125.0000")
+        # Paper fills only at the selected strike's live rate; never at a made-up price.
+        setup.status_message = f"Paper entry waiting: live rate unavailable for {target_symbol}"
+        logger.warning(setup.status_message)
+        persist_strategy_setup(db, setup)
+        return
 
     # Realistic slippage model: +0.2% on market BUY fill
     slippage = (fill_price * Decimal("0.002")).quantize(Decimal("0.05"), rounding=ROUND_HALF_UP)
