@@ -1,5 +1,6 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import { GlassConfirmModal, GlassConfirmOptions } from './components/GlassConfirmModal'
+import { GlassFormModal } from './components/GlassFormModal'
 import { GlassSelect } from './components/GlassSelect'
 import { GlassToastViewport, ToastItem, ToastTone, getToastDurationMs } from './components/GlassToastViewport'
 
@@ -1408,7 +1409,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     <main className="main-area">
       <header className="topbar"><div><span className="crumb">WORKSPACE /</span> {pageTitle(page)}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(() => { try { clearStorageKeepingOverviewSelection(); sessionStorage.clear(); } catch { } document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; onSignOut() }) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
       <section className="content">
-        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? (liveTradingEnabled ? 'Your live demat trading workspace at a glance.' : 'Your paper trading workspace at a glance.') : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#34d399' : '#fbbf24' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<button className="secondary-button" style={{ padding: '6px 14px', fontSize: '11px' }} disabled={saving} onClick={() => { setAutomationStatus((prev) => (prev ? { ...prev, automation: 'stopped' } : prev)); void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.', () => syncExecutionState(false)) }} title="Pause automated strategy execution">Pause Algo</button>) : (<div style={{ display: 'flex', gap: '8px' }}><button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => { setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)); void runAction(async () => { await request('/api/v1/strategy/automation/start', { method: 'POST', body: JSON.stringify({ ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined, ce_lots: ceLots, pe_lots: peLots }) }); setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)) }, 'Dual Algo started! Monitoring NIFTY CE & PE live ticks.', () => syncExecutionState(false)) }} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button><button type="button" className="secondary-button" style={{ padding: '6px 12px', fontSize: '11px', borderColor: 'rgba(96, 165, 250, 0.36)', color: '#93c5fd', background: 'rgba(96, 165, 250, 0.1)' }} disabled={saving} onClick={() => void runAction(async () => { await request('/api/v1/strategy/three-candle/simulate-entry', { method: 'POST', body: JSON.stringify({ side: 'CE', ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined }) }); setOverviewTab('position'); }, '3-Candle strategy breakout confirmed on selected strike! Virtual BUY order filled.', () => syncExecutionState(false))} title="Execute strategy buy entry on selected strike price">⚡ Test Breakout BUY</button></div>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
+        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? (liveTradingEnabled ? 'Your live demat trading workspace at a glance.' : 'Your paper trading workspace at a glance.') : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#34d399' : '#fbbf24' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}><button className="secondary-button" style={{ padding: '6px 14px', fontSize: '11px' }} disabled={saving} onClick={() => { setAutomationStatus((prev) => (prev ? { ...prev, automation: 'stopped' } : prev)); void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.', () => syncExecutionState(false)) }} title="Pause automated strategy execution">Pause Algo</button><button type="button" className={`emergency-stop-round ${risk?.emergency_stop ? 'is-active' : ''}`} disabled={saving} onClick={() => void toggleEmergencyStop()} title={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'} aria-label={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'}><span>{risk?.emergency_stop ? 'RESET' : 'STOP'}</span></button></div>) : (<div style={{ display: 'flex', gap: '8px' }}><button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => { setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)); void runAction(async () => { await request('/api/v1/strategy/automation/start', { method: 'POST', body: JSON.stringify({ ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined, ce_lots: ceLots, pe_lots: peLots }) }); setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)) }, 'Dual Algo started! Monitoring NIFTY CE & PE live ticks.', () => syncExecutionState(false)) }} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button><button type="button" className="secondary-button" style={{ padding: '6px 12px', fontSize: '11px', borderColor: 'rgba(96, 165, 250, 0.36)', color: '#93c5fd', background: 'rgba(96, 165, 250, 0.1)' }} disabled={saving} onClick={() => void runAction(async () => { await request('/api/v1/strategy/three-candle/simulate-entry', { method: 'POST', body: JSON.stringify({ side: 'CE', ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined }) }); setOverviewTab('position'); }, '3-Candle strategy breakout confirmed on selected strike! Virtual BUY order filled.', () => syncExecutionState(false))} title="Execute strategy buy entry on selected strike price">⚡ Test Breakout BUY</button><button type="button" className={`emergency-stop-round ${risk?.emergency_stop ? 'is-active' : ''}`} disabled={saving} onClick={() => void toggleEmergencyStop()} title={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'} aria-label={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'}><span>{risk?.emergency_stop ? 'RESET' : 'STOP'}</span></button></div>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
         {page === 'overview' && <>
           <section className="metric-grid">
             <Metric label="DAILY P&L" value={money(portfolio?.daily_pnl ?? null)} detail={liveTradingEnabled ? (portfolio ? 'Demat · realised + MTM (broker)' : 'Demat data unavailable') : portfolio?.cost_estimate_configured ? 'Net of estimated costs' : 'Cost rates not configured'} positive={Number(portfolio?.daily_pnl ?? 0) >= 0} />
@@ -1980,17 +1981,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                     required
                   />
                 </label>
-                <div className="risk-action-row">
-                  <button className="primary-button" disabled={saving}>
+                <div className="risk-action-row" style={{ display: 'flex' }}>
+                  <button className="primary-button" style={{ width: '100%' }} disabled={saving}>
                     {saving ? 'Saving…' : 'Save Risk Rules'}
-                  </button>
-                  <button
-                    type="button"
-                    className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'}
-                    disabled={saving}
-                    onClick={() => void toggleEmergencyStop()}
-                  >
-                    {risk?.emergency_stop ? 'Reset Emergency' : '⚠ Emergency Stop'}
                   </button>
                 </div>
               </form>
@@ -2452,9 +2445,14 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                       <small style={{ textAlign: 'center', color: '#93c5fd', display: 'block', marginTop: 4 }}>✓ Signals route exclusively to this broker</small>
                     )}
                   </div>
-                  {connectingBroker === b.broker && (
-                    <form className="broker-connect-form" onSubmit={handleConnectBroker}>
-                      <h4>Authenticate {b.display_name}</h4>
+                  <GlassFormModal
+                    open={connectingBroker === b.broker}
+                    eyebrow={`CONNECT ${b.display_name.split(' ')[0].toUpperCase()}`}
+                    title={`Authenticate ${b.display_name}`}
+                    busy={saving}
+                    onClose={() => setConnectingBroker(null)}
+                  >
+                    <form className="broker-connect-form in-modal" onSubmit={handleConnectBroker}>
                       <Field label="API Key" value={brokerCreds.api_key} onChange={(v) => setBrokerCreds({ ...brokerCreds, api_key: v })} placeholder="Enter API Key" required type="text" />
                       <Field label={b.broker === 'ZERODHA' ? 'User ID' : 'Client Code / User ID'} value={brokerCreds.client_code} onChange={(v) => setBrokerCreds({ ...brokerCreds, client_code: v })} placeholder="e.g. AB1234" required type="text" />
                       {b.broker === 'ZERODHA' && <>
@@ -2471,10 +2469,10 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                       </>}
                       <div className="form-actions">
                         <button className="primary-button" type="submit" disabled={saving}>{saving ? 'Connecting…' : 'Authenticate & Save'}</button>
-                        <button className="secondary-button" type="button" onClick={() => setConnectingBroker(null)}>Cancel</button>
+                        <button className="secondary-button" type="button" disabled={saving} onClick={() => setConnectingBroker(null)}>Cancel</button>
                       </div>
                     </form>
-                  )}
+                  </GlassFormModal>
                 </div>
               ))}
             </div>

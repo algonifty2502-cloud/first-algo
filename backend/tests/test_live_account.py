@@ -265,3 +265,53 @@ def test_sandbox_session_is_rejected_for_live_data(fake_broker, monkeypatch):
     monkeypatch.setattr(adapter, "_jwt_token", "ao_sim_jwt_abc123", raising=False)
     with pytest.raises(live.LiveAccountError, match="SANDBOX"):
         live.live_portfolio_summary("u1")
+
+
+def test_live_broker_card_shows_real_demat_funds(fake_broker):
+    card = live.live_broker_card("u1")
+    assert card["available_funds"] == "180500.50"
+    assert card["used_margin"] == "69499.50"
+    assert card["positions_count"] == 1 and card["orders_count"] == 3
+
+
+def test_broker_summary_replaces_placeholder_funds_in_live_mode(fake_broker):
+    from types import SimpleNamespace
+
+    from app.broker.routes import _summary
+
+    class SummaryRegistry:
+        def __init__(self, live_enabled):
+            self.live_enabled = live_enabled
+
+        def get_summary(self):
+            return {"live_trading_enabled": self.live_enabled, "brokers": [
+                {"broker": "ANGEL_ONE", "connected": True, "available_funds": "500000.00", "used_margin": "0.00",
+                 "positions_count": 0, "orders_count": 0, "message": "CONNECTED"},
+            ]}
+
+    db = SimpleNamespace(info={"user_id": "u1"})
+    live_card = _summary(SummaryRegistry(True), db)["brokers"][0]
+    assert live_card["available_funds"] == "180500.50" and live_card["used_margin"] == "69499.50"
+    assert live_card["positions_count"] == 1 and live_card["orders_count"] == 3
+    paper_card = _summary(SummaryRegistry(False), db)["brokers"][0]
+    assert paper_card["available_funds"] == "500000.00"
+
+
+def test_broker_summary_never_shows_placeholder_when_live_funds_fail(fake_broker, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.broker.routes import _summary
+
+    adapter, _reg = fake_broker
+    monkeypatch.setattr(adapter, "_jwt_token", "ao_sim_token", raising=False)
+
+    class SummaryRegistry:
+        def get_summary(self):
+            return {"live_trading_enabled": True, "brokers": [
+                {"broker": "ANGEL_ONE", "connected": True, "available_funds": "500000.00", "used_margin": "0.00",
+                 "positions_count": 0, "orders_count": 0, "message": "CONNECTED"},
+            ]}
+
+    card = _summary(SummaryRegistry(), SimpleNamespace(info={"user_id": "u1"}))["brokers"][0]
+    assert card["available_funds"] is None and card["used_margin"] is None
+    assert card["message"].startswith("LIVE FUNDS UNAVAILABLE")

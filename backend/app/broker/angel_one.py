@@ -839,7 +839,8 @@ class AngelOneAdapter(BrokerAdapter):
             broker=BrokerType.ANGEL_ONE,
             display_name=self.display_name,
             connected=self._connected,
-            account_id_masked=masked,
+            # The account is shown only while it is actually connected.
+            account_id_masked=masked if self._connected else None,
             token_expiry=self._token_expiry.isoformat() if self._token_expiry else None,
             execution_mode="LIVE" if not self._sandbox and self._connected else "PAPER",
             live_trading_enabled=not self._sandbox and self._connected,

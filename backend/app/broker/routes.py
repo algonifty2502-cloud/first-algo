@@ -39,12 +39,41 @@ class EnableLiveTradingRequest(BaseModel):
 # Multi-Broker Registry Endpoints (Strictly User-Scoped)
 # -------------------------------------------------------------
 
+def _summary(registry, db: Session) -> dict[str, Any]:
+    """Broker summary; in LIVE mode the connected Angel One card shows the real demat figures.
+
+    The adapter's own funds are a placeholder, so in live mode they are replaced with Angel One's
+    getRMS / position / order book data, or left empty (never a made-up amount) if unavailable.
+    """
+    summary = registry.get_summary()
+    if not summary.get("live_trading_enabled"):
+        return summary
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    for card in summary.get("brokers", []):
+        if card.get("broker") != BrokerType.ANGEL_ONE.value or not card.get("connected"):
+            continue
+        try:
+            from app.live_account.service import live_broker_card
+
+            live = live_broker_card(user_id, db)
+            card.update(
+                available_funds=live["available_funds"],
+                used_margin=live["used_margin"],
+                positions_count=live["positions_count"],
+                orders_count=live["orders_count"],
+            )
+        except Exception as exc:
+            card.update(available_funds=None, used_margin=None)
+            card["message"] = f"LIVE FUNDS UNAVAILABLE · {exc}"[:200]
+    return summary
+
+
 @router.get("/summary")
 def get_multi_broker_summary(db: Session = Depends(get_db)) -> dict[str, Any]:
     """Retrieve connection and status summary for Angel One, Zerodha, and Motilal Oswal for the authenticated user."""
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
     registry = get_user_broker_registry(user_id, db=db)
-    return registry.get_summary()
+    return _summary(registry, db)
 
 
 @router.put("/active")
@@ -71,7 +100,7 @@ def set_active_broker(body: SetActiveBrokerRequest, db: Session = Depends(get_db
                     is_active_route=True,
                 ))
             db.commit()
-        return {**res, "summary": registry.get_summary()}
+        return {**res, "summary": _summary(registry, db)}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -96,7 +125,7 @@ def enable_live_trading(
                 cfg.execution_mode = "LIVE"
                 cfg.live_trading_enabled = True
                 db.commit()
-        return {**res, "summary": registry.get_summary()}
+        return {**res, "summary": _summary(registry, db)}
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
@@ -117,7 +146,7 @@ def disable_live_trading(
             cfg.execution_mode = "PAPER"
             cfg.live_trading_enabled = False
             db.commit()
-    return {**res, "summary": registry.get_summary()} if include_summary else res
+    return {**res, "summary": _summary(registry, db)} if include_summary else res
 
 
 # -------------------------------------------------------------
@@ -182,7 +211,7 @@ def connect_broker(
                 logger.info("Auto-started Angel One feed on connect: %s", feed_res)
             except Exception as exc:
                 logger.warning("Could not auto-start Angel One feed: %s", exc)
-        return {**result.model_dump(), "summary": registry.get_summary()}
+        return {**result.model_dump(), "summary": _summary(registry, db)}
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Unsupported broker: {broker_type}")
 
@@ -219,7 +248,7 @@ def disconnect_broker(broker_type: BrokerType, db: Session = Depends(get_db)) ->
             "broker": broker_type.value,
             "disconnected": True,
             "message": f"{adapter.display_name} disconnected.",
-            "summary": registry.get_summary(),
+            "summary": _summary(registry, db),
         }
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Unsupported broker: {broker_type}")

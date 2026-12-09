@@ -476,3 +476,20 @@ def live_portfolio_summary(user_id: Optional[str], db: Any = None) -> dict[str, 
             "m2m_unrealised": _money(_dec(rms.get("m2munrealized"))),
         },
     }
+
+
+def live_broker_card(user_id: Optional[str], db: Any = None) -> dict[str, Any]:
+    """Real demat figures for the Multi-Broker Angel One card (funds, margin, positions, orders today)."""
+    adapter = _connected_angel_adapter(user_id, db)
+    rms, funds_status = _rms(user_id, adapter)
+    positions = _positions(user_id, adapter)
+    orders = _order_book(user_id, adapter)
+    open_rows, _closed = _position_rows(positions, orders)
+    return {
+        "available_funds": _money(_dec(rms.get("availablecash"))) if rms else None,
+        "used_margin": _money(_dec(rms.get("utiliseddebits"))) if rms else None,
+        "positions_count": len(open_rows),
+        "orders_count": len(orders),
+        "funds_status": funds_status["state"],
+        "funds_message": funds_status["message"],
+    }

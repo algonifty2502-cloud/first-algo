@@ -421,6 +421,11 @@ td {
   height: 7px;
 }
 
+/* A little room between the ALGO ACTIVE/STOPPED label and the action buttons below it. */
+.algo-state > div {
+  margin-top: 10px;
+}
+
 .algo-state small {
   display: block;
   margin: 7px 0 0 auto;
@@ -1585,6 +1590,65 @@ tr:last-child td {
   margin: 0 0 10px;
   font-size: 12.5px;
   color: var(--accent-primary);
+}
+
+.glass-modal-card.glass-form-modal {
+  width: min(100%, 460px);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}
+
+.glass-modal-card.tone-info {
+  border-color: rgba(96, 165, 250, 0.3);
+}
+
+.broker-connect-form.in-modal {
+  background: transparent;
+  backdrop-filter: none;
+  border: none;
+  padding: 0;
+  margin-top: 6px;
+}
+
+.broker-connect-form.in-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.broker-connect-form.in-modal .field {
+  gap: 8px;
+  font-size: 11px;
+  letter-spacing: 0.01em;
+}
+
+.broker-connect-form.in-modal .field input {
+  height: 42px;
+  padding: 0 14px;
+}
+
+.broker-connect-form.in-modal small,
+.broker-connect-form.in-modal > div:not(.form-actions) {
+  margin: -6px 0 0 !important;
+}
+
+.broker-connect-form.in-modal .form-actions {
+  justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
+  margin-top: 6px;
+  padding-top: 16px;
+  border-top: 1px solid var(--glass-border);
+}
+
+.broker-connect-form.in-modal .form-actions button {
+  height: 40px;
+  min-width: 104px;
+  padding: 0 18px;
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .broker-connect-form .form-actions {
@@ -3085,4 +3149,61 @@ tr:last-child td {
     right: 12px;
     width: auto;
   }
+}
+
+/* Round "STOP" emergency button in the Overview header (same action as before). */
+.emergency-stop-round {
+  position: relative;
+  flex: 0 0 auto;
+  width: 52px;
+  height: 52px;
+  padding: 0;
+  border-radius: 50%;
+  border: 3px solid #1b1d22;
+  background: radial-gradient(circle at 34% 28%, #ff6b6b 0%, #ef2b2b 42%, #c3161b 78%, #9e0f14 100%);
+  box-shadow:
+    0 0 0 1.5px rgba(255, 255, 255, 0.08),
+    0 6px 14px rgba(0, 0, 0, 0.55),
+    inset 0 -4px 8px rgba(0, 0, 0, 0.28),
+    inset 0 3px 6px rgba(255, 255, 255, 0.28);
+  color: #fff;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.12s ease, box-shadow 0.12s ease, filter 0.12s ease;
+}
+
+.emergency-stop-round span {
+  font-size: 11.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+.emergency-stop-round:hover:not(:disabled) {
+  filter: brightness(1.08);
+  box-shadow:
+    0 0 0 1.5px rgba(255, 255, 255, 0.12),
+    0 0 18px rgba(239, 43, 43, 0.45),
+    0 6px 14px rgba(0, 0, 0, 0.55),
+    inset 0 -4px 8px rgba(0, 0, 0, 0.28),
+    inset 0 3px 6px rgba(255, 255, 255, 0.28);
+}
+
+.emergency-stop-round:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.emergency-stop-round:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.emergency-stop-round.is-active {
+  background: radial-gradient(circle at 34% 28%, #ffd27a 0%, #f59e0b 45%, #c27106 100%);
+}
+
+.emergency-stop-round.is-active span {
+  font-size: 10px;
 }
