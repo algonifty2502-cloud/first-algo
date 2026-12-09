@@ -361,6 +361,7 @@ def angel_one_feed_status(
     expiry: Optional[str] = None,
     ce_lots: Optional[int] = None,
     pe_lots: Optional[int] = None,
+    apply_selection: bool = False,
     db: Session = Depends(get_db),
 ) -> AngelOneFeedStatus:
     """Return detailed Angel One feed status and simultaneous live rates for spot, NIFTY CE, and NIFTY PE."""
@@ -455,8 +456,8 @@ def angel_one_feed_status(
                     pe_ltp = option_ltp
 
         # Keep user dual CE/PE strategy engines synchronized with active Overview strike/expiry selections.
-        # While the algo is running its CE/PE strikes + lots are the ones saved at Start Algo: another
-        # device/tab polling with its own (default) strikes must not re-bind the running algo.
+        # While the algo is running, background polls (from any device/tab) never re-bind it; only an
+        # explicit user edit (apply_selection) moves the running algo to the new strike/lots.
         algo_running = False
         if user_id:
             try:
@@ -465,7 +466,7 @@ def angel_one_feed_status(
                 algo_running = is_algo_running(user_id, db)
             except Exception:
                 algo_running = False
-        if user_id and not algo_running and (ce_strike is not None or pe_strike is not None or expiry is not None or ce_lots is not None or pe_lots is not None):
+        if user_id and (not algo_running or apply_selection) and (ce_strike is not None or pe_strike is not None or expiry is not None or ce_lots is not None or pe_lots is not None):
             try:
                 from app.strategy.user_strategy_registry import bind_user_dual_contracts
 
@@ -478,6 +479,19 @@ def angel_one_feed_status(
                     ce_lots=ce_lots,
                     pe_lots=pe_lots,
                 )
+                if algo_running:
+                    from app.strategy.algo_state import set_algo_running
+
+                    set_algo_running(
+                        user_id,
+                        True,
+                        db,
+                        ce_strike=ce_strike,
+                        pe_strike=pe_strike,
+                        expiry=expiry,
+                        ce_lots=ce_lots,
+                        pe_lots=pe_lots,
+                    )
             except Exception:
                 pass
 

@@ -827,7 +827,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     }
   }, [applyPortfolio, applyRisk, applySelected, loadLiveAccountData])
 
-  const fetchFeedStatus = useCallback((ceS?: string, peS?: string, exp?: string) => {
+  const fetchFeedStatus = useCallback((ceS?: string, peS?: string, exp?: string, opts?: { ceLots?: number; peLots?: number; apply?: boolean }) => {
     const params = new URLSearchParams()
     const effCe = ceS ?? ceStrike
     const effPe = peS ?? peStrike
@@ -835,8 +835,10 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     if (effCe) params.set('ce_strike', effCe)
     if (effPe) params.set('pe_strike', effPe)
     if (effExp) params.set('expiry', effExp)
-    params.set('ce_lots', String(ceLots))
-    params.set('pe_lots', String(peLots))
+    params.set('ce_lots', String(opts?.ceLots ?? ceLots))
+    params.set('pe_lots', String(opts?.peLots ?? peLots))
+    // An explicit user edit also moves a running algo to the new strike/lots; background polls never do.
+    if (opts?.apply) params.set('apply_selection', 'true')
     return request<FeedStatusData>(`/api/v1/market-data/angel-one/feed-status?${params.toString()}`)
       .then((st) => {
         setFeedStatus(st)
@@ -945,24 +947,32 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
 
   useEffect(() => { void refresh() }, [refresh])
 
-  // CE / PE strike + lots + expiry follow the server: while the algo runs they are locked to what
-  // Start Algo saved (any device shows the same); otherwise a device with no saved choice adopts them.
+  // CE / PE strike + lots + expiry follow the server: while the algo runs, any device adopts the running
+  // selection whenever it changes (Start Algo, or an edit made on another device); otherwise a device with
+  // no saved choice adopts it once. Strike and lots stay editable while the algo runs.
   const algoActive = automationStatus?.automation === 'active'
   const algoActiveRef = useRef(false)
   algoActiveRef.current = algoActive
   const adoptedServerSelectionRef = useRef(false)
+  const adoptedBindingSigRef = useRef('')
   const serverBindings = automationStatus?.dual_bindings
   useEffect(() => {
     const ce = serverBindings?.CE
     const pe = serverBindings?.PE
     if (!ce?.strike || !pe?.strike) return
-    if (!algoActive && (adoptedServerSelectionRef.current || savedSelection)) return
+    const exp = ce.expiry_date || pe.expiry_date
+    const sig = `${ce.strike}|${pe.strike}|${ce.lots ?? ''}|${pe.lots ?? ''}|${exp ?? ''}`
+    if (algoActive) {
+      if (sig === adoptedBindingSigRef.current) return
+    } else if (adoptedServerSelectionRef.current || savedSelection) {
+      return
+    }
     adoptedServerSelectionRef.current = true
+    adoptedBindingSigRef.current = sig
     setCeStrike(String(Math.round(Number(ce.strike))))
     setPeStrike(String(Math.round(Number(pe.strike))))
     if (ce.lots) setCeLots(Math.max(1, Number(ce.lots)))
     if (pe.lots) setPeLots(Math.max(1, Number(pe.lots)))
-    const exp = ce.expiry_date || pe.expiry_date
     if (exp) setSelectedExpiry(exp)
   }, [algoActive, serverBindings, savedSelection])
 
@@ -1144,6 +1154,11 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
         activeOptionType === 'CE' ? strikeStr : ceStrike,
         activeOptionType === 'PE' ? strikeStr : peStrike,
         activeExpiry,
+        {
+          ceLots: activeOptionType === 'CE' ? lotCount : ceLots,
+          peLots: activeOptionType === 'PE' ? lotCount : peLots,
+          apply: true,
+        },
       )
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to select contract')
@@ -1412,7 +1427,6 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                   <div style={{ marginTop: '2px', marginBottom: '2px' }}>
                     <GlassSelect
                       size="md"
-                      disabled={algoActive}
                       value={selectedExpiry || activeExpObj?.date || ''}
                       onChange={(val) => {
                         setSelectedExpiry(val)
@@ -1519,7 +1533,6 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                     <div>
                       <GlassSelect
                         size="lg"
-                        disabled={algoActive}
                         value={strike}
                         onChange={(val) => {
                           setStrike(val)
@@ -1539,8 +1552,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                         type="button"
                         className="text-action"
                         style={{ fontSize: '10px' }}
-                        disabled={saving || algoActive}
-                        title={algoActive ? 'Pause Algo to change the strike' : undefined}
+                        disabled={saving}
                         onClick={() => void handleSelectContractOption(strike, lots, undefined, side)}
                       >
                         {saving && activeOptionSide === side ? 'Saving…' : 'Apply Strike ↻'}
@@ -1606,8 +1618,8 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                       <button
                         type="button"
                         className="icon-button"
-                        title={algoActive ? 'Pause Algo to change lots' : 'Decrease 1 lot'}
-                        disabled={lots <= 1 || algoActive}
+                        title="Decrease 1 lot"
+                        disabled={lots <= 1}
                         onClick={() => {
                           const val = Math.max(1, lots - 1)
                           updateLots(val)
@@ -1622,7 +1634,6 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                         min="1"
                         step="1"
                         value={lots}
-                        disabled={algoActive}
                         onChange={(e) => {
                           const val = Math.max(1, parseInt(e.target.value) || 1)
                           updateLots(val)
@@ -1650,8 +1661,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                       <button
                         type="button"
                         className="icon-button"
-                        title={algoActive ? 'Pause Algo to change lots' : 'Increase 1 lot'}
-                        disabled={algoActive}
+                        title="Increase 1 lot"
                         onClick={() => {
                           const val = lots + 1
                           updateLots(val)
