@@ -1,4 +1,5 @@
 import logging
+import threading
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Annotated, Literal, Optional
@@ -487,6 +488,33 @@ def _assert_algo_start_allowed(db: Session) -> None:
         )
 
 
+def _persist_setups_for_start(db: Session, user_id: Optional[str], setups: list) -> None:
+    """Save the engines' setups without making Start Algo wait on them.
+
+    The engines are already active in memory and the running flag is saved before the response;
+    these setup snapshots are only bookkeeping, so on a network database they are written on a
+    background thread instead of costing several database round trips before the algo shows ACTIVE.
+    """
+    dialect = db.bind.dialect.name if getattr(db, "bind", None) is not None else ""
+    if not user_id or dialect == "sqlite":
+        for setup in setups:
+            persist_strategy_setup(db, setup)
+        return
+
+    def _write() -> None:
+        from app.db import SessionLocal
+
+        try:
+            with SessionLocal() as session:
+                session.info["user_id"] = user_id
+                for setup in setups:
+                    persist_strategy_setup(session, setup)
+        except Exception as exc:
+            logger.warning("Start Algo: background setup persist failed for %s: %s", user_id, exc)
+
+    threading.Thread(target=_write, name="algo-start-persist", daemon=True).start()
+
+
 @router.post("/automation/start")
 def start_automation(
     body: Optional[AutomationStartRequest] = None,
@@ -538,9 +566,7 @@ def start_automation(
         side_engine.setup.data_feed_valid = True
 
     if hasattr(db, "info"):
-        persist_strategy_setup(db, engine.setup)
-        for side_engine in dual.values():
-            persist_strategy_setup(db, side_engine.setup)
+        _persist_setups_for_start(db, user_id, [engine.setup, *[e.setup for e in dual.values()]])
         from app.strategy.algo_state import set_algo_running
 
         set_algo_running(

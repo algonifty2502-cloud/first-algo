@@ -472,7 +472,7 @@ def test_paper_strategy_buy_two_lots_buys_130_at_selected_strike_tick():
         pos = session.scalar(select(PaperPositionRecord).where(PaperPositionRecord.status == "OPEN"))
         assert pos is not None and pos.instrument_identifier == symbol
         assert pos.quantity == 130  # 2 lots x 65, not 2 x 130
-        assert pos.average_entry_price == Decimal("200.4000")  # live tick + 0.2% slippage
+        assert pos.average_entry_price == Decimal("200.0000")  # exactly the selected strike tick rate
         assert strat.setup.has_active_position and strat.setup.entry_quantity == 130
     finally:
         session.close()

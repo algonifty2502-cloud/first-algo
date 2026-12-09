@@ -8,7 +8,7 @@ Guarantees:
   1. NEVER calls any broker order placement endpoint.
   2. Executes trades using virtual capital only.
   3. Uses underlying NIFTY chart price for strategy breakout triggers, but executes
-     the paper order using the selected option contract's live premium (ask/bid/LTP with slippage).
+     the paper order at the selected option contract's live premium (ask/bid/LTP) of the signal tick.
   4. Preserves open positions if market feed disconnects.
 """
 from __future__ import annotations
@@ -17,8 +17,9 @@ import logging
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 from typing import Any, Optional
 
 from sqlalchemy import select
@@ -52,6 +53,48 @@ _EXECUTION_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 _EXECUTION_LOCKS_GUARD = threading.Lock()
 _RISK_SETTINGS_CACHE: dict[str, tuple[float, Any, Decimal]] = {}
 _RISK_CACHE_TTL_SECONDS = 2.0
+
+# Live-feed signals execute here, off the WebSocket thread: a BUY/SELL never waits behind database
+# I/O, and the feed keeps processing every tick (other strike's SL/target) while an order is placed.
+_SIGNAL_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="signal-exec")
+_RISK_REFRESH_INFLIGHT: set[str] = set()
+_RISK_REFRESH_GUARD = threading.Lock()
+
+
+def _background_supported() -> bool:
+    """Worker threads need a real connection pool; an in-memory SQLite (tests) runs inline."""
+    try:
+        bind = getattr(SessionLocal, "kw", {}).get("bind")
+        return bind is None or bind.dialect.name != "sqlite"
+    except Exception:
+        return False
+
+
+def _refresh_risk_cache(user_id: str) -> None:
+    """Reload risk settings + daily P&L for the in-memory guardrail check (runs off the feed thread)."""
+    try:
+        with SessionLocal() as session:
+            session.info["user_id"] = user_id
+            risk_settings = read_risk_settings(session)
+            summary = portfolio_summary(session)
+            _RISK_SETTINGS_CACHE[user_id] = (time.monotonic(), risk_settings, summary.daily_pnl)
+    except Exception as exc:
+        logger.warning("Risk cache refresh failed for %s: %s", user_id, exc)
+    finally:
+        with _RISK_REFRESH_GUARD:
+            _RISK_REFRESH_INFLIGHT.discard(user_id)
+
+
+def _schedule_risk_refresh(user_id: str) -> None:
+    with _RISK_REFRESH_GUARD:
+        if user_id in _RISK_REFRESH_INFLIGHT:
+            return
+        _RISK_REFRESH_INFLIGHT.add(user_id)
+    try:
+        _SIGNAL_EXECUTOR.submit(_refresh_risk_cache, user_id)
+    except Exception:
+        with _RISK_REFRESH_GUARD:
+            _RISK_REFRESH_INFLIGHT.discard(user_id)
 
 
 def _get_exec_lock(user_id: Optional[str], side: Optional[str]) -> threading.Lock:
@@ -197,14 +240,19 @@ def handle_strategy_signals(
     db: Optional[SessionLocal] = None,
     side: Optional[str] = None,
     lots: int = 1,
+    background: bool = False,
 ) -> None:
     """
     Evaluates current 3-candle engine state and executes corresponding orders
     in either PAPER mode (virtual funds) or LIVE mode (real broker API)
     in fractions of a second without stalling unchanged ticks on DB I/O.
     Enforces risk guardrails: 15:15 IST square-off, daily max loss, emergency stop.
+
+    background=True (live feed): the order runs on a worker thread at the signal tick's rate,
+    so the feed never blocks on database or broker I/O.
     """
     setup = engine.setup
+    background = background and db is None and _background_supported()
 
     # Guard: If data feed is not valid, block new entries but preserve existing positions
     if not setup.data_feed_valid and not setup.has_active_position:
@@ -222,17 +270,26 @@ def handle_strategy_signals(
             return
         # Fast in-memory check for intraday square-off or cached risk breaches
         target_uid = user_id or getattr(setup, "user_id", None)
-        if target_uid and target_uid in _RISK_SETTINGS_CACHE:
-            cached_at, cached_risk, cached_daily_pnl = _RISK_SETTINGS_CACHE[target_uid]
+        cached = _RISK_SETTINGS_CACHE.get(target_uid) if target_uid else None
+        if cached is not None:
+            cached_at, cached_risk, cached_daily_pnl = cached
             now_mono = time.monotonic()
-            if (now_mono - cached_at) < _RISK_CACHE_TTL_SECONDS:
-                needs_guardrail_exit = (
-                    cached_risk.emergency_stop
-                    or square_off_due(datetime.now(timezone.utc), cached_risk.square_off_time)
-                    or daily_loss_limit_hit(cached_daily_pnl, cached_risk)
-                )
-                if not needs_guardrail_exit:
+            fresh = (now_mono - cached_at) < _RISK_CACHE_TTL_SECONDS
+            needs_guardrail_exit = (
+                cached_risk.emergency_stop
+                or square_off_due(datetime.now(timezone.utc), cached_risk.square_off_time)
+                or daily_loss_limit_hit(cached_daily_pnl, cached_risk)
+            )
+            if not needs_guardrail_exit:
+                if fresh:
                     return
+                if background and target_uid:
+                    # Re-check against the last known values now; reload them off the feed thread.
+                    _schedule_risk_refresh(target_uid)
+                    return
+        elif background and target_uid:
+            _schedule_risk_refresh(target_uid)
+            return
 
     exec_lock = _get_exec_lock(user_id or getattr(setup, "user_id", None), side)
     acquired = exec_lock.acquire(blocking=False)
@@ -270,18 +327,32 @@ def handle_strategy_signals(
         elif setup.has_active_position:
             _check_risk_guardrails_and_square_off(session, engine, is_paper, tick=tick, side=side)
 
-    try:
-        if db is not None:
-            try:
-                _execute(db)
-            except Exception as exc:
-                logger.exception("Error in strategy execution bridge: %s", exc)
-        else:
+    def _run_with_own_session() -> None:
+        try:
             with SessionLocal() as session:
                 try:
                     _execute(session)
                 except Exception as exc:
                     logger.exception("Error in strategy execution bridge: %s", exc)
+        finally:
+            exec_lock.release()
+
+    if db is None and background:
+        try:
+            _SIGNAL_EXECUTOR.submit(_run_with_own_session)
+        except Exception:
+            exec_lock.release()
+            raise
+        return
+
+    if db is None:
+        _run_with_own_session()
+        return
+    try:
+        try:
+            _execute(db)
+        except Exception as exc:
+            logger.exception("Error in strategy execution bridge: %s", exc)
     finally:
         exec_lock.release()
 
@@ -388,12 +459,12 @@ def _execute_paper_entry(
     lot_size = 65
 
     # Prefer bound contract symbol (especially when running concurrent CE & PE engines)
-    selected = get_selected_contract(db)
     if target_symbol:
         from app.options.models import OptionContractRecord
         if db.get(OptionContractRecord, target_symbol) is None:
             target_symbol = None
 
+    selected = get_selected_contract(db) if target_symbol is None else None
     if target_symbol is None and selected is not None:
         _selection, _snapshot, selected_contract, lot_meta = selected
         target_symbol = selected_contract.instrument_identifier
@@ -449,9 +520,8 @@ def _execute_paper_entry(
         persist_strategy_setup(db, setup)
         return
 
-    # Realistic slippage model: +0.2% on market BUY fill
-    slippage = (fill_price * Decimal("0.002")).quantize(Decimal("0.05"), rounding=ROUND_HALF_UP)
-    simulated_fill_price = (fill_price + slippage).quantize(Decimal("0.0001"))
+    # Fill at the selected strike's live rate of the signal tick (no artificial slippage).
+    simulated_fill_price = fill_price.quantize(Decimal("0.0001"))
 
     # Check available virtual funds
     summary = portfolio_summary(db)
@@ -594,9 +664,8 @@ def _execute_paper_exit(
     if exit_price is None or exit_price <= 0:
         exit_price = position.average_entry_price
 
-    # Realistic slippage model: -0.2% on market SELL exit
-    slippage = (exit_price * Decimal("0.002")).quantize(Decimal("0.05"), rounding=ROUND_HALF_UP)
-    simulated_exit_price = max(Decimal("0.05"), exit_price - slippage).quantize(Decimal("0.0001"))
+    # Exit at the selected strike's live rate of the signal tick (no artificial slippage).
+    simulated_exit_price = max(Decimal("0.05"), exit_price).quantize(Decimal("0.0001"))
 
     client_order_id = f"PAPER-SELL-{exit_reason}-{setup.setup_id[:8]}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
     trigger_nifty_price = setup.last_tick_price
@@ -762,8 +831,12 @@ def _execute_live_entry(
 
     setup = engine.setup
     uid = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
-    selected = get_selected_contract(db)
-    target_symbol = setup.selected_contract_id or (selected[2].instrument_identifier if selected else None)
+    # The bound CE/PE strike needs no database lookup: the BUY goes out without waiting on I/O.
+    target_symbol = setup.selected_contract_id
+    selected = None
+    if target_symbol is None:
+        selected = get_selected_contract(db)
+        target_symbol = selected[2].instrument_identifier if selected else None
     if target_symbol is None:
         setup.status_message = "Live entry blocked: No option contract selected"
         logger.warning(setup.status_message)
@@ -771,6 +844,8 @@ def _execute_live_entry(
 
     option_side = _side_of(target_symbol, side)
     binding = _live_binding(uid, target_symbol, option_side)
+    if selected is None and not binding.get("lot_size"):
+        selected = get_selected_contract(db)
     lot_meta = selected[3] if (selected and selected[2].instrument_identifier == target_symbol) else None
     lot_size = int(binding.get("lot_size") or (lot_meta.lot_size if lot_meta else 65))
     quantity = max(1, int(lots)) * lot_size

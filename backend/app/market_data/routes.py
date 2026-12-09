@@ -109,7 +109,7 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
                     if nifty_completed is not None:
                         user_engine.process_candle(nifty_completed)
                     user_engine.process_tick(tick_price, tick.exchange_timestamp, is_option_tick=False)
-                    handle_strategy_signals(user_engine, tick, user_id=user_id)
+                    handle_strategy_signals(user_engine, tick, user_id=user_id, background=True)
                 except Exception as user_exc:
                     logger.error("Error executing NIFTY tick for user %s: %s", user_id, user_exc)
             return
@@ -161,7 +161,7 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
                         side_engine.process_candle(completed_bar)
                     side_engine.process_tick(tick_price, tick.exchange_timestamp, is_option_tick=False)
                     lots = max(1, int(meta.get("lots", 1)))
-                    handle_strategy_signals(side_engine, tick, user_id=user_id, side=side, lots=lots)
+                    handle_strategy_signals(side_engine, tick, user_id=user_id, side=side, lots=lots, background=True)
                 except Exception as leg_exc:
                     logger.error("Error executing %s strategy tick for user %s: %s", side, user_id, leg_exc)
 
@@ -174,7 +174,7 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
                 if user_opt_id and user_opt_id != opt_id and user_opt_id not in payload_cache:
                     candle_aggregator.process_tick(tick, instrument_override=user_opt_id)
                 user_engine.process_tick(tick_price, tick.exchange_timestamp, is_option_tick=True)
-                handle_strategy_signals(user_engine, tick, user_id=user_id)
+                handle_strategy_signals(user_engine, tick, user_id=user_id, background=True)
             except Exception as user_exc:
                 logger.error("Error executing option tick for user %s: %s", user_id, user_exc)
 

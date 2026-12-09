@@ -355,3 +355,38 @@ def test_place_order_lost_reply_without_book_entry_is_not_resent(monkeypatch):
     with pytest.raises(RuntimeError, match="NOT placed"):
         a._place_real_order(_buy_req())
     assert len(placed) == 1
+
+
+def test_feed_signal_runs_off_the_feed_thread(live_user, monkeypatch):
+    """background=True returns at once; the BUY still goes to the broker from a worker thread."""
+    import threading
+
+    uid, eng, fake = live_user
+    t0 = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=10)
+    eng.process_candle(CandleData(open=Decimal("110"), high=Decimal("112"), low=Decimal("95"), close=Decimal("100"), timestamp=t0))
+    eng.process_candle(CandleData(open=Decimal("92"), high=Decimal("105"), low=Decimal("90"), close=Decimal("104"),
+                                  timestamp=t0 + timedelta(minutes=5)))
+    ts = t0 + timedelta(minutes=10, seconds=5)
+    eng.process_tick(Decimal("105.50"), ts)
+
+    gate = threading.Event()
+    placing_thread: list[str] = []
+    original = fake._smartapi_request
+
+    def slow_request(path, payload=None, method="GET", timeout=10.0):
+        if "placeOrder" in path:
+            placing_thread.append(threading.current_thread().name)
+            gate.wait(5)
+        return original(path, payload, method, timeout)
+
+    monkeypatch.setattr(fake, "_smartapi_request", slow_request)
+    monkeypatch.setattr(paper_bridge, "_background_supported", lambda: True)
+    started = time.monotonic()
+    handle_strategy_signals(eng, _tick("105.50", ts), user_id=uid, side="CE", lots=2, background=True)
+    assert time.monotonic() - started < 0.5  # the feed thread is not held while the order is placed
+    # A second tick while the BUY is in flight never sends a duplicate order.
+    handle_strategy_signals(eng, _tick("105.60", ts), user_id=uid, side="CE", lots=2, background=True)
+    gate.set()
+    assert _wait_for(lambda: eng.setup.state == ThreeCandleState.POSITION_OPEN)
+    assert len(fake.placed) == 1
+    assert placing_thread and placing_thread[0].startswith("signal-exec")
