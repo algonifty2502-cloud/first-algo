@@ -134,6 +134,27 @@ type BrokerConnection = { broker: BrokerType; display_name: string; connected: b
 type MultiBrokerSummary = { selected_broker: BrokerType; execution_mode: string; live_trading_enabled: boolean; brokers: BrokerConnection[] }
 type Page = 'overview' | 'contracts' | 'positions' | 'orders' | 'margins' | 'trades' | 'brokers' | 'risk' | 'strategy' | 'system' | 'daily_scanner'
 
+// Every page has its own URL, so the browser Back / Forward buttons move between pages.
+const PAGE_PATHS: Record<Page, string> = {
+  overview: '/',
+  daily_scanner: '/dailyscanner',
+  brokers: '/multibroker',
+  strategy: '/strategy',
+  system: '/systemlogs',
+  orders: '/orders',
+  positions: '/positions',
+  margins: '/margins',
+  trades: '/trades',
+  contracts: '/contracts',
+  risk: '/risk',
+}
+
+function pageFromPath(pathname: string): Page {
+  const clean = (pathname.replace(/\/+$/, '') || '/').toLowerCase()
+  const match = (Object.keys(PAGE_PATHS) as Page[]).find((key) => PAGE_PATHS[key] === clean)
+  return match ?? 'overview'
+}
+
 type DailyScannerSignalItem = {
   id: number
   signal_id: string
@@ -534,7 +555,23 @@ function clearStorageKeepingOverviewSelection() {
 }
 
 function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?: string) => void }) {
-  const [page, setPage] = useState<Page>('overview')
+  const [page, setPageState] = useState<Page>(() => pageFromPath(window.location.pathname))
+  const setPage = useCallback((next: Page) => {
+    setPageState(next)
+    const path = PAGE_PATHS[next]
+    if (window.location.pathname !== path) {
+      window.history.pushState({ page: next }, '', path)
+      window.scrollTo(0, 0)
+    }
+  }, [])
+  useEffect(() => {
+    // An unknown address shows the Overview under its real URL.
+    const current = pageFromPath(window.location.pathname)
+    if (window.location.pathname !== PAGE_PATHS[current]) window.history.replaceState({ page: current }, '', PAGE_PATHS[current])
+    const onPopState = () => setPageState(pageFromPath(window.location.pathname))
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
   const [health, setHealth] = useState<Health | null>(null)
   const [liveProvider, setLiveProvider] = useState<LiveProviderStatus>({ connected: false, provider: null, status: 'disconnected', message: 'Live market data is not connected.' })
   const [automationStatus, setAutomationStatus] = useState<AutomationStatus | null>(null)
@@ -2387,19 +2424,6 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
         )}
 
         {page === 'brokers' && <div>
-          <div className={`live-toggle-banner ${multiBrokers?.live_trading_enabled ? 'live-active' : ''}`}>
-            <div>
-              <h3>Execution Engine: <strong>{multiBrokers?.execution_mode ?? 'PAPER'} MODE</strong></h3>
-              <p>{multiBrokers?.live_trading_enabled ? '⚠️ CAUTION: LIVE TRADING ARMED. Strategy signals will place real BUY/SELL orders using broker funds.' : '🛡️ SAFE PAPER TRADING ACTIVE. Signals execute in simulation mode. Live broker orders remain disabled.'}</p>
-            </div>
-            <div>
-              {multiBrokers?.live_trading_enabled ? (
-                <button className="secondary-button" onClick={() => void handleToggleLiveMode(false)}>Revert to Safe Paper Mode</button>
-              ) : (
-                <button className="danger-button" onClick={() => void handleToggleLiveMode(true)}>Enable Live Trading</button>
-              )}
-            </div>
-          </div>
           <section className="panel full-panel">
             <div className="panel-head">
               <div>
