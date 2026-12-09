@@ -17,6 +17,10 @@ class ResetCapitalRequest(BaseModel):
     starting_capital: Decimal = Field(default=Decimal("100000.00"), gt=0, max_digits=16, decimal_places=2)
 
 
+class ResetDailyPnlRequest(BaseModel):
+    confirm: bool = Field(..., description="Must be true to confirm the paper Daily P&L reset")
+
+
 class PortfolioAccount(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

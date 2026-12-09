@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.audit.service import record_event
 from app.execution.models import PaperOrderRecord, PaperPositionRecord, PaperTradeRecord
 from app.market_data.models import CandleRecord
-from app.portfolio.models import PortfolioAccountRecord
+from app.portfolio.models import PaperDailyPnlResetRecord, PortfolioAccountRecord
 from app.portfolio.schemas import PortfolioAccount, PortfolioAccountUpdate, PortfolioSummary
 
 MARKET_TZ = ZoneInfo("Asia/Kolkata")
@@ -188,6 +188,55 @@ def reset_virtual_capital(db: Session, starting_capital: Decimal = Decimal("1000
     return portfolio_summary(db)
 
 
+def _daily_pnl_reset(db: Session) -> PaperDailyPnlResetRecord | None:
+    """Today's paper Daily P&L reset for the user, if any (a reset from an earlier day is ignored)."""
+    user_id = db.info.get("user_id")
+    rec = db.scalar(select(PaperDailyPnlResetRecord).where(
+        PaperDailyPnlResetRecord.user_id == user_id if user_id else PaperDailyPnlResetRecord.user_id.is_(None)
+    ))
+    if rec is None or rec.session_date != datetime.now(MARKET_TZ).date():
+        return None
+    return rec
+
+
+def daily_pnl_reset_at(db: Session) -> datetime | None:
+    """When today's paper Daily P&L was reset (None if not reset today)."""
+    rec = _daily_pnl_reset(db)
+    if rec is None:
+        return None
+    return rec.reset_at if rec.reset_at.tzinfo else rec.reset_at.replace(tzinfo=timezone.utc)
+
+
+def reset_daily_pnl(db: Session) -> PortfolioSummary:
+    """
+    PAPER mode: set today's Daily P&L back to 0.00. Nothing is deleted: today's current Daily P&L
+    becomes the baseline, so the card shows only the change from now on. Resets at the next day.
+    """
+    current = portfolio_summary(db)
+    existing = _daily_pnl_reset(db)
+    # current.daily_pnl already has any earlier reset subtracted; the new baseline is the raw value.
+    raw_daily = current.daily_pnl + (Decimal(existing.baseline) if existing is not None else Decimal("0"))
+    user_id = db.info.get("user_id")
+    rec = db.scalar(select(PaperDailyPnlResetRecord).where(
+        PaperDailyPnlResetRecord.user_id == user_id if user_id else PaperDailyPnlResetRecord.user_id.is_(None)
+    ))
+    if rec is None:
+        rec = PaperDailyPnlResetRecord(user_id=user_id)
+        db.add(rec)
+    rec.session_date = datetime.now(MARKET_TZ).date()
+    rec.baseline = raw_daily
+    rec.reset_at = datetime.now(timezone.utc)
+    record_event(
+        db,
+        category="portfolio",
+        event="paper_daily_pnl_reset",
+        message=f"Paper Daily P&L reset to ₹0.00 (was ₹{current.daily_pnl:,.2f})",
+        details={"previous_daily_pnl": str(current.daily_pnl)},
+    )
+    db.commit()
+    return portfolio_summary(db)
+
+
 def _account_record(db: Session) -> PortfolioAccountRecord | None:
     user_id = db.info.get("user_id")
     return db.scalar(select(PortfolioAccountRecord).where(
@@ -318,6 +367,9 @@ def portfolio_summary(db: Session) -> PortfolioSummary:
             unrealized = total_unrealized
             daily_unrealized = unrealized
     daily_pnl = daily_realized + (daily_unrealized or Decimal("0"))
+    reset = _daily_pnl_reset(db)
+    if reset is not None:
+        daily_pnl -= Decimal(reset.baseline)
     current_equity = (
         ((account.total_capital or Decimal("0")) + total_net + (unrealized or Decimal("0"))).quantize(CENT, rounding=ROUND_HALF_UP)
     )

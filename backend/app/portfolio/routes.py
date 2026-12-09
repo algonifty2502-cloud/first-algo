@@ -2,10 +2,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.portfolio.schemas import PortfolioAccount, PortfolioAccountUpdate, PortfolioSummary, ResetCapitalRequest
+from app.portfolio.schemas import PortfolioAccount, PortfolioAccountUpdate, PortfolioSummary, ResetCapitalRequest, ResetDailyPnlRequest
 from app.portfolio.service import (
     get_portfolio_account,
     portfolio_summary,
+    reset_daily_pnl,
     reset_virtual_capital,
     update_portfolio_account,
 )
@@ -39,3 +40,18 @@ def reset_capital(
     if not request.confirm:
         raise HTTPException(status_code=400, detail="Virtual capital reset requires explicit user confirmation.")
     return reset_virtual_capital(db, starting_capital=request.starting_capital)
+
+
+@router.post("/reset-daily-pnl", response_model=PortfolioSummary)
+def reset_paper_daily_pnl(
+    request: ResetDailyPnlRequest,
+    db: Session = Depends(get_db),
+) -> PortfolioSummary:
+    """PAPER mode only: today's Daily P&L back to 0.00 (no trades or capital are changed)."""
+    if not request.confirm:
+        raise HTTPException(status_code=400, detail="Daily P&L reset requires explicit user confirmation.")
+    from app.broker.registry import get_user_broker_registry
+
+    if get_user_broker_registry(db.info.get("user_id"), db=db).is_live_trading_enabled():
+        raise HTTPException(status_code=409, detail="Daily P&L reset is available in PAPER mode only.")
+    return reset_daily_pnl(db)

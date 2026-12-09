@@ -1836,7 +1836,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                       <span>Margin Utilization: <strong style={{ color: '#f3f6fa' }}>{portfolio?.total_capital && Number(portfolio.total_capital) > 0 ? `${((Number(portfolio.used_capital ?? 0) / Number(portfolio.total_capital)) * 100).toFixed(1)}%` : liveTradingEnabled ? '—' : '0.0%'}</strong></span>
                       <span>Win Rate: <strong style={{ color: '#f3f6fa' }}>{portfolio?.win_rate_pct ? `${portfolio.win_rate_pct}%` : '—'}</strong></span>
                     </div>
-                    {liveTradingEnabled ? (portfolio?.funds_message ? <small style={{ color: '#fbbf24', fontSize: '10px' }}>{portfolio.funds_message}</small> : null) : (<button
+                    {liveTradingEnabled ? (portfolio?.funds_message ? <small style={{ color: '#fbbf24', fontSize: '10px' }}>{portfolio.funds_message}</small> : null) : (<div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}><button
                       type="button"
                       className="secondary-button"
                       style={{ padding: '5px 11px', fontSize: '10px', marginTop: 0 }}
@@ -1861,7 +1861,33 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                       }}
                     >
                       Reset Capital (₹1,00,000)
-                    </button>)}
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      style={{ padding: '5px 11px', fontSize: '10px', marginTop: 0 }}
+                      disabled={saving}
+                      onClick={() => {
+                        setConfirmDialog({
+                          eyebrow: 'PAPER DAILY P&L RESET',
+                          title: 'Reset Daily P&L to ₹0.00?',
+                          message: 'Today’s paper Daily P&L will start again from ₹0.00. Trades, orders, positions and virtual capital are not changed. The daily max-loss check also counts from now.',
+                          confirmLabel: 'Reset Daily P&L',
+                          tone: 'warning',
+                          onConfirm: () => {
+                            void runAction(async () => {
+                              const updatedPortfolio = await request<Portfolio>('/api/v1/portfolio/reset-daily-pnl', {
+                                method: 'POST',
+                                body: JSON.stringify({ confirm: true }),
+                              })
+                              if (!liveModeRef.current) applyPortfolio(updatedPortfolio)
+                            }, 'Paper Daily P&L reset to ₹0.00.', () => syncExecutionState(false))
+                          },
+                        })
+                      }}
+                    >
+                      Reset Daily P&amp;L
+                    </button></div>)}
                   </div>
                 </div>
               )}

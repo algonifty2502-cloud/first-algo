@@ -1,7 +1,7 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import CheckConstraint, DateTime, Integer, Numeric, UniqueConstraint, func
+from sqlalchemy import CheckConstraint, Date, DateTime, Integer, Numeric, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base, TenantScopedMixin
@@ -23,3 +23,15 @@ class PortfolioAccountRecord(TenantScopedMixin, Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
+
+
+class PaperDailyPnlResetRecord(TenantScopedMixin, Base):
+    """PAPER mode "Reset Daily P&L": today's Daily P&L counts only from this reset onward."""
+
+    __tablename__ = "paper_daily_pnl_reset"
+    __table_args__ = (UniqueConstraint("user_id", name="uq_paper_daily_pnl_reset_user"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_date: Mapped[date] = mapped_column(Date, nullable=False)
+    baseline: Mapped[Decimal] = mapped_column(Numeric(16, 4), nullable=False)
+    reset_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

@@ -152,6 +152,11 @@ def place_paper_order(db: Session, request: PaperOrderRequest) -> PaperOrderReco
 
 def _daily_net_pnl(db: Session) -> Decimal:
     start = datetime.combine(datetime.now(MARKET_TZ).date(), time.min, tzinfo=MARKET_TZ).astimezone(timezone.utc)
+    from app.portfolio.service import daily_pnl_reset_at
+
+    reset_at = daily_pnl_reset_at(db)
+    if reset_at is not None and reset_at > start:
+        start = reset_at  # "Reset Daily P&L" (paper): count only trades closed after the reset
     value = db.scalar(select(func.coalesce(func.sum(PaperTradeRecord.net_realized_pnl), 0)).where(
         PaperTradeRecord.closed_at.is_not(None),
         PaperTradeRecord.closed_at >= start,
