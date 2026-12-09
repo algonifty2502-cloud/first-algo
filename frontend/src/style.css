@@ -3158,7 +3158,7 @@ tr:last-child td {
   }
 }
 
-/* Round "STOP" emergency button in the Overview header (same action as before). */
+/* Round "STOP" emergency button in the Overview header (same action as before). Transparent. */
 .emergency-stop-round {
   position: relative;
   flex: 0 0 auto;
@@ -3166,36 +3166,27 @@ tr:last-child td {
   height: 52px;
   padding: 0;
   border-radius: 50%;
-  border: 3px solid #d5dae1;
-  background: radial-gradient(circle at 34% 28%, #ff6b6b 0%, #ef2b2b 42%, #c3161b 78%, #9e0f14 100%);
-  box-shadow:
-    0 0 0 1.5px rgba(255, 255, 255, 0.08),
-    0 6px 14px rgba(0, 0, 0, 0.55),
-    inset 0 -4px 8px rgba(0, 0, 0, 0.28),
-    inset 0 3px 6px rgba(255, 255, 255, 0.28);
-  color: #fff;
+  border: 2px solid rgba(213, 218, 225, 0.55);
+  background: transparent;
+  box-shadow: inset 0 0 0 2.5px #ef4444;
+  color: #f87171;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: transform 0.12s ease, box-shadow 0.12s ease, filter 0.12s ease;
+  transition: transform 0.12s ease, box-shadow 0.12s ease, background 0.12s ease;
 }
 
 .emergency-stop-round span {
   font-size: 11.5px;
   font-weight: 800;
   letter-spacing: 0.04em;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  text-shadow: 0 0 6px rgba(239, 68, 68, 0.45);
 }
 
 .emergency-stop-round:hover:not(:disabled) {
-  filter: brightness(1.08);
-  box-shadow:
-    0 0 0 1.5px rgba(255, 255, 255, 0.12),
-    0 0 18px rgba(239, 43, 43, 0.45),
-    0 6px 14px rgba(0, 0, 0, 0.55),
-    inset 0 -4px 8px rgba(0, 0, 0, 0.28),
-    inset 0 3px 6px rgba(255, 255, 255, 0.28);
+  background: rgba(239, 68, 68, 0.08);
+  box-shadow: inset 0 0 0 2.5px #ef4444, 0 0 16px rgba(239, 68, 68, 0.4);
 }
 
 .emergency-stop-round:active:not(:disabled) {
@@ -3208,39 +3199,43 @@ tr:last-child td {
 }
 
 .emergency-stop-round.is-active {
-  background: radial-gradient(circle at 34% 28%, #ffd27a 0%, #f59e0b 45%, #c27106 100%);
+  box-shadow: inset 0 0 0 2.5px #f59e0b;
+  color: #fbbf24;
 }
 
 .emergency-stop-round.is-active span {
   font-size: 10px;
+  text-shadow: 0 0 6px rgba(245, 158, 11, 0.45);
 }
 
+.emergency-stop-round.is-active:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.08);
+  box-shadow: inset 0 0 0 2.5px #f59e0b, 0 0 16px rgba(245, 158, 11, 0.4);
+}
 
-/* Round "START" button in the Overview header (same Start Algo action as before). */
+/* Round "START" button in the Overview header (same Start Algo action as before). Transparent. */
 .start-algo-round {
   flex: 0 0 auto;
   width: 52px;
   height: 52px;
-  padding: 3px;
+  padding: 0;
   border-radius: 50%;
-  border: none;
-  background: linear-gradient(150deg, #ffffff 0%, #e4e8ee 55%, #b9c0ca 100%);
-  box-shadow: 0 6px 14px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(0, 0, 0, 0.35);
+  border: 2px solid rgba(213, 218, 225, 0.55);
+  background: transparent;
+  box-shadow: none;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: transform 0.12s ease, box-shadow 0.12s ease, filter 0.12s ease;
+  transition: transform 0.12s ease, box-shadow 0.12s ease, background 0.12s ease;
 }
 
 .start-algo-face {
-  position: relative;
-  overflow: hidden;
   width: 100%;
   height: 100%;
   border-radius: 50%;
-  background: radial-gradient(circle at 50% 62%, #7cc94a 0%, #4f9a2a 52%, #3b7a1d 100%);
-  box-shadow: inset 0 -3px 6px rgba(0, 0, 0, 0.25), inset 0 0 0 1px rgba(0, 0, 0, 0.12);
+  border: 2.5px solid #4ade80;
+  background: transparent;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -3248,41 +3243,26 @@ tr:last-child td {
   gap: 1px;
 }
 
-/* Glossy highlight across the top of the green face. */
-.start-algo-face::before {
-  content: '';
-  position: absolute;
-  top: 2px;
-  left: 14%;
-  width: 72%;
-  height: 46%;
-  border-radius: 50% 50% 45% 45% / 60% 60% 40% 40%;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.45) 0%, rgba(255, 255, 255, 0.06) 100%);
-  pointer-events: none;
-}
-
 .start-algo-power {
-  position: relative;
-  width: 17px;
-  height: 17px;
+  width: 16px;
+  height: 16px;
   fill: none;
-  stroke: #ffffff;
+  stroke: #4ade80;
   stroke-width: 2.6;
   stroke-linecap: round;
-  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.25));
+  filter: drop-shadow(0 0 4px rgba(74, 222, 128, 0.55));
 }
 
 .start-algo-face > span {
-  position: relative;
   font: 800 8.5px 'Plus Jakarta Sans', sans-serif;
   letter-spacing: 0.04em;
-  color: #ffffff;
-  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.3);
+  color: #86efac;
+  text-shadow: 0 0 6px rgba(74, 222, 128, 0.4);
 }
 
 .start-algo-round:hover:not(:disabled) {
-  filter: brightness(1.06);
-  box-shadow: 0 0 16px rgba(110, 190, 60, 0.5), 0 6px 14px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(0, 0, 0, 0.35);
+  background: rgba(74, 222, 128, 0.08);
+  box-shadow: 0 0 16px rgba(74, 222, 128, 0.4);
 }
 
 .start-algo-round:active:not(:disabled) {
@@ -3299,11 +3279,12 @@ tr:last-child td {
   flex: 0 0 auto;
   width: 52px;
   height: 52px;
-  padding: 3px;
+  padding: 0;
   border-radius: 50%;
-  border: none;
-  background: linear-gradient(145deg, #f4f6f9 0%, #9aa3ae 38%, #e9edf2 62%, #6f7782 100%);
-  box-shadow: 0 6px 14px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(0, 0, 0, 0.45);
+  border: 2px solid rgba(213, 218, 225, 0.55);
+  /* Transparent: the page shows through; only the rings, bolt and label are drawn. */
+  background: transparent;
+  box-shadow: none;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -3315,9 +3296,9 @@ tr:last-child td {
   width: 100%;
   height: 100%;
   border-radius: 50%;
-  border: 3px solid #f59e0b;
-  background: radial-gradient(circle at 38% 28%, #2a3346 0%, #151b27 60%, #0b0f17 100%);
-  box-shadow: inset 0 2px 4px rgba(255, 255, 255, 0.12), inset 0 -3px 6px rgba(0, 0, 0, 0.5), 0 0 0 1px #9a5b05;
+  border: 2.5px solid #f59e0b;
+  background: transparent;
+  box-shadow: none;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -3341,7 +3322,8 @@ tr:last-child td {
 
 .test-buy-round:hover:not(:disabled) {
   filter: brightness(1.08);
-  box-shadow: 0 0 16px rgba(245, 158, 11, 0.45), 0 6px 14px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(0, 0, 0, 0.45);
+  background: rgba(245, 158, 11, 0.08);
+  box-shadow: 0 0 16px rgba(245, 158, 11, 0.4);
 }
 
 .test-buy-round:active:not(:disabled) {
@@ -3349,6 +3331,321 @@ tr:last-child td {
 }
 
 .test-buy-round:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+/* ==========================================================================
+   Responsive layout: phones, tablets, laptops, large desktops and TVs
+   ========================================================================== */
+
+img,
+svg,
+video,
+canvas {
+  max-width: 100%;
+}
+
+.main-area {
+  min-width: 0;
+}
+
+/* Large desktops / TVs: use the extra width instead of a narrow centred column. */
+@media (min-width: 1800px) {
+  .content {
+    max-width: 1720px;
+  }
+}
+
+@media (min-width: 2400px) {
+  .content {
+    max-width: 2200px;
+  }
+
+  .topbar {
+    padding: 0 48px;
+  }
+}
+
+/* Laptops / small desktops */
+@media (max-width: 1280px) {
+  .overview-grid {
+    grid-template-columns: minmax(0, 1.4fr) minmax(260px, 1fr);
+  }
+}
+
+/* Tablets */
+@media (max-width: 1100px) {
+  .overview-grid,
+  .bottom-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .topbar {
+    gap: 12px;
+  }
+
+  .top-actions {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    row-gap: 6px;
+  }
+}
+
+/* Phones */
+@media (max-width: 760px) {
+  .algo-state {
+    width: 100%;
+  }
+
+  .algo-state > div {
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .algo-state small {
+    text-align: left;
+  }
+
+  .metric-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .panel-head {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .multi-broker-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .glass-modal-backdrop {
+    padding: 12px;
+  }
+
+  .glass-modal-card {
+    padding: 18px 16px;
+  }
+}
+
+/* Small phones */
+@media (max-width: 480px) {
+  .metric-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .page-heading h1 {
+    font-size: 20px;
+  }
+
+  .content {
+    padding: 16px 10px 0;
+  }
+
+  .broker-card,
+  .panel {
+    padding: 13px;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Collapsible navigation drawer (phones & small tablets)
+   -------------------------------------------------------------------------- */
+.topbar-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nav-toggle,
+.nav-close,
+.nav-backdrop {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .nav-toggle {
+    display: inline-flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 4px;
+    width: 34px;
+    height: 34px;
+    padding: 0 8px;
+    margin-right: 6px;
+    flex: 0 0 auto;
+    border-radius: 9px;
+    border: 1px solid var(--glass-border);
+    background: rgba(255, 255, 255, 0.04);
+    cursor: pointer;
+  }
+
+  .nav-toggle span {
+    display: block;
+    height: 2px;
+    border-radius: 2px;
+    background: var(--text-primary);
+  }
+
+  /* The sidebar becomes an off-canvas drawer with full labels. */
+  .sidebar {
+    width: min(270px, 84vw);
+    padding: 18px 14px 16px;
+    transform: translateX(-105%);
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+    z-index: 60;
+    overflow-y: auto;
+  }
+
+  .sidebar.nav-open {
+    transform: none;
+  }
+
+  .brand {
+    padding: 0 6px;
+    justify-content: flex-start;
+  }
+
+  .brand > span:last-of-type,
+  .session-label {
+    display: block;
+  }
+
+  .nav-close {
+    display: inline-grid;
+    place-items: center;
+    margin-left: auto;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    border: 1px solid var(--glass-border);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-primary);
+    font-size: 18px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .sidebar nav {
+    margin-top: 0;
+  }
+
+  .nav-item:not(.active),
+  .nav-item.active {
+    font-size: 13px;
+  }
+
+  .nav-item {
+    height: 44px;
+    padding: 0 12px;
+    justify-content: flex-start;
+    gap: 12px;
+  }
+
+  .side-bottom {
+    padding: 13px 12px;
+    font-size: 9.5px;
+    text-align: left;
+  }
+
+  .side-bottom small {
+    display: block;
+  }
+
+  .tiny-dot {
+    margin-right: 8px;
+  }
+
+  .nav-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 55;
+    background: rgba(3, 5, 9, 0.6);
+    backdrop-filter: blur(3px);
+    -webkit-backdrop-filter: blur(3px);
+  }
+
+  .main-area {
+    margin-left: 0;
+  }
+
+  /* START / TEST BUY / STOP: centred with even spacing. */
+  .algo-state {
+    text-align: center;
+  }
+
+  .algo-state > div {
+    justify-content: center;
+    gap: 18px !important;
+  }
+
+  .algo-state small {
+    text-align: center;
+    margin: 10px auto 0;
+  }
+}
+
+
+/* Round transparent "PAUSE" button (same Pause Algo action as before). */
+.pause-algo-round {
+  flex: 0 0 auto;
+  width: 52px;
+  height: 52px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid rgba(213, 218, 225, 0.55);
+  background: transparent;
+  box-shadow: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.12s ease, box-shadow 0.12s ease, background 0.12s ease;
+}
+
+.pause-algo-face {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  border: 2.5px solid #60a5fa;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+}
+
+.pause-algo-icon {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: #60a5fa;
+  stroke-width: 3;
+  stroke-linecap: round;
+  filter: drop-shadow(0 0 4px rgba(96, 165, 250, 0.55));
+}
+
+.pause-algo-face > span {
+  font: 800 8.5px 'Plus Jakarta Sans', sans-serif;
+  letter-spacing: 0.04em;
+  color: #93c5fd;
+  text-shadow: 0 0 6px rgba(96, 165, 250, 0.4);
+}
+
+.pause-algo-round:hover:not(:disabled) {
+  background: rgba(96, 165, 250, 0.08);
+  box-shadow: 0 0 16px rgba(96, 165, 250, 0.4);
+}
+
+.pause-algo-round:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.pause-algo-round:disabled {
   opacity: 0.48;
   cursor: not-allowed;
 }
