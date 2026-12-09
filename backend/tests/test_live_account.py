@@ -250,3 +250,18 @@ def test_live_summary_serves_last_known_funds_when_rms_goes_empty(fake_broker, m
     assert s["funds_status"] == "STALE"
     assert s["available_capital"] == "180500.50"
     assert "last known" in s["funds_message"]
+
+
+def test_gateway_invalid_token_reply_is_an_error_not_empty_data(fake_broker, monkeypatch):
+    adapter, _ = fake_broker
+    gateway = {"success": False, "message": "Invalid Token", "errorCode": "AG8001", "data": ""}
+    monkeypatch.setattr(adapter, "fetch_positions", lambda: gateway)
+    with pytest.raises(live.LiveAccountError, match="session expired"):
+        live.live_portfolio_summary("u1")
+
+
+def test_sandbox_session_is_rejected_for_live_data(fake_broker, monkeypatch):
+    adapter, _ = fake_broker
+    monkeypatch.setattr(adapter, "_jwt_token", "ao_sim_jwt_abc123", raising=False)
+    with pytest.raises(live.LiveAccountError, match="SANDBOX"):
+        live.live_portfolio_summary("u1")

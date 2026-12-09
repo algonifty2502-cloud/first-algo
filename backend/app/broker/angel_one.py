@@ -291,8 +291,9 @@ class AngelOneAdapter(BrokerAdapter):
 
         try:
             data = _do_request()
-            err_code = str(data.get("errorcode") or "")
-            if err_code in {"AG8001", "AB1010"} and self._refresh_token and self._refresh_jwt_token():
+            # The API gateway answers {success: false, errorCode: "AG8001"} for a bad/expired token.
+            err_code = str(data.get("errorcode") or data.get("errorCode") or "")
+            if err_code in {"AG8001", "AG8002", "AG8003", "AB1010"} and self._refresh_token and self._refresh_jwt_token():
                 data = _do_request()
             return data
         except urllib.error.HTTPError as exc:

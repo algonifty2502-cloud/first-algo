@@ -315,6 +315,9 @@ class AngelOneFeedStatus(BaseModel):
     ce_symbol: Optional[str] = None
     pe_ltp: Optional[str] = None
     pe_symbol: Optional[str] = None
+    # Exchange lot size of the resolved CE / PE contract (Angel One scrip master).
+    ce_lot_size: Optional[int] = None
+    pe_lot_size: Optional[int] = None
     last_error: Optional[str] = None
 
 
@@ -341,6 +344,14 @@ def stop_angel_one_feed(db: Session = Depends(get_db)) -> dict:
         pass
     angel_one_feed.stop()
     return {"success": True, "message": "Angel One feed stopped."}
+
+
+def _lot_size_of(inst: dict) -> Optional[int]:
+    try:
+        size = int(float(inst.get("lotsize") or 0))
+    except (TypeError, ValueError):
+        return None
+    return size if size > 0 else None
 
 
 @router.get("/angel-one/feed-status", response_model=AngelOneFeedStatus)
@@ -381,6 +392,8 @@ def angel_one_feed_status(
     pe_ltp = None
     pe_symbol = None
     pe_token = None
+    ce_lot_size: Optional[int] = None
+    pe_lot_size: Optional[int] = None
 
     try:
         selected = get_selected_contract(db)
@@ -416,12 +429,14 @@ def angel_one_feed_status(
             ce_inst = live_option_service.find_nearest_contract(eff_ce_strike, active_expiry, "CE")
             if ce_inst:
                 ce_symbol = ce_inst["symbol"]
+                ce_lot_size = _lot_size_of(ce_inst)
                 ce_token = str(ce_inst["token"])
                 ce_ltp = angel_one_feed.last_ltp.get(ce_token) or angel_one_feed.last_ltp.get(ce_symbol)
 
             pe_inst = live_option_service.find_nearest_contract(eff_pe_strike, active_expiry, "PE")
             if pe_inst:
                 pe_symbol = pe_inst["symbol"]
+                pe_lot_size = _lot_size_of(pe_inst)
                 pe_token = str(pe_inst["token"])
                 pe_ltp = angel_one_feed.last_ltp.get(pe_token) or angel_one_feed.last_ltp.get(pe_symbol)
 
@@ -538,6 +553,8 @@ def angel_one_feed_status(
         ce_symbol=ce_symbol,
         pe_ltp=str(pe_ltp) if pe_ltp else None,
         pe_symbol=pe_symbol,
+        ce_lot_size=ce_lot_size,
+        pe_lot_size=pe_lot_size,
         last_error=angel_one_feed.last_error,
     )
 

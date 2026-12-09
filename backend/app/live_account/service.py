@@ -98,7 +98,32 @@ def _connected_angel_adapter(user_id: Optional[str], db: Any = None):
     adapter = registry.get_adapter(BrokerType.ANGEL_ONE)
     if not getattr(adapter, "_connected", False) or not getattr(adapter, "_jwt_token", None):
         raise LiveAccountError("Angel One demat account is not connected. Connect it in Multi-Broker to view live data.")
+    if str(adapter._jwt_token).startswith("ao_sim_"):
+        raise LiveAccountError(
+            "Angel One is connected in SANDBOX mode (no PIN/TOTP), so there is no real demat session. "
+            "Reconnect Angel One in Multi-Broker with PIN and TOTP to view live account data."
+        )
     return adapter
+
+
+# Angel One gateway error codes meaning the session token is invalid/expired.
+_SESSION_ERROR_CODES = {"AG8001", "AG8002", "AG8003", "AB1010", "AB8050", "AB8051"}
+
+
+def _broker_error(resp: dict[str, Any]) -> Optional[str]:
+    """
+    Return an error text if a SmartAPI reply is a failure, else None.
+    Angel One replies either {status, message, errorcode, data} or, from its API gateway,
+    {success: false, message, errorCode, data: ""} (e.g. invalid/expired token).
+    """
+    code = str(resp.get("errorcode") or resp.get("errorCode") or "").strip()
+    failed = resp.get("status") is False or resp.get("success") is False or (code and code not in ("0",))
+    if not failed:
+        return None
+    msg = str(resp.get("message") or "unknown error")
+    if code in _SESSION_ERROR_CODES:
+        return f"session expired or invalid ({code}: {msg}). Reconnect Angel One in Multi-Broker"
+    return f"{msg}{f' ({code})' if code else ''}"
 
 
 def _http_error_text(exc: urllib.error.HTTPError) -> str:
@@ -140,9 +165,11 @@ def _call_broker(cache_key: tuple[str, str], key: str, call: Callable[[], dict[s
             raise LiveAccountError(f"Angel One {key} request failed: {_http_error_text(exc)}") from exc
         except Exception as exc:
             raise LiveAccountError(f"Angel One {key} request failed: {exc}") from exc
-        if not isinstance(resp, dict) or resp.get("status") is False:
-            msg = (resp or {}).get("message") if isinstance(resp, dict) else None
-            raise LiveAccountError(f"Angel One {key} error: {msg or 'unknown error'}")
+        if not isinstance(resp, dict):
+            raise LiveAccountError(f"Angel One {key} error: unexpected response")
+        err = _broker_error(resp)
+        if err:
+            raise LiveAccountError(f"Angel One {key} error: {err}")
         return resp.get("data")
     raise LiveAccountError(f"Angel One {key} request failed: rate limited")
 
@@ -205,10 +232,25 @@ def _rms(user_id, adapter) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return (rms, status). status = {state: LIVE|STALE|UNAVAILABLE, message, as_of}."""
     user_key = user_id or "__default__"
     error: Optional[str] = None
+    raw: dict[str, Any] = {}
+
+    def _call() -> dict[str, Any]:
+        resp = adapter.fetch_rms()
+        raw["resp"] = resp
+        return resp
+
     try:
-        data = _fetch(user_id, _RMS_KEY, adapter.fetch_rms)
+        data = _fetch(user_id, _RMS_KEY, _call)
     except LiveAccountError as exc:
         data, error = None, str(exc)
+    if not error and not _rms_has_values(data) and "resp" in raw:
+        r = raw["resp"] if isinstance(raw["resp"], dict) else {}
+        d = r.get("data")
+        logger.warning(
+            "Angel One getRMS empty reply: status=%r success=%r message=%r errorcode=%r data_type=%s data_keys=%s",
+            r.get("status"), r.get("success"), r.get("message"), r.get("errorcode") or r.get("errorCode"),
+            type(d).__name__, sorted(d.keys())[:20] if isinstance(d, dict) else None,
+        )
 
     if _rms_has_values(data):
         now = datetime.now(timezone.utc)
