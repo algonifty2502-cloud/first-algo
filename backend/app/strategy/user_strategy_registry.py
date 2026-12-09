@@ -132,12 +132,20 @@ def _warmup_strike_rate_and_candles(
     threading.Thread(target=_run, name=f"strike-warmup-{side}-{token}", daemon=True).start()
 
 
+_ENSURED_CONTRACTS: set[tuple[int, str]] = set()
+
+
 def _ensure_option_contract_record(db: Session, inst: dict[str, Any], side: str) -> None:
     """Idempotently register a resolved Angel One CE/PE option contract in option_contracts."""
     symbol = inst.get("symbol")
     expiry_str = inst.get("expiry_date")
     strike_val = inst.get("strike")
     if not symbol or not expiry_str or strike_val is None:
+        return
+    # Contract rows are global and never removed: once written by this process, every later
+    # feed poll skips the database write.
+    ensured_key = (id(db.bind), str(symbol)) if db.bind is not None else None
+    if ensured_key is not None and ensured_key in _ENSURED_CONTRACTS:
         return
     try:
         expiry_date = datetime.strptime(str(expiry_str), "%Y-%m-%d").date()
@@ -158,6 +166,8 @@ def _ensure_option_contract_record(db: Session, inst: dict[str, Any], side: str)
                 .on_conflict_do_nothing(index_elements=["instrument_identifier"])
             )
             db.commit()
+            if ensured_key is not None:
+                _ENSURED_CONTRACTS.add(ensured_key)
         elif dialect == "sqlite":
             db.execute(
                 sqlite_insert(OptionContractRecord)

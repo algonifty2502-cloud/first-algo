@@ -9,6 +9,8 @@ Persisted per-user "algo running" switch: the single source of truth for whether
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Callable, Optional, TypeVar
@@ -20,6 +22,22 @@ from app import db as app_db
 from app.db import Base, TenantScopedMixin
 
 logger = logging.getLogger(__name__)
+
+# The running flag is polled on every status / feed request; keep a short-lived copy so each poll
+# does not pay a database round trip. Start / Pause / square-off update it immediately.
+_RUNNING_CACHE_TTL_SECONDS = 2.0
+_RUNNING_CACHE: dict[str, tuple[float, bool]] = {}
+_RUNNING_CACHE_LOCK = threading.Lock()
+
+
+def _cacheable(session: Session) -> bool:
+    bind = session.get_bind() if session is not None else None
+    return bind is not None and bind.dialect.name != "sqlite"
+
+
+def _remember_running(user_id: str, running: bool) -> None:
+    with _RUNNING_CACHE_LOCK:
+        _RUNNING_CACHE[user_id] = (time.monotonic(), running)
 T = TypeVar("T")
 
 
@@ -56,9 +74,20 @@ def _get_record(session: Session, user_id: str) -> Optional[AlgoRunStateRecord]:
 def is_algo_running(user_id: Optional[str], db: Optional[Session] = None) -> bool:
     if not user_id:
         return False
+    with _RUNNING_CACHE_LOCK:
+        cached = _RUNNING_CACHE.get(user_id)
+    if cached is not None and (time.monotonic() - cached[0]) < _RUNNING_CACHE_TTL_SECONDS:
+        return cached[1]
+
+    def _read(s: Session) -> tuple[bool, bool]:
+        rec = _get_record(s, user_id)
+        return bool(rec and rec.running), _cacheable(s)
+
     try:
-        rec = _with_session(db, user_id, lambda s: _get_record(s, user_id))
-        return bool(rec and rec.running)
+        running, cacheable = _with_session(db, user_id, _read)
+        if cacheable:
+            _remember_running(user_id, running)
+        return running
     except Exception as exc:
         logger.warning("Could not read algo run state for %s: %s", user_id, exc)
         return False
@@ -114,6 +143,8 @@ def set_algo_running(
             if pe_lots is not None:
                 rec.pe_lots = int(pe_lots)
         s.commit()
+        if _cacheable(s):
+            _remember_running(user_id, running)
 
     try:
         _with_session(db, user_id, _write)

@@ -30,7 +30,7 @@ engine = create_engine(
     pool_size=15,
     max_overflow=15,
     pool_timeout=15,
-    pool_recycle=180,
+    pool_recycle=1800,
     pool_pre_ping=False,
 )
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
@@ -92,10 +92,16 @@ def _ping_stale_connection(dbapi_connection, connection_record, _connection_prox
     cursor = dbapi_connection.cursor()
     try:
         cursor.execute("SELECT 1")
-    except Exception:
-        raise
+    except Exception as exc:
+        # A dropped idle connection: tell the pool to replace it instead of failing the request.
+        from sqlalchemy.exc import DisconnectionError
+
+        raise DisconnectionError(str(exc)) from exc
     finally:
-        cursor.close()
+        try:
+            cursor.close()
+        except Exception:
+            pass
     connection_record.info["last_used"] = time.monotonic()
 
 

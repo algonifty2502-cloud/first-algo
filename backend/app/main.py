@@ -10,6 +10,7 @@ if sys.platform == "win32":
 
 import logging
 import secrets
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -139,6 +140,21 @@ CSRF_EXEMPT_PATHS = {
     "/api/v1/auth/reset-password",
     "/api/v1/auth/verify-email",
 }
+
+
+_SLOW_REQUEST_MS = 500.0
+
+
+@app.middleware("http")
+async def log_slow_requests(request: Request, call_next):
+    """Every response carries its server time; anything over 0.5 s is logged for follow-up."""
+    started = time.perf_counter()
+    response = await call_next(request)
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    response.headers["Server-Timing"] = f"app;dur={elapsed_ms:.0f}"
+    if elapsed_ms > _SLOW_REQUEST_MS:
+        logger.warning("SLOW %s %s took %.0f ms", request.method, request.url.path, elapsed_ms)
+    return response
 
 
 @app.middleware("http")
