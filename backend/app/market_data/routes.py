@@ -454,8 +454,18 @@ def angel_one_feed_status(
                 if pe_symbol == option_symbol and not pe_ltp:
                     pe_ltp = option_ltp
 
-        # Keep user dual CE/PE strategy engines synchronized with active Overview strike/expiry selections
-        if user_id and (ce_strike is not None or pe_strike is not None or expiry is not None or ce_lots is not None or pe_lots is not None):
+        # Keep user dual CE/PE strategy engines synchronized with active Overview strike/expiry selections.
+        # While the algo is running its CE/PE strikes + lots are the ones saved at Start Algo: another
+        # device/tab polling with its own (default) strikes must not re-bind the running algo.
+        algo_running = False
+        if user_id:
+            try:
+                from app.strategy.algo_state import is_algo_running
+
+                algo_running = is_algo_running(user_id, db)
+            except Exception:
+                algo_running = False
+        if user_id and not algo_running and (ce_strike is not None or pe_strike is not None or expiry is not None or ce_lots is not None or pe_lots is not None):
             try:
                 from app.strategy.user_strategy_registry import bind_user_dual_contracts
 

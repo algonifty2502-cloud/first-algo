@@ -746,6 +746,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
       setActiveOptionSide(side)
       const strikeStr = s.contract.strike_price ? String(Math.round(Number(s.contract.strike_price))) : ''
       const lotsNum = s.contract.lot_size ? Math.max(1, Math.round(s.contract.lot_size / 65)) : 1
+      if (algoActiveRef.current) return
       if (side === 'PE') {
         if (strikeStr) setPeStrike(strikeStr)
         setPeLots(lotsNum)
@@ -944,6 +945,27 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
 
   useEffect(() => { void refresh() }, [refresh])
 
+  // CE / PE strike + lots + expiry follow the server: while the algo runs they are locked to what
+  // Start Algo saved (any device shows the same); otherwise a device with no saved choice adopts them.
+  const algoActive = automationStatus?.automation === 'active'
+  const algoActiveRef = useRef(false)
+  algoActiveRef.current = algoActive
+  const adoptedServerSelectionRef = useRef(false)
+  const serverBindings = automationStatus?.dual_bindings
+  useEffect(() => {
+    const ce = serverBindings?.CE
+    const pe = serverBindings?.PE
+    if (!ce?.strike || !pe?.strike) return
+    if (!algoActive && (adoptedServerSelectionRef.current || savedSelection)) return
+    adoptedServerSelectionRef.current = true
+    setCeStrike(String(Math.round(Number(ce.strike))))
+    setPeStrike(String(Math.round(Number(pe.strike))))
+    if (ce.lots) setCeLots(Math.max(1, Number(ce.lots)))
+    if (pe.lots) setPeLots(Math.max(1, Number(pe.lots)))
+    const exp = ce.expiry_date || pe.expiry_date
+    if (exp) setSelectedExpiry(exp)
+  }, [algoActive, serverBindings, savedSelection])
+
   // Sync simultaneous CE & PE live premiums when strikes/expiry change or feed runs
   useEffect(() => {
     if (page !== 'overview' || loading) return
@@ -1085,6 +1107,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     setActiveOptionSide(side)
     const strikeStr = selected.contract.strike_price ? String(Math.round(Number(selected.contract.strike_price))) : ''
     const lotsNum = selected.contract.lot_size ? Math.max(1, Math.round(selected.contract.lot_size / 65)) : 1
+    if (algoActiveRef.current) return
     if (side === 'PE') {
       if (strikeStr) setPeStrike(strikeStr)
       setPeLots(lotsNum)
@@ -1389,6 +1412,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                   <div style={{ marginTop: '2px', marginBottom: '2px' }}>
                     <GlassSelect
                       size="md"
+                      disabled={algoActive}
                       value={selectedExpiry || activeExpObj?.date || ''}
                       onChange={(val) => {
                         setSelectedExpiry(val)
@@ -1495,6 +1519,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                     <div>
                       <GlassSelect
                         size="lg"
+                        disabled={algoActive}
                         value={strike}
                         onChange={(val) => {
                           setStrike(val)
@@ -1514,7 +1539,8 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                         type="button"
                         className="text-action"
                         style={{ fontSize: '10px' }}
-                        disabled={saving}
+                        disabled={saving || algoActive}
+                        title={algoActive ? 'Pause Algo to change the strike' : undefined}
                         onClick={() => void handleSelectContractOption(strike, lots, undefined, side)}
                       >
                         {saving && activeOptionSide === side ? 'Saving…' : 'Apply Strike ↻'}
@@ -1580,8 +1606,8 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                       <button
                         type="button"
                         className="icon-button"
-                        title="Decrease 1 lot"
-                        disabled={lots <= 1}
+                        title={algoActive ? 'Pause Algo to change lots' : 'Decrease 1 lot'}
+                        disabled={lots <= 1 || algoActive}
                         onClick={() => {
                           const val = Math.max(1, lots - 1)
                           updateLots(val)
@@ -1596,6 +1622,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                         min="1"
                         step="1"
                         value={lots}
+                        disabled={algoActive}
                         onChange={(e) => {
                           const val = Math.max(1, parseInt(e.target.value) || 1)
                           updateLots(val)
@@ -1623,7 +1650,8 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                       <button
                         type="button"
                         className="icon-button"
-                        title="Increase 1 lot"
+                        title={algoActive ? 'Pause Algo to change lots' : 'Increase 1 lot'}
+                        disabled={algoActive}
                         onClick={() => {
                           const val = lots + 1
                           updateLots(val)
