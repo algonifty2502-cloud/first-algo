@@ -488,12 +488,12 @@ def _assert_algo_start_allowed(db: Session) -> None:
         )
 
 
-def _persist_setups_for_start(db: Session, user_id: Optional[str], setups: list) -> None:
-    """Save the engines' setups without making Start Algo wait on them.
+def _persist_setups_in_background(db: Session, user_id: Optional[str], setups: list) -> None:
+    """Save the engines' setups without making Start / Pause Algo wait on them.
 
-    The engines are already active in memory and the running flag is saved before the response;
+    The engines are already updated in memory and the running flag is saved before the response;
     these setup snapshots are only bookkeeping, so on a network database they are written on a
-    background thread instead of costing several database round trips before the algo shows ACTIVE.
+    background thread instead of costing several database round trips before the answer.
     """
     dialect = db.bind.dialect.name if getattr(db, "bind", None) is not None else ""
     if not user_id or dialect == "sqlite":
@@ -566,7 +566,7 @@ def start_automation(
         side_engine.setup.data_feed_valid = True
 
     if hasattr(db, "info"):
-        _persist_setups_for_start(db, user_id, [engine.setup, *[e.setup for e in dual.values()]])
+        _persist_setups_in_background(db, user_id, [engine.setup, *[e.setup for e in dual.values()]])
         from app.strategy.algo_state import set_algo_running
 
         set_algo_running(
@@ -599,9 +599,7 @@ def stop_automation(db: Session = Depends(get_db)) -> dict:
     for side_engine in dual.values():
         side_engine.setup.data_feed_valid = False
     if hasattr(db, "info"):
-        persist_strategy_setup(db, engine.setup)
-        for side_engine in dual.values():
-            persist_strategy_setup(db, side_engine.setup)
+        _persist_setups_in_background(db, user_id, [engine.setup, *[e.setup for e in dual.values()]])
         from app.strategy.algo_state import set_algo_running
 
         set_algo_running(user_id, False, db, reason="PAUSED")

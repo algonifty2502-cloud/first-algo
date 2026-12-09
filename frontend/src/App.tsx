@@ -955,6 +955,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
   algoActiveRef.current = algoActive
   const adoptedServerSelectionRef = useRef(false)
   const adoptedBindingSigRef = useRef('')
+  const selectSeqRef = useRef(0)
   const serverBindings = automationStatus?.dual_bindings
   useEffect(() => {
     const ce = serverBindings?.CE
@@ -1077,22 +1078,19 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     return () => { active = false }
   }, [page, marginHistoryDate, trades, orders, liveTradingEnabled])
 
+  // The action's own result is shown as soon as the server answers; the follow-up data reload runs
+  // in the background so buttons and notices never wait on it.
   async function runAction(action: () => Promise<unknown>, success: string, after?: () => Promise<unknown> | void) {
     setSaving(true); setError(''); setNotice('')
+    const reload = () => { void Promise.resolve(after ? after() : refresh()).catch(() => undefined) }
     try {
       await action()
       setNotice(success)
-      if (after) {
-        await after()
-      } else {
-        await refresh()
-      }
+      reload()
     }
     catch (reason) {
       setError(reason instanceof Error ? reason.message : 'The request could not be completed')
-      if (after) {
-        try { await after() } catch { /* ignore post-error sync errors */ }
-      }
+      if (after) reload()
     }
     finally { setSaving(false) }
   }
@@ -1130,14 +1128,25 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     }
   }, [selected])
 
+  // Strike / lot / expiry edits show at once; the selection save and the engine re-bind run in
+  // parallel in the background, and only the latest edit's answer is applied.
   async function handleSelectContractOption(strikeStr: string, lotCount: number, expiryOverride?: string, optionTypeOverride?: 'CE' | 'PE') {
-    setSaving(true)
+    const seq = ++selectSeqRef.current
     setError('')
-    setNotice('')
+    const activeExpiry = expiryOverride || selectedExpiry || (expiries[0]?.date) || new Date().toISOString().split('T')[0]
+    const activeOptionType = optionTypeOverride || activeOptionSide
+    setNotice(`NIFTY ${strikeStr} ${activeOptionType} (${activeExpiry}) selected.`)
+    void fetchFeedStatus(
+      activeOptionType === 'CE' ? strikeStr : ceStrike,
+      activeOptionType === 'PE' ? strikeStr : peStrike,
+      activeExpiry,
+      {
+        ceLots: activeOptionType === 'CE' ? lotCount : ceLots,
+        peLots: activeOptionType === 'PE' ? lotCount : peLots,
+        apply: true,
+      },
+    )
     try {
-      const activeExpiry = expiryOverride || selectedExpiry || (expiries[0]?.date) || new Date().toISOString().split('T')[0]
-      const activeOptionType = optionTypeOverride || activeOptionSide
-
       const chosen = await request<Selected>('/api/v1/options/session/select-quick', {
         method: 'POST',
         body: JSON.stringify({
@@ -1148,22 +1157,12 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
           option_type: activeOptionType,
         }),
       })
-      applySelected(chosen)
-      setNotice(`NIFTY ${strikeStr} ${activeOptionType} (${activeExpiry}) selected.`)
-      void fetchFeedStatus(
-        activeOptionType === 'CE' ? strikeStr : ceStrike,
-        activeOptionType === 'PE' ? strikeStr : peStrike,
-        activeExpiry,
-        {
-          ceLots: activeOptionType === 'CE' ? lotCount : ceLots,
-          peLots: activeOptionType === 'PE' ? lotCount : peLots,
-          apply: true,
-        },
-      )
+      if (seq === selectSeqRef.current) applySelected(chosen)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to select contract')
-    } finally {
-      setSaving(false)
+      if (seq === selectSeqRef.current) {
+        setNotice('')
+        setError(err instanceof Error ? err.message : 'Failed to select contract')
+      }
     }
   }
 
@@ -1409,7 +1408,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     <main className="main-area">
       <header className="topbar"><div><span className="crumb">WORKSPACE /</span> {pageTitle(page)}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(() => { try { clearStorageKeepingOverviewSelection(); sessionStorage.clear(); } catch { } document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; onSignOut() }) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
       <section className="content">
-        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? (liveTradingEnabled ? 'Your live demat trading workspace at a glance.' : 'Your paper trading workspace at a glance.') : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#34d399' : '#fbbf24' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<button className="secondary-button" style={{ padding: '6px 14px', fontSize: '11px' }} disabled={saving} onClick={() => void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.', () => syncExecutionState(false))} title="Pause automated strategy execution">Pause Algo</button>) : (<div style={{ display: 'flex', gap: '8px' }}><button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => void runAction(async () => { await request('/api/v1/strategy/automation/start', { method: 'POST', body: JSON.stringify({ ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined, ce_lots: ceLots, pe_lots: peLots }) }); setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)) }, 'Dual Algo started! Monitoring NIFTY CE & PE live ticks.', () => syncExecutionState(false))} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button><button type="button" className="secondary-button" style={{ padding: '6px 12px', fontSize: '11px', borderColor: 'rgba(96, 165, 250, 0.36)', color: '#93c5fd', background: 'rgba(96, 165, 250, 0.1)' }} disabled={saving} onClick={() => void runAction(async () => { await request('/api/v1/strategy/three-candle/simulate-entry', { method: 'POST', body: JSON.stringify({ side: 'CE', ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined }) }); setOverviewTab('position'); }, '3-Candle strategy breakout confirmed on selected strike! Virtual BUY order filled.', () => syncExecutionState(false))} title="Execute strategy buy entry on selected strike price">⚡ Test Breakout BUY</button></div>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
+        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? (liveTradingEnabled ? 'Your live demat trading workspace at a glance.' : 'Your paper trading workspace at a glance.') : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#34d399' : '#fbbf24' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<button className="secondary-button" style={{ padding: '6px 14px', fontSize: '11px' }} disabled={saving} onClick={() => { setAutomationStatus((prev) => (prev ? { ...prev, automation: 'stopped' } : prev)); void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.', () => syncExecutionState(false)) }} title="Pause automated strategy execution">Pause Algo</button>) : (<div style={{ display: 'flex', gap: '8px' }}><button className="primary-button start-button" disabled={!automationStatus?.start_enabled || saving} onClick={() => { setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)); void runAction(async () => { await request('/api/v1/strategy/automation/start', { method: 'POST', body: JSON.stringify({ ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined, ce_lots: ceLots, pe_lots: peLots }) }); setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)) }, 'Dual Algo started! Monitoring NIFTY CE & PE live ticks.', () => syncExecutionState(false)) }} title={automationStatus?.reason ?? 'Checking automation readiness'}>Start Algo</button><button type="button" className="secondary-button" style={{ padding: '6px 12px', fontSize: '11px', borderColor: 'rgba(96, 165, 250, 0.36)', color: '#93c5fd', background: 'rgba(96, 165, 250, 0.1)' }} disabled={saving} onClick={() => void runAction(async () => { await request('/api/v1/strategy/three-candle/simulate-entry', { method: 'POST', body: JSON.stringify({ side: 'CE', ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined }) }); setOverviewTab('position'); }, '3-Candle strategy breakout confirmed on selected strike! Virtual BUY order filled.', () => syncExecutionState(false))} title="Execute strategy buy entry on selected strike price">⚡ Test Breakout BUY</button></div>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
         {page === 'overview' && <>
           <section className="metric-grid">
             <Metric label="DAILY P&L" value={money(portfolio?.daily_pnl ?? null)} detail={liveTradingEnabled ? (portfolio ? 'Demat · realised + MTM (broker)' : 'Demat data unavailable') : portfolio?.cost_estimate_configured ? 'Net of estimated costs' : 'Cost rates not configured'} positive={Number(portfolio?.daily_pnl ?? 0) >= 0} />
