@@ -221,17 +221,20 @@ class ThreeCandleStrategyEngine:
             if candle.high > s.c1.high:
                 self._invalidate("Second candle breached first candle high — SETUP INVALID")
                 s.c2_high_breached = True
-                return s
+                self._restart_from_red(candle)
+                return self.setup
 
             # Rule 6.2: Check if low was broken
             if candle.low >= s.c1.low and not s.c2_low_broken:
                 self._invalidate("Candle 2 failed to break Candle 1 low.")
-                return s
+                self._restart_from_red(candle)
+                return self.setup
 
             # Rule 6.3: Check if closed green
             if not candle.is_green:
                 self._invalidate("Candle 2 closed red or doji. Must close green.")
-                return s
+                self._restart_from_red(candle)
+                return self.setup
 
             # All Candle 2 conditions PASSED!
             s.c2 = candle
@@ -376,6 +379,11 @@ class ThreeCandleStrategyEngine:
         )
         logger.info("Candle 1 detected (Red): High=%s, Low=%s, Open=%s, Close=%s",
                     c1_candle.high, c1_candle.low, c1_candle.open, c1_candle.close)
+
+    def _restart_from_red(self, candle: CandleData) -> None:
+        """A red candle that just invalidated Candle 2 becomes the next setup's Candle 1."""
+        if candle.is_red:
+            self._start_new_setup(candle)
 
     def _invalidate(self, reason: str) -> None:
         self.setup.state = ThreeCandleState.INVALIDATED

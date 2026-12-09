@@ -116,8 +116,11 @@ def test_03_invalid_red_candle_2():
         open=Decimal("24460"), high=Decimal("24480"), low=Decimal("24430"), close=Decimal("24440"), timestamp=t1 # RED
     )
     engine.process_candle(c2)
-    assert engine.setup.state == ThreeCandleState.INVALIDATED
-    assert "Must close green" in engine.setup.invalidation_reason
+    assert engine.history[-1].state == ThreeCandleState.INVALIDATED
+    assert "Must close green" in engine.history[-1].invalidation_reason
+    # The red Candle 2 becomes the next setup's Candle 1.
+    assert engine.setup.state == ThreeCandleState.WAITING_FOR_SECOND_CANDLE
+    assert engine.setup.c1 is c2
 
 
 def test_04_no_low_break_on_c2():
@@ -736,3 +739,39 @@ def test_15_insufficient_capital_records_rejected_order_and_notifies(monkeypatch
         angel_one_feed.last_ltp.pop(ce_sym, None)
         app.dependency_overrides.pop(app_db.get_db, None)
         test_engine.dispose()
+
+
+def test_red_candle_that_invalidates_c2_becomes_new_c1():
+    """A red Candle 2 invalidates the setup and starts the next one as its Candle 1.
+
+    Replays NIFTY15DEC2626000PE on 9 Dec 2026, 12:30-12:45 IST.
+    """
+    engine = ThreeCandleStrategyEngine(instrument_id="NIFTY15DEC2626000PE")
+    t0 = datetime(2026, 12, 9, 7, 0, tzinfo=timezone.utc)
+
+    def bar(i, o, h, l, c):
+        return CandleData(open=Decimal(o), high=Decimal(h), low=Decimal(l), close=Decimal(c),
+                          timestamp=t0 + timedelta(minutes=5 * i), volume=0)
+
+    engine.process_candle(bar(0, "194.35", "194.70", "180.40", "184.35"))  # C1 red
+    engine.process_candle(bar(1, "184.70", "187.75", "170.05", "172.00"))  # red C2 -> new C1
+    assert engine.setup.state == ThreeCandleState.WAITING_FOR_SECOND_CANDLE
+    assert engine.setup.c1.high == Decimal("187.75")
+    assert engine.setup.c1.low == Decimal("170.05")
+    assert engine.history[-1].invalidation_reason == "Candle 2 closed red or doji. Must close green."
+
+    engine.process_candle(bar(2, "172.25", "176.55", "164.70", "172.30"))  # valid green C2
+    assert engine.setup.state == ThreeCandleState.WAITING_FOR_THIRD_CANDLE_BREAKOUT
+    assert engine.setup.entry_trigger_level == Decimal("176.55")
+    assert engine.setup.stop_loss_level == Decimal("164.70")
+
+
+def test_green_candle_that_invalidates_c2_does_not_start_setup():
+    engine = ThreeCandleStrategyEngine(instrument_id="NIFTY")
+    t0 = datetime(2026, 12, 9, 6, 50, tzinfo=timezone.utc)
+    engine.process_candle(CandleData(open=Decimal("198.60"), high=Decimal("200.85"), low=Decimal("186.00"),
+                                     close=Decimal("191.95"), timestamp=t0, volume=0))
+    engine.process_candle(CandleData(open=Decimal("193.45"), high=Decimal("198.25"), low=Decimal("187.85"),
+                                     close=Decimal("194.35"), timestamp=t0 + timedelta(minutes=5), volume=0))
+    assert engine.setup.state == ThreeCandleState.INVALIDATED
+    assert engine.setup.invalidation_reason == "Candle 2 failed to break Candle 1 low."
