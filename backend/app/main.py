@@ -50,6 +50,7 @@ async def lifespan(_: FastAPI):
         import app.broker.models  # register broker config models
         import app.daily_scanner.models  # register scanner models
         import app.strategy.algo_state  # register persisted algo run-state model
+        import app.maintenance.db_cleanup  # register nightly cleanup run-state model
         Base.metadata.create_all(bind=engine)
         if engine.dialect.name == "postgresql":
             with engine.begin() as conn:
@@ -86,6 +87,11 @@ async def lifespan(_: FastAPI):
         except Exception as exc:
             logger.warning("Could not start intraday square-off watchdog: %s", exc)
         try:
+            from app.maintenance.db_cleanup import db_cleanup_scheduler
+            db_cleanup_scheduler.start()
+        except Exception as exc:
+            logger.warning("Could not start nightly DB cleanup scheduler: %s", exc)
+        try:
             from app.market_data.routes import start_angel_one_feed_from_broker
             start_angel_one_feed_from_broker()
         except Exception as exc:
@@ -112,6 +118,11 @@ async def lifespan(_: FastAPI):
     try:
         from app.risk.square_off import square_off_watchdog
         square_off_watchdog.stop()
+    except Exception:
+        pass
+    try:
+        from app.maintenance.db_cleanup import db_cleanup_scheduler
+        db_cleanup_scheduler.stop()
     except Exception:
         pass
     try:
