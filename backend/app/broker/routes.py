@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.broker.base import BrokerType
 from app.broker.crypto import encrypt_broker_session
+from app.broker import proxy as broker_proxy
 from app.broker.models import BrokerAccountConfigRecord
 from app.broker.registry import get_user_broker_registry, multi_broker_registry
 from app.db import get_db
@@ -25,6 +26,18 @@ class BrokerConnectRequest(BaseModel):
     totp: str = Field("", description="6-digit TOTP token if required")
     api_secret: str = Field("", description="API Secret for Zerodha Kite")
     request_token: str = Field("", description="Request token from OAuth redirect for Zerodha Kite")
+    # Optional (Angel One): the user's VPS proxy with the static IP registered in SmartAPI.
+    proxy_host: str = Field("", description="Proxy VPS static IP (Angel One)")
+    proxy_port: str = Field("", description="Proxy port, e.g. 8888")
+    proxy_username: str = Field("", description="Proxy username")
+    proxy_password: str = Field("", description="Proxy password")
+
+
+class ProxyTestRequest(BaseModel):
+    proxy_host: str = ""
+    proxy_port: str = ""
+    proxy_username: str = ""
+    proxy_password: str = ""
 
 
 class SetActiveBrokerRequest(BaseModel):
@@ -164,6 +177,14 @@ def connect_broker(
     registry = get_user_broker_registry(user_id, db=db)
     try:
         adapter = registry.get_adapter(broker_type)
+        proxy_cfg = None
+        if broker_type == BrokerType.ANGEL_ONE:
+            try:
+                proxy_cfg = broker_proxy.normalize_proxy(
+                    body.proxy_host, body.proxy_port, body.proxy_username, body.proxy_password
+                )
+            except broker_proxy.ProxyConfigError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
         credentials = {
             "api_key": body.api_key,
             "client_code": body.client_code,
@@ -174,6 +195,8 @@ def connect_broker(
             "api_secret": body.api_secret,
             "request_token": body.request_token,
         }
+        if broker_type == BrokerType.ANGEL_ONE:
+            credentials["proxy"] = proxy_cfg
         result = adapter.authenticate(credentials)
         if not result.success:
             raise HTTPException(status_code=400, detail=result.message)
@@ -214,6 +237,18 @@ def connect_broker(
         return {**result.model_dump(), "summary": _summary(registry, db)}
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Unsupported broker: {broker_type}")
+
+
+@router.post("/angel_one/proxy-test")
+def test_angel_one_proxy(body: ProxyTestRequest) -> dict[str, Any]:
+    """Check a proxy before connecting: one request through it, reporting the IP Angel One will see."""
+    try:
+        cfg = broker_proxy.normalize_proxy(body.proxy_host, body.proxy_port, body.proxy_username, body.proxy_password)
+    except broker_proxy.ProxyConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if cfg is None:
+        raise HTTPException(status_code=400, detail="Enter Proxy IP and Proxy Port to test.")
+    return broker_proxy.check_proxy(cfg)
 
 
 @router.post("/{broker_type}/disconnect")

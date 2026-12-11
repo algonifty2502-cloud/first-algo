@@ -30,6 +30,7 @@ from app.broker.base import (
     OrderSide,
     OrderStatus,
 )
+from app.broker import proxy as broker_proxy
 from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,9 @@ class AngelOneAdapter(BrokerAdapter):
         self._api_key: Optional[str] = None
         self._client_code: Optional[str] = None
         self._client_name: str = "Angel One Client"
+        # Optional per-user outbound proxy (VPS with the static IP registered in SmartAPI).
+        self._proxy: Optional[dict[str, Any]] = None
+        self._proxy_opener: Optional[broker_proxy.ProxySession] = None
         self._orders: dict[str, BrokerOrderResponse] = {}
         self._positions: dict[str, BrokerPosition] = {}
         self._trades: list[BrokerTrade] = []
@@ -87,6 +91,26 @@ class AngelOneAdapter(BrokerAdapter):
     @property
     def broker_type(self) -> BrokerType:
         return BrokerType.ANGEL_ONE
+
+    def set_proxy(self, cfg: Optional[dict[str, Any]]) -> None:
+        """Route this user's SmartAPI REST requests through cfg, or directly when cfg is None."""
+        if self._proxy_opener is not None:
+            self._proxy_opener.close()
+        self._proxy = dict(cfg) if cfg else None
+        self._proxy_opener = broker_proxy.ProxySession(self._proxy) if self._proxy else None
+
+    @property
+    def proxy_display(self) -> Optional[str]:
+        return broker_proxy.describe(self._proxy)
+
+    def _static_ip(self) -> str:
+        return broker_proxy.public_ip_header(self._proxy) or get_settings().angel_one_static_ip or "106.215.155.225"
+
+    def _open(self, req: urllib.request.Request, timeout: float):
+        """Open a SmartAPI request through the user's proxy when one is set, else directly."""
+        if self._proxy_opener is not None:
+            return self._proxy_opener.open(req, timeout=timeout)
+        return urllib.request.urlopen(req, timeout=timeout)
 
     @property
     def display_name(self) -> str:
@@ -104,6 +128,8 @@ class AngelOneAdapter(BrokerAdapter):
             client_code = str(credentials.get("client_code") or "").strip().upper()
             password = str(credentials.get("password") or "").strip()
             totp_raw = str(credentials.get("totp") or "").strip()
+            if "proxy" in credentials:
+                self.set_proxy(credentials.get("proxy"))
 
         if not api_key or not client_code:
             return BrokerAuthResult(
@@ -119,7 +145,7 @@ class AngelOneAdapter(BrokerAdapter):
         # Attempt official live SmartAPI login if credentials provided
         if password and totp_raw:
             totp_code = compute_totp(totp_raw)
-            static_ip = settings.angel_one_static_ip or "106.215.155.225"
+            static_ip = self._static_ip()
             try:
                 payload = json.dumps({"clientcode": client_code, "password": password, "totp": totp_code}).encode()
                 req = urllib.request.Request(
@@ -137,7 +163,7 @@ class AngelOneAdapter(BrokerAdapter):
                     },
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=12) as resp:
+                with self._open(req, timeout=12) as resp:
                     data = json.loads(resp.read().decode())
                     if data.get("status") and data.get("data"):
                         tokens = data["data"]
@@ -222,8 +248,7 @@ class AngelOneAdapter(BrokerAdapter):
         if not self._refresh_token or not self._api_key:
             return False
         try:
-            settings = get_settings()
-            static_ip = settings.angel_one_static_ip or "106.215.155.225"
+            static_ip = self._static_ip()
             headers = {
                 "Content-Type": "application/json",
                 "Accept": "application/json",
@@ -244,7 +269,7 @@ class AngelOneAdapter(BrokerAdapter):
                 headers=headers,
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with self._open(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode())
                 if data.get("status") and data.get("data"):
                     tokens = data["data"]
@@ -262,8 +287,7 @@ class AngelOneAdapter(BrokerAdapter):
         if not self._connected or not self._jwt_token or not self._api_key:
             raise PermissionError("Angel One SmartAPI is not authenticated")
 
-        settings = get_settings()
-        static_ip = settings.angel_one_static_ip or "106.215.155.225"
+        static_ip = self._static_ip()
 
         def _do_request() -> dict[str, Any]:
             assert self._jwt_token is not None and self._api_key is not None
@@ -286,7 +310,7 @@ class AngelOneAdapter(BrokerAdapter):
                 headers=headers,
                 method=method,
             )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with self._open(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode())
 
         try:
@@ -851,6 +875,7 @@ class AngelOneAdapter(BrokerAdapter):
             orders_count=len(self._orders),
             blockers=[] if self._connected else ["Angel One SmartAPI credentials (api_key, client_code, totp) not authenticated."],
             message="CONNECTED (LIVE FEED AUTHENTICATED)" if self._connected and self._live_authenticated else "CONNECTED (PAPER READY)" if self._connected else "NOT CONNECTED · LIVE TRADING DISABLED",
+            outbound_proxy=self.proxy_display if self._connected else None,
         )
 
     def export_session_state(self) -> dict[str, Any]:
@@ -866,6 +891,7 @@ class AngelOneAdapter(BrokerAdapter):
             "refresh_token": self._refresh_token,
             "feed_token": self._feed_token,
             "token_expiry": self._token_expiry.isoformat() if self._token_expiry else None,
+            "proxy": self._proxy,
         }
 
     def restore_session_state(self, state: dict[str, Any]) -> bool:
@@ -879,6 +905,7 @@ class AngelOneAdapter(BrokerAdapter):
         self._refresh_token = state.get("refresh_token")
         self._feed_token = state.get("feed_token")
         self._live_authenticated = bool(state.get("live_authenticated", False))
+        self.set_proxy(state.get("proxy") or None)
         if "sandbox" in state and state["sandbox"] is not None:
             self._sandbox = bool(state["sandbox"])
         expiry_raw = state.get("token_expiry")

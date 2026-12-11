@@ -130,7 +130,7 @@ type SquareOffReport = {
 }
 type EmergencyStopResult = Risk & { square_off?: SquareOffReport | null }
 type BrokerType = 'ANGEL_ONE' | 'ZERODHA' | 'MOTILAL_OSWAL'
-type BrokerConnection = { broker: BrokerType; display_name: string; connected: boolean; account_id_masked: string | null; token_expiry: string | null; execution_mode: string; live_trading_enabled: boolean; is_selected_for_execution: boolean; available_funds: string | null; used_margin: string | null; positions_count: number; orders_count: number; blockers: string[]; message: string }
+type BrokerConnection = { broker: BrokerType; display_name: string; connected: boolean; account_id_masked: string | null; token_expiry: string | null; execution_mode: string; live_trading_enabled: boolean; is_selected_for_execution: boolean; available_funds: string | null; used_margin: string | null; positions_count: number; orders_count: number; blockers: string[]; message: string; outbound_proxy?: string | null }
 type MultiBrokerSummary = { selected_broker: BrokerType; execution_mode: string; live_trading_enabled: boolean; brokers: BrokerConnection[] }
 type Page = 'overview' | 'contracts' | 'positions' | 'orders' | 'margins' | 'trades' | 'brokers' | 'risk' | 'strategy' | 'system' | 'daily_scanner'
 
@@ -585,7 +585,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
   }, [navOpen])
-  const [brokerCreds, setBrokerCreds] = useState({ api_key: '', client_code: '', password: '', totp: '', api_secret: '', request_token: '' })
+  const [proxyTest, setProxyTest] = useState<{ ok: boolean; message: string } | null>(null)
+  const [proxyTesting, setProxyTesting] = useState(false)
+  const [brokerCreds, setBrokerCreds] = useState({ api_key: '', client_code: '', password: '', totp: '', api_secret: '', request_token: '', proxy_host: '', proxy_port: '', proxy_username: '', proxy_password: '' })
   const [portfolio, setPortfolio] = useState<Portfolio | null>(null)
   const liveModeRef = useRef(false)
   const [risk, setRisk] = useState<Risk | null>(null)
@@ -1248,10 +1250,31 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
       })
       if (res.summary) setMultiBrokers(res.summary)
       setConnectingBroker(null)
-      setBrokerCreds({ api_key: '', client_code: '', password: '', totp: '', api_secret: '', request_token: '' })
+      setBrokerCreds({ api_key: '', client_code: '', password: '', totp: '', api_secret: '', request_token: '', proxy_host: '', proxy_port: '', proxy_username: '', proxy_password: '' })
     }, `Connected to ${connectingBroker.replace('_', ' ')} successfully.`, () => {
       void syncAfterBrokerChange()
     })
+  }
+
+  async function handleTestProxy() {
+    setProxyTesting(true)
+    setProxyTest(null)
+    try {
+      const res = await request<{ ok: boolean; message: string }>('/api/v1/brokers/angel_one/proxy-test', {
+        method: 'POST',
+        body: JSON.stringify({
+          proxy_host: brokerCreds.proxy_host,
+          proxy_port: brokerCreds.proxy_port,
+          proxy_username: brokerCreds.proxy_username,
+          proxy_password: brokerCreds.proxy_password,
+        }),
+      }, 15000)
+      setProxyTest({ ok: res.ok, message: res.message })
+    } catch (err) {
+      setProxyTest({ ok: false, message: err instanceof Error ? err.message : 'Proxy test failed.' })
+    } finally {
+      setProxyTesting(false)
+    }
   }
 
   async function handleDisconnectBroker(b: BrokerType) {
@@ -2457,6 +2480,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                       <div className="broker-meta-item"><span>Used Margin:</span><strong>{money(b.used_margin)}</strong></div>
                       <div className="broker-meta-item"><span>Open Positions:</span><strong>{b.positions_count}</strong></div>
                       <div className="broker-meta-item"><span>Orders Today:</span><strong>{b.orders_count}</strong></div>
+                      {b.outbound_proxy && <div className="broker-meta-item"><span>Static IP Proxy:</span><strong>{b.outbound_proxy}</strong></div>}
                       <div className="broker-meta-item"><span>Session Valid:</span><strong>{b.connected ? 'Persistent (Until Disconnected)' : b.token_expiry ? dateTime(b.token_expiry) : 'No active token'}</strong></div>
                     </div>
                     <div className="notice-strip" style={{ fontSize: 10, marginTop: 8 }}>{b.message}</div>
@@ -2469,7 +2493,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                           <button className="secondary-button" style={{ flex: 1 }} onClick={() => void handleDisconnectBroker(b.broker)}>Disconnect</button>
                         </>
                       ) : (
-                        <button className="primary-button" style={{ width: '100%' }} onClick={() => { setConnectingBroker(b.broker); setBrokerCreds({ api_key: '', client_code: '', password: '', totp: '', api_secret: '', request_token: '' }) }}>Connect {b.display_name.split(' ')[0]}</button>
+                        <button className="primary-button" style={{ width: '100%' }} onClick={() => { setConnectingBroker(b.broker); setProxyTest(null); setBrokerCreds({ api_key: '', client_code: '', password: '', totp: '', api_secret: '', request_token: '', proxy_host: '', proxy_port: '', proxy_username: '', proxy_password: '' }) }}>Connect {b.display_name.split(' ')[0]}</button>
                       )}
                     </div>
                     {b.broker !== multiBrokers?.selected_broker ? (
@@ -2499,6 +2523,20 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                         <small style={{ color: '#98a4b6', display: 'block', fontSize: 11, margin: '-4px 0 10px' }}>
                           💡 Required by Angel One SmartAPI for Live Market Data feed & real-time NIFTY ticks.
                         </small>
+                      </>}
+                      {b.broker === 'ANGEL_ONE' && <>
+                        <div className="proxy-section-title">Static IP Proxy (optional)</div>
+                        <small style={{ color: '#98a4b6', display: 'block', fontSize: 11, margin: '0 0 10px' }}>
+                          For live orders: your VPS static IP that is registered in SmartAPI. Leave empty to connect directly.
+                        </small>
+                        <Field label="Proxy IP (VPS Static IP)" value={brokerCreds.proxy_host} onChange={(v) => { setProxyTest(null); setBrokerCreds({ ...brokerCreds, proxy_host: v }) }} placeholder="e.g. 139.59.10.20" type="text" />
+                        <Field label="Proxy Port" value={brokerCreds.proxy_port} onChange={(v) => { setProxyTest(null); setBrokerCreds({ ...brokerCreds, proxy_port: v }) }} placeholder="e.g. 8888" type="text" />
+                        <Field label="Proxy Username" value={brokerCreds.proxy_username} onChange={(v) => { setProxyTest(null); setBrokerCreds({ ...brokerCreds, proxy_username: v }) }} placeholder="Proxy username" type="text" />
+                        <Field label="Proxy Password" value={brokerCreds.proxy_password} onChange={(v) => { setProxyTest(null); setBrokerCreds({ ...brokerCreds, proxy_password: v }) }} placeholder="Proxy password" type="password" />
+                        <button className="secondary-button proxy-test-button" type="button" disabled={saving || proxyTesting || !brokerCreds.proxy_host || !brokerCreds.proxy_port} onClick={() => void handleTestProxy()}>
+                          {proxyTesting ? 'Testing Proxy…' : 'Test Proxy'}
+                        </button>
+                        {proxyTest && <div className={`proxy-test-result ${proxyTest.ok ? 'ok' : 'fail'}`}>{proxyTest.message}</div>}
                       </>}
                       <div className="form-actions">
                         <button className="primary-button" type="submit" disabled={saving}>{saving ? 'Connecting…' : 'Authenticate & Save'}</button>

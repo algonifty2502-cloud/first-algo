@@ -162,6 +162,8 @@ class BrokerConnectionStatus(BaseModel):
     orders_count: int = 0
     blockers: list[str] = Field(default_factory=list)
     message: str = "NOT CONNECTED"
+    # Outbound proxy (host:port) this broker's requests use, when the user set one.
+    outbound_proxy: Optional[str] = None
 
 
 class BrokerAdapter(ABC):
