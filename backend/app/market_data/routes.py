@@ -129,6 +129,7 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
         three_candle_engine.process_tick(tick_price, tick.exchange_timestamp, is_option_tick=True)
 
         # Dual CE & PE simultaneous strategy evaluation (in-memory sub-ms detection + instant execution)
+        from app.market_data import official_candles
         from app.strategy.algo_state import enabled_sides
 
         for user_id, side_engines, bindings in dual_contexts:
@@ -164,10 +165,32 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
                             payload_cache[bound_symbol] = candle_aggregator.process_tick(tick, instrument_override=bound_symbol)
                         completed_bar = _payload_completed_candle(payload_cache[bound_symbol])
 
+                    lots = max(1, int(meta.get("lots", 1)))
+
+                    # Leg waiting for Angel One's official candle: keep this tick for replay.
+                    if official_candles.buffer_if_held(user_id, side, tick):
+                        continue
+
+                    # Bucket closed and no open position: feed the engine Angel One's exact OHLC
+                    # instead of the tick-built candle (ticks are held for ~1-2 s meanwhile).
+                    if (
+                        completed_bar is not None
+                        and not side_engine.setup.has_active_position
+                        and bound_token
+                        and official_candles.source_available(user_id)
+                    ):
+                        def _apply(candle, held_tick, _eng=side_engine, _uid=user_id, _side=side, _lots=lots):
+                            if candle is not None:
+                                _eng.process_candle(candle)
+                            _eng.process_tick(Decimal(str(held_tick.last_traded_price)), held_tick.exchange_timestamp, is_option_tick=False)
+                            handle_strategy_signals(_eng, held_tick, user_id=_uid, side=_side, lots=_lots, background=True)
+
+                        official_candles.hold_for_official_candle(user_id, side, bound_token, completed_bar, tick, _apply)
+                        continue
+
                     if completed_bar is not None:
                         side_engine.process_candle(completed_bar)
                     side_engine.process_tick(tick_price, tick.exchange_timestamp, is_option_tick=False)
-                    lots = max(1, int(meta.get("lots", 1)))
                     handle_strategy_signals(side_engine, tick, user_id=user_id, side=side, lots=lots, background=True)
                 except Exception as leg_exc:
                     logger.error("Error executing %s strategy tick for user %s: %s", side, user_id, leg_exc)
