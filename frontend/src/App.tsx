@@ -116,6 +116,7 @@ type AutomationStatus = {
   execution_mode: string
   live_order_execution: boolean
   risk_event?: SquareOffReport | null
+  enabled_sides?: { CE: boolean; PE: boolean }
 }
 type SquareOffReport = {
   reason: 'EMERGENCY_STOP' | 'INTRADAY_SQUARE_OFF' | string
@@ -575,6 +576,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
   const [health, setHealth] = useState<Health | null>(null)
   const [liveProvider, setLiveProvider] = useState<LiveProviderStatus>({ connected: false, provider: null, status: 'disconnected', message: 'Live market data is not connected.' })
   const [automationStatus, setAutomationStatus] = useState<AutomationStatus | null>(null)
+  // Which legs the algo trades (CE / PE checkboxes on the INDEX cards).
+  const [legsOn, setLegsOn] = useState<{ CE: boolean; PE: boolean }>({ CE: true, PE: true })
+  const legsChangedAtRef = useRef(0)
   const [multiBrokers, setMultiBrokers] = useState<MultiBrokerSummary | null>(null)
   const [connectingBroker, setConnectingBroker] = useState<BrokerType | null>(null)
   // Phones / small tablets: the sidebar is a slide-in drawer opened from the topbar menu button.
@@ -1128,6 +1132,39 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
 
   // The action's own result is shown as soon as the server answers; the follow-up data reload runs
   // in the background so buttons and notices never wait on it.
+  useEffect(() => {
+    const sides = automationStatus?.enabled_sides
+    if (!sides || Date.now() - legsChangedAtRef.current < 4000) return
+    setLegsOn((prev) => (prev.CE === sides.CE && prev.PE === sides.PE ? prev : { CE: sides.CE, PE: sides.PE }))
+  }, [automationStatus?.enabled_sides?.CE, automationStatus?.enabled_sides?.PE])
+
+  function toggleLeg(side: 'CE' | 'PE') {
+    const next = { ...legsOn, [side]: !legsOn[side] }
+    if (!next.CE && !next.PE) {
+      setNotice('')
+      setError('Select at least one of CE or PE.')
+      return
+    }
+    const prev = legsOn
+    legsChangedAtRef.current = Date.now()
+    setLegsOn(next)
+    setError('')
+    void request<{ enabled_sides: { CE: boolean; PE: boolean }; message: string }>('/api/v1/strategy/automation/sides', {
+      method: 'PUT',
+      body: JSON.stringify({ ce_enabled: next.CE, pe_enabled: next.PE }),
+    })
+      .then((res) => {
+        legsChangedAtRef.current = Date.now()
+        setLegsOn(res.enabled_sides)
+        setNotice(res.message)
+      })
+      .catch((reason) => {
+        legsChangedAtRef.current = 0
+        setLegsOn(prev)
+        setError(reason instanceof Error ? reason.message : 'Could not change CE / PE selection')
+      })
+  }
+
   async function runAction(action: () => Promise<unknown>, success: string, after?: () => Promise<unknown> | void) {
     setSaving(true); setError(''); setNotice('')
     const reload = () => { void Promise.resolve(after ? after() : refresh()).catch(() => undefined) }
@@ -1478,7 +1515,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     <main className="main-area">
       <header className="topbar"><div className="topbar-title"><button type="button" className="nav-toggle" aria-label="Open menu" aria-expanded={navOpen} onClick={() => setNavOpen(true)}><span /><span /><span /></button><span className="crumb">WORKSPACE /</span> {pageTitle(page)}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(() => { try { clearStorageKeepingOverviewSelection(); sessionStorage.clear(); } catch { } document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; onSignOut() }) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
       <section className="content">
-        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? (liveTradingEnabled ? 'Your live demat trading workspace at a glance.' : 'Your paper trading workspace at a glance.') : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#34d399' : '#fbbf24' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}><button type="button" className="pause-algo-round" aria-label="Pause Algo" disabled={saving} onClick={() => { setAutomationStatus((prev) => (prev ? { ...prev, automation: 'stopped' } : prev)); void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.', () => syncExecutionState(false)) }} title="Pause Algo · Pause automated strategy execution"><span className="pause-algo-face"><svg className="pause-algo-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 5v14" /><path d="M15.5 5v14" /></svg><span>PAUSE</span></span></button><button type="button" className={`emergency-stop-round ${risk?.emergency_stop ? 'is-active' : ''}`} disabled={saving} onClick={() => void toggleEmergencyStop()} title={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'} aria-label={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'}><span>{risk?.emergency_stop ? 'RESET' : 'STOP'}</span></button></div>) : (<div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}><button className="start-algo-round" aria-label="Start Algo" disabled={!automationStatus?.start_enabled || saving} onClick={() => { setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)); void runAction(async () => { await request('/api/v1/strategy/automation/start', { method: 'POST', body: JSON.stringify({ ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined, ce_lots: ceLots, pe_lots: peLots }) }); setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)) }, 'Dual Algo started! Monitoring NIFTY CE & PE live ticks.', () => syncExecutionState(false)) }} title={automationStatus?.reason ?? 'Checking automation readiness'}><span className="start-algo-face"><svg className="start-algo-power" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.05 6.4a7.5 7.5 0 1 0 9.9 0" /><path d="M12 2.8v8.4" /></svg><span>START</span></span></button><button type="button" className="test-buy-round" aria-label="Test Breakout BUY" disabled={saving} onClick={() => void runAction(async () => { await request('/api/v1/strategy/three-candle/simulate-entry', { method: 'POST', body: JSON.stringify({ side: 'CE', ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined }) }); setOverviewTab('position'); }, '3-Candle strategy breakout confirmed on selected strike! Virtual BUY order filled.', () => syncExecutionState(false))} title="Test Breakout BUY · Execute strategy buy entry on selected strike price"><span className="test-buy-face"><svg className="test-buy-bolt" viewBox="0 0 24 24" aria-hidden="true"><path d="M13.2 2 4.8 13.4h6l-1.4 8.6 9.8-12.6h-6.2L13.2 2Z" /></svg><span>TEST BUY</span></span></button><button type="button" className={`emergency-stop-round ${risk?.emergency_stop ? 'is-active' : ''}`} disabled={saving} onClick={() => void toggleEmergencyStop()} title={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'} aria-label={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'}><span>{risk?.emergency_stop ? 'RESET' : 'STOP'}</span></button></div>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
+        <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? (liveTradingEnabled ? 'Your live demat trading workspace at a glance.' : 'Your paper trading workspace at a glance.') : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#34d399' : '#fbbf24' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}><button type="button" className="pause-algo-round" aria-label="Pause Algo" disabled={saving} onClick={() => { setAutomationStatus((prev) => (prev ? { ...prev, automation: 'stopped' } : prev)); void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.', () => syncExecutionState(false)) }} title="Pause Algo · Pause automated strategy execution"><span className="pause-algo-face"><svg className="pause-algo-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 5v14" /><path d="M15.5 5v14" /></svg><span>PAUSE</span></span></button><button type="button" className={`emergency-stop-round ${risk?.emergency_stop ? 'is-active' : ''}`} disabled={saving} onClick={() => void toggleEmergencyStop()} title={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'} aria-label={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'}><span>{risk?.emergency_stop ? 'RESET' : 'STOP'}</span></button></div>) : (<div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}><button className="start-algo-round" aria-label="Start Algo" disabled={!automationStatus?.start_enabled || saving} onClick={() => { setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)); void runAction(async () => { await request('/api/v1/strategy/automation/start', { method: 'POST', body: JSON.stringify({ ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined, ce_lots: ceLots, pe_lots: peLots, ce_enabled: legsOn.CE, pe_enabled: legsOn.PE }) }); setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)) }, legsOn.CE && legsOn.PE ? 'Dual Algo started! Monitoring NIFTY CE & PE live ticks.' : `Algo started! Monitoring only NIFTY ${legsOn.CE ? 'CE' : 'PE'} live ticks.`, () => syncExecutionState(false)) }} title={automationStatus?.reason ?? 'Checking automation readiness'}><span className="start-algo-face"><svg className="start-algo-power" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.05 6.4a7.5 7.5 0 1 0 9.9 0" /><path d="M12 2.8v8.4" /></svg><span>START</span></span></button><button type="button" className="test-buy-round" aria-label="Test Breakout BUY" disabled={saving} onClick={() => void runAction(async () => { await request('/api/v1/strategy/three-candle/simulate-entry', { method: 'POST', body: JSON.stringify({ side: 'CE', ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined }) }); setOverviewTab('position'); }, '3-Candle strategy breakout confirmed on selected strike! Virtual BUY order filled.', () => syncExecutionState(false))} title="Test Breakout BUY · Execute strategy buy entry on selected strike price"><span className="test-buy-face"><svg className="test-buy-bolt" viewBox="0 0 24 24" aria-hidden="true"><path d="M13.2 2 4.8 13.4h6l-1.4 8.6 9.8-12.6h-6.2L13.2 2Z" /></svg><span>TEST BUY</span></span></button><button type="button" className={`emergency-stop-round ${risk?.emergency_stop ? 'is-active' : ''}`} disabled={saving} onClick={() => void toggleEmergencyStop()} title={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'} aria-label={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'}><span>{risk?.emergency_stop ? 'RESET' : 'STOP'}</span></button></div>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
         {page === 'overview' && <>
           <section className="metric-grid">
             <Metric label="DAILY P&L" value={money(portfolio?.daily_pnl ?? null)} detail={liveTradingEnabled ? (portfolio ? 'Demat · realised + MTM (broker)' : 'Demat data unavailable') : portfolio?.cost_estimate_configured ? 'Net of estimated costs' : 'Cost rates not configured'} positive={Number(portfolio?.daily_pnl ?? 0) >= 0} />
@@ -1570,7 +1607,10 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                   <article className="contract-control-card">
                     <div className="control-header">
                       <span className="eyebrow">INDEX</span>
-                      <span className="tiny-dot on" title={isPE ? 'NIFTY Put Option' : 'NIFTY Call Option'} />
+                      <label className={`leg-toggle ${legsOn[side] ? 'on' : 'off'}`} title={legsOn[side] ? `Algo trades NIFTY ${side}. Click to switch ${side} OFF.` : `Algo skips NIFTY ${side}. Click to switch ${side} ON.`}>
+                        <input type="checkbox" checked={legsOn[side]} onChange={() => toggleLeg(side)} aria-label={`Trade NIFTY ${side}`} />
+                        <span>{legsOn[side] ? 'ON' : 'OFF'}</span>
+                      </label>
                     </div>
                     <div className="option-index-display">
                       <span>{isPE ? 'NIFTY PE' : 'NIFTY CE'}</span>

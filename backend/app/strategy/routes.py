@@ -58,6 +58,14 @@ class AutomationStartRequest(BaseModel):
     expiry: Optional[str] = None
     ce_lots: int = Field(default=1, ge=1, le=100)
     pe_lots: int = Field(default=1, ge=1, le=100)
+    # Which legs to trade; both ON when omitted (the previous behaviour).
+    ce_enabled: bool = True
+    pe_enabled: bool = True
+
+
+class AutomationSidesRequest(BaseModel):
+    ce_enabled: bool
+    pe_enabled: bool
 
 
 @router.get("/patterns", response_model=list[LLHLEvent])
@@ -444,6 +452,7 @@ def automation_status(db: Session = Depends(get_db)) -> dict:
             "execution_mode": "LIVE" if is_live_mode else "PAPER",
             "live_order_execution": is_live_mode,
             "risk_event": latest_risk_event(user_id),
+            "enabled_sides": _enabled_sides_for(user_id, db),
         }
     except Exception as exc:
         logger.exception("Error reading automation_status: %s", exc)
@@ -465,6 +474,12 @@ def automation_status(db: Session = Depends(get_db)) -> dict:
             "execution_mode": "PAPER",
             "live_order_execution": False,
         }
+
+
+def _enabled_sides_for(user_id: Optional[str], db: Session) -> dict[str, bool]:
+    from app.strategy.algo_state import enabled_sides
+
+    return enabled_sides(user_id, db if hasattr(db, "info") else None)
 
 
 def _assert_algo_start_allowed(db: Session) -> None:
@@ -527,6 +542,9 @@ def start_automation(
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
     engine = get_user_strategy_engine(user_id, db if hasattr(db, "info") else None)
 
+    if body is not None and not (body.ce_enabled or body.pe_enabled):
+        raise HTTPException(status_code=400, detail="Select at least one of CE or PE to start the algo.")
+
     if hasattr(db, "info"):
         _assert_algo_start_allowed(db)
 
@@ -539,6 +557,18 @@ def start_automation(
                 status_code=409,
                 detail=detail_msg,
             )
+
+    # Save the CE / PE choice before the engines switch on, so a leg left OFF never sees a tick.
+    sides = {"CE": True, "PE": True}
+    if hasattr(db, "info"):
+        from app.strategy.algo_state import set_enabled_sides
+
+        sides = set_enabled_sides(
+            user_id,
+            body.ce_enabled if body else True,
+            body.pe_enabled if body else True,
+            db,
+        )
 
     bindings = bind_user_dual_contracts(
         user_id=user_id,
@@ -566,8 +596,9 @@ def start_automation(
         side_engine.setup.data_feed_valid = True
 
     if hasattr(db, "info"):
-        _persist_setups_in_background(db, user_id, [engine.setup, *[e.setup for e in dual.values()]])
         from app.strategy.algo_state import set_algo_running
+
+        _persist_setups_in_background(db, user_id, [engine.setup, *[e.setup for e in dual.values()]])
 
         set_algo_running(
             user_id,
@@ -582,10 +613,55 @@ def start_automation(
 
     ce_sym = bindings.get("CE", {}).get("symbol", "NIFTY CE")
     pe_sym = bindings.get("PE", {}).get("symbol", "NIFTY PE")
+    if sides["CE"] and sides["PE"]:
+        message = f"Dual Algo started! Monitoring {ce_sym} and {pe_sym} simultaneously on live feed."
+    else:
+        only = ce_sym if sides["CE"] else pe_sym
+        message = f"Algo started! Monitoring only {only} on live feed."
     return {
         "success": True,
-        "message": f"Dual Algo started! Monitoring {ce_sym} and {pe_sym} simultaneously on live feed.",
+        "message": message,
         "bindings": bindings,
+        "enabled_sides": sides,
+    }
+
+
+@router.put("/automation/sides")
+def set_automation_sides(body: AutomationSidesRequest, db: Session = Depends(get_db)) -> dict:
+    """Switch the CE / PE legs ON or OFF, before or while the algo runs.
+
+    A leg switched OFF starts no new setup and takes no new entry; a position it already holds
+    stays protected by its SL / target. A leg switched ON while the algo runs starts fresh,
+    looking for a new Candle 1 from the next completed candle.
+    """
+    from app.strategy.algo_state import enabled_sides, is_algo_running, set_enabled_sides
+
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    sess = db if hasattr(db, "info") else None
+    before = enabled_sides(user_id, sess)
+    try:
+        after = set_enabled_sides(user_id, body.ce_enabled, body.pe_enabled, sess)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    running = is_algo_running(user_id, sess) if user_id else False
+    if user_id:
+        dual = get_user_dual_strategy_engines(user_id, sess)
+        for side, eng in dual.items():
+            if before.get(side) == after.get(side):
+                continue
+            # Drop any half-formed setup of the switched leg (same as the algo being paused for it),
+            # so a leg turned back ON never acts on candles it did not watch. Open positions are untouched.
+            eng.set_data_feed_status(False)
+            eng.setup.data_feed_valid = running
+        if dual:
+            _persist_setups_in_background(db, user_id, [e.setup for e in dual.values()])
+
+    on = [s for s in ("CE", "PE") if after[s]]
+    return {
+        "success": True,
+        "enabled_sides": after,
+        "message": f"Algo will trade {' & '.join(on)} only." if len(on) == 1 else "Algo will trade both CE & PE.",
     }
 
 

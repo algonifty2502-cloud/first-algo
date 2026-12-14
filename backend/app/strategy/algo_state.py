@@ -15,7 +15,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, Callable, Optional, TypeVar
 
-from sqlalchemy import Boolean, DateTime, Integer, Numeric, String, UniqueConstraint, func, select
+from sqlalchemy import Boolean, DateTime, Integer, Numeric, String, UniqueConstraint, func, select, true
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app import db as app_db
@@ -52,6 +52,9 @@ class AlgoRunStateRecord(TenantScopedMixin, Base):
     expiry: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     ce_lots: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     pe_lots: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # Which legs the algo trades: CE only, PE only, or both (default).
+    ce_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
+    pe_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
     stopped_reason: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
@@ -155,6 +158,69 @@ def set_algo_running(
             except Exception:
                 pass
         raise
+
+
+# Per-user CE / PE on-off switches. The live-feed thread reads them on every option tick, so
+# they are kept in memory (single backend process) and written through to the database.
+_SIDES_CACHE: dict[str, dict[str, bool]] = {}
+_SIDES_LOCK = threading.Lock()
+_BOTH_ON = {"CE": True, "PE": True}
+
+
+def enabled_sides(user_id: Optional[str], db: Optional[Session] = None) -> dict[str, bool]:
+    """{"CE": bool, "PE": bool}: which legs the user's algo trades. Both ON unless the user changed it."""
+    if not user_id:
+        return dict(_BOTH_ON)
+    with _SIDES_LOCK:
+        cached = _SIDES_CACHE.get(user_id)
+    if cached is not None:
+        return dict(cached)
+
+    def _read(s: Session) -> dict[str, bool]:
+        rec = _get_record(s, user_id)
+        if rec is None:
+            return dict(_BOTH_ON)
+        return {"CE": bool(rec.ce_enabled), "PE": bool(rec.pe_enabled)}
+
+    try:
+        sides = _with_session(db, user_id, _read)
+    except Exception as exc:
+        logger.warning("Could not read CE/PE switches for %s: %s", user_id, exc)
+        return dict(_BOTH_ON)
+    with _SIDES_LOCK:
+        _SIDES_CACHE[user_id] = dict(sides)
+    return dict(sides)
+
+
+def set_enabled_sides(user_id: Optional[str], ce_enabled: bool, pe_enabled: bool, db: Optional[Session] = None) -> dict[str, bool]:
+    """Persist the CE / PE switches. At least one leg must stay ON."""
+    if not (ce_enabled or pe_enabled):
+        raise ValueError("Select at least one of CE or PE.")
+    sides = {"CE": bool(ce_enabled), "PE": bool(pe_enabled)}
+    if not user_id:
+        return sides
+
+    def _write(s: Session) -> None:
+        rec = _get_record(s, user_id)
+        if rec is None:
+            rec = AlgoRunStateRecord(user_id=user_id, running=False, ce_lots=1, pe_lots=1, stopped_reason="PAUSED")
+            s.add(rec)
+        rec.ce_enabled = sides["CE"]
+        rec.pe_enabled = sides["PE"]
+        s.commit()
+
+    try:
+        _with_session(db, user_id, _write)
+    except Exception:
+        if db is not None:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        raise
+    with _SIDES_LOCK:
+        _SIDES_CACHE[user_id] = dict(sides)
+    return sides
 
 
 def sync_engines_with_run_state(user_id: Optional[str], db: Optional[Session] = None) -> bool:

@@ -129,10 +129,17 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
         three_candle_engine.process_tick(tick_price, tick.exchange_timestamp, is_option_tick=True)
 
         # Dual CE & PE simultaneous strategy evaluation (in-memory sub-ms detection + instant execution)
+        from app.strategy.algo_state import enabled_sides
+
         for user_id, side_engines, bindings in dual_contexts:
+            side_on = enabled_sides(user_id)
             for side in ("CE", "PE"):
                 side_engine = side_engines.get(side)
                 if side_engine is None:
+                    continue
+                # Leg switched OFF by the user: no new setups or entries on it. A position it
+                # already holds keeps getting ticks so its SL / target still protect it.
+                if not side_on.get(side, True) and not side_engine.setup.has_active_position:
                     continue
                 if not side_engine.setup.data_feed_valid and not side_engine.setup.has_active_position:
                     continue
