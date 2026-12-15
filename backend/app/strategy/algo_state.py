@@ -15,7 +15,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, Callable, Optional, TypeVar
 
-from sqlalchemy import Boolean, DateTime, Integer, Numeric, String, UniqueConstraint, func, select, true
+from sqlalchemy import Boolean, DateTime, Integer, Numeric, String, UniqueConstraint, false, func, select, true
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app import db as app_db
@@ -55,6 +55,9 @@ class AlgoRunStateRecord(TenantScopedMixin, Base):
     # Which legs the algo trades: CE only, PE only, or both (default).
     ce_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
     pe_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
+    # Auto-strike: move the leg's strike to ATM +/- 100 when it turns ITM (OFF by default).
+    ce_auto_strike: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    pe_auto_strike: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     stopped_reason: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
@@ -220,6 +223,65 @@ def set_enabled_sides(user_id: Optional[str], ce_enabled: bool, pe_enabled: bool
         raise
     with _SIDES_LOCK:
         _SIDES_CACHE[user_id] = dict(sides)
+    return sides
+
+
+# Per-user auto-strike switches, read on every NIFTY index tick: kept in memory, written through.
+_AUTO_CACHE: dict[str, dict[str, bool]] = {}
+_AUTO_LOCK = threading.Lock()
+_BOTH_OFF = {"CE": False, "PE": False}
+
+
+def auto_strike_sides(user_id: Optional[str], db: Optional[Session] = None) -> dict[str, bool]:
+    """{"CE": bool, "PE": bool}: legs whose strike follows ATM automatically. Both OFF by default."""
+    if not user_id:
+        return dict(_BOTH_OFF)
+    with _AUTO_LOCK:
+        cached = _AUTO_CACHE.get(user_id)
+    if cached is not None:
+        return dict(cached)
+
+    def _read(s: Session) -> dict[str, bool]:
+        rec = _get_record(s, user_id)
+        if rec is None:
+            return dict(_BOTH_OFF)
+        return {"CE": bool(rec.ce_auto_strike), "PE": bool(rec.pe_auto_strike)}
+
+    try:
+        sides = _with_session(db, user_id, _read)
+    except Exception as exc:
+        logger.warning("Could not read auto-strike switches for %s: %s", user_id, exc)
+        return dict(_BOTH_OFF)
+    with _AUTO_LOCK:
+        _AUTO_CACHE[user_id] = dict(sides)
+    return dict(sides)
+
+
+def set_auto_strike(user_id: Optional[str], ce_auto: bool, pe_auto: bool, db: Optional[Session] = None) -> dict[str, bool]:
+    sides = {"CE": bool(ce_auto), "PE": bool(pe_auto)}
+    if not user_id:
+        return sides
+
+    def _write(s: Session) -> None:
+        rec = _get_record(s, user_id)
+        if rec is None:
+            rec = AlgoRunStateRecord(user_id=user_id, running=False, ce_lots=1, pe_lots=1, stopped_reason="PAUSED")
+            s.add(rec)
+        rec.ce_auto_strike = sides["CE"]
+        rec.pe_auto_strike = sides["PE"]
+        s.commit()
+
+    try:
+        _with_session(db, user_id, _write)
+    except Exception:
+        if db is not None:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        raise
+    with _AUTO_LOCK:
+        _AUTO_CACHE[user_id] = dict(sides)
     return sides
 
 

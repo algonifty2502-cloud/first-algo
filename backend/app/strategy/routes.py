@@ -63,6 +63,11 @@ class AutomationStartRequest(BaseModel):
     pe_enabled: bool = True
 
 
+class AutoStrikeRequest(BaseModel):
+    ce_auto_strike: bool
+    pe_auto_strike: bool
+
+
 class AutomationSidesRequest(BaseModel):
     ce_enabled: bool
     pe_enabled: bool
@@ -453,6 +458,7 @@ def automation_status(db: Session = Depends(get_db)) -> dict:
             "live_order_execution": is_live_mode,
             "risk_event": latest_risk_event(user_id),
             "enabled_sides": _enabled_sides_for(user_id, db),
+            "auto_strike": _auto_strike_for(user_id, db),
         }
     except Exception as exc:
         logger.exception("Error reading automation_status: %s", exc)
@@ -480,6 +486,27 @@ def _enabled_sides_for(user_id: Optional[str], db: Session) -> dict[str, bool]:
     from app.strategy.algo_state import enabled_sides
 
     return enabled_sides(user_id, db if hasattr(db, "info") else None)
+
+
+def _auto_strike_for(user_id: Optional[str], db: Session) -> dict[str, bool]:
+    from app.strategy.algo_state import auto_strike_sides
+
+    return auto_strike_sides(user_id, db if hasattr(db, "info") else None)
+
+
+@router.put("/automation/auto-strike")
+def set_automation_auto_strike(body: AutoStrikeRequest, db: Session = Depends(get_db)) -> dict:
+    """Switch Auto-Strike ON / OFF per leg. ON: when the leg's strike turns ITM it moves to ATM +/- 100."""
+    from app.strategy.algo_state import set_auto_strike
+
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    sides = set_auto_strike(user_id, body.ce_auto_strike, body.pe_auto_strike, db if hasattr(db, "info") else None)
+    on = [s for s in ("CE", "PE") if sides[s]]
+    return {
+        "success": True,
+        "auto_strike": sides,
+        "message": f"Auto-strike ON for {' & '.join(on)}." if on else "Auto-strike OFF.",
+    }
 
 
 def _assert_algo_start_allowed(db: Session) -> None:

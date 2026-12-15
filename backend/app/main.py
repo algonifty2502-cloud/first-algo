@@ -64,6 +64,9 @@ async def lifespan(_: FastAPI):
                 # CE / PE on-off switches (migration 0014); also covers a start without `alembic upgrade`.
                 conn.execute(text("ALTER TABLE algo_run_state ADD COLUMN IF NOT EXISTS ce_enabled BOOLEAN NOT NULL DEFAULT TRUE"))
                 conn.execute(text("ALTER TABLE algo_run_state ADD COLUMN IF NOT EXISTS pe_enabled BOOLEAN NOT NULL DEFAULT TRUE"))
+                # Auto-strike switches (migration 0015).
+                conn.execute(text("ALTER TABLE algo_run_state ADD COLUMN IF NOT EXISTS ce_auto_strike BOOLEAN NOT NULL DEFAULT FALSE"))
+                conn.execute(text("ALTER TABLE algo_run_state ADD COLUMN IF NOT EXISTS pe_auto_strike BOOLEAN NOT NULL DEFAULT FALSE"))
         logger.info("Database connectivity and schema verified")
         # Pre-warm additional pooled DB connections in background so initial requests avoid cold TLS handshakes
         if engine.dialect.name != "sqlite":

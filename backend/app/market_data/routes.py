@@ -112,6 +112,14 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
                     handle_strategy_signals(user_engine, tick, user_id=user_id, background=True)
                 except Exception as user_exc:
                     logger.error("Error executing NIFTY tick for user %s: %s", user_id, user_exc)
+
+            # Auto-strike: a running leg whose strike went ITM moves to ATM +/- 100 (in background).
+            try:
+                from app.strategy.auto_strike import on_index_tick
+
+                on_index_tick(tick_price)
+            except Exception as auto_exc:
+                logger.error("Auto-strike check failed: %s", auto_exc)
             return
 
         # Option tick: resolve contract symbol & aggregate its independent 5m candles

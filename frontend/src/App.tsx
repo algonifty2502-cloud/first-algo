@@ -117,6 +117,7 @@ type AutomationStatus = {
   live_order_execution: boolean
   risk_event?: SquareOffReport | null
   enabled_sides?: { CE: boolean; PE: boolean }
+  auto_strike?: { CE: boolean; PE: boolean }
 }
 type SquareOffReport = {
   reason: 'EMERGENCY_STOP' | 'INTRADAY_SQUARE_OFF' | string
@@ -579,6 +580,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
   // Which legs the algo trades (CE / PE checkboxes on the INDEX cards).
   const [legsOn, setLegsOn] = useState<{ CE: boolean; PE: boolean }>({ CE: true, PE: true })
   const legsChangedAtRef = useRef(0)
+  // Auto-strike per leg (switch on the STRIKE cards): ITM strike moves to ATM +/- 100.
+  const [autoStrike, setAutoStrike] = useState<{ CE: boolean; PE: boolean }>({ CE: false, PE: false })
+  const autoChangedAtRef = useRef(0)
   const [multiBrokers, setMultiBrokers] = useState<MultiBrokerSummary | null>(null)
   const [connectingBroker, setConnectingBroker] = useState<BrokerType | null>(null)
   // Phones / small tablets: the sidebar is a slide-in drawer opened from the topbar menu button.
@@ -1029,6 +1033,28 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     if (exp) setSelectedExpiry(exp)
   }, [algoActive, serverBindings, savedSelection])
 
+  // Auto-strike while the algo is paused: the server moves a running algo's strikes itself (and this
+  // page adopts them above); a paused algo's strike is this page's selection, so it is moved here.
+  const selectContractRef = useRef(handleSelectContractOption)
+  selectContractRef.current = handleSelectContractOption
+  const spotNow = feedStatus?.nifty_ltp ? Number(feedStatus.nifty_ltp) : null
+  const atmNow = spotNow ? Math.round(spotNow / 50) * 50 : null
+  useEffect(() => {
+    if (algoActive || atmNow == null) return
+    for (const side of ['CE', 'PE'] as const) {
+      if (!autoStrike[side]) continue
+      const cur = Number(side === 'CE' ? ceStrike : peStrike)
+      if (!cur) continue
+      const target = side === 'CE' ? (cur < atmNow ? atmNow + 100 : null) : (cur > atmNow ? atmNow - 100 : null)
+      if (target == null) continue
+      const next = String(target)
+      if (side === 'CE') setCeStrike(next)
+      else setPeStrike(next)
+      void selectContractRef.current(next, side === 'CE' ? ceLots : peLots, undefined, side)
+      setNotice(`Auto-strike: NIFTY ${side} ${cur} went ITM (ATM ${atmNow}); moved to ${target}.`)
+    }
+  }, [algoActive, atmNow, ceStrike, peStrike, autoStrike.CE, autoStrike.PE])
+
   // Sync simultaneous CE & PE live premiums when strikes/expiry change or feed runs
   useEffect(() => {
     if (page !== 'overview' || loading) return
@@ -1137,6 +1163,34 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     if (!sides || Date.now() - legsChangedAtRef.current < 4000) return
     setLegsOn((prev) => (prev.CE === sides.CE && prev.PE === sides.PE ? prev : { CE: sides.CE, PE: sides.PE }))
   }, [automationStatus?.enabled_sides?.CE, automationStatus?.enabled_sides?.PE])
+
+  useEffect(() => {
+    const auto = automationStatus?.auto_strike
+    if (!auto || Date.now() - autoChangedAtRef.current < 4000) return
+    setAutoStrike((prev) => (prev.CE === auto.CE && prev.PE === auto.PE ? prev : { CE: auto.CE, PE: auto.PE }))
+  }, [automationStatus?.auto_strike?.CE, automationStatus?.auto_strike?.PE])
+
+  function toggleAutoStrike(side: 'CE' | 'PE') {
+    const next = { ...autoStrike, [side]: !autoStrike[side] }
+    const prev = autoStrike
+    autoChangedAtRef.current = Date.now()
+    setAutoStrike(next)
+    setError('')
+    void request<{ auto_strike: { CE: boolean; PE: boolean }; message: string }>('/api/v1/strategy/automation/auto-strike', {
+      method: 'PUT',
+      body: JSON.stringify({ ce_auto_strike: next.CE, pe_auto_strike: next.PE }),
+    })
+      .then((res) => {
+        autoChangedAtRef.current = Date.now()
+        setAutoStrike(res.auto_strike)
+        setNotice(res.message)
+      })
+      .catch((reason) => {
+        autoChangedAtRef.current = 0
+        setAutoStrike(prev)
+        setError(reason instanceof Error ? reason.message : 'Could not change auto-strike')
+      })
+  }
 
   function toggleLeg(side: 'CE' | 'PE') {
     const next = { ...legsOn, [side]: !legsOn[side] }
@@ -1635,8 +1689,14 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                   <article className="contract-control-card">
                     <div className="control-header">
                       <span className="eyebrow">STRIKE</span>
-                      <span className="tag lime" style={{ fontSize: '8px', padding: '2px 5px' }}>
-                        {isStrikeActive ? 'ACTIVE' : 'ATM'}
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                        <label className={`leg-toggle ${autoStrike[side] ? 'on' : 'off'}`} title={autoStrike[side] ? `Auto-strike ON: when this ${side} strike goes ITM it moves to ATM ${side === 'CE' ? '+' : '-'} 100. Click to switch OFF.` : `Auto-strike OFF. Click to move this ${side} strike automatically when it goes ITM.`}>
+                          <input type="checkbox" checked={autoStrike[side]} onChange={() => toggleAutoStrike(side)} aria-label={`Auto-change NIFTY ${side} strike`} />
+                          <span>AUTO</span>
+                        </label>
+                        <span className="tag lime" style={{ fontSize: '8px', padding: '2px 5px' }}>
+                          {isStrikeActive ? 'ACTIVE' : 'ATM'}
+                        </span>
                       </span>
                     </div>
                     <div>
