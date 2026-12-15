@@ -439,8 +439,8 @@ export default function App() {
     return () => { active = false; window.removeEventListener('nifty-auth-expired', expired) }
   }, [retryAuthCheck])
 
-  if (auth.status === 'LOADING') return <div className="auth-screen"><div className="auth-card"><span className="brand-mark">N</span><p>Checking your secure session…</p></div></div>
-  if (auth.status === 'UNAVAILABLE') return <div className="auth-screen"><section className="auth-card"><div className="auth-brand"><span className="brand-mark">N</span><span>NIFTY <small>SYSTEM DESK</small></span></div><h1>Can’t verify your session</h1><p className="auth-copy">The server did not confirm your session. Your sign-in state has been kept; check the connection and try again.</p><button className="primary-button auth-submit" onClick={() => setRetryAuthCheck((value) => value + 1)}>Retry connection</button><button className="auth-back" onClick={() => setAuth({ status: 'UNAUTHENTICATED' })}>Go to sign in</button></section></div>
+  if (auth.status === 'LOADING') return <div className="auth-screen"><div className="auth-card"><img className="brand-mark brand-logo" src="/logo-192.png" alt="NIFTY System Desk logo" width={34} height={34} /><p>Checking your secure session…</p></div></div>
+  if (auth.status === 'UNAVAILABLE') return <div className="auth-screen"><section className="auth-card"><div className="auth-brand"><img className="brand-mark brand-logo" src="/logo-192.png" alt="NIFTY System Desk logo" width={34} height={34} /><span>NIFTY <small>SYSTEM DESK</small></span></div><h1>Can’t verify your session</h1><p className="auth-copy">The server did not confirm your session. Your sign-in state has been kept; check the connection and try again.</p><button className="primary-button auth-submit" onClick={() => setRetryAuthCheck((value) => value + 1)}>Retry connection</button><button className="auth-back" onClick={() => setAuth({ status: 'UNAUTHENTICATED' })}>Go to sign in</button></section></div>
   if (auth.status === 'UNAUTHENTICATED') return <AuthScreen screen={screen} setScreen={setScreen} token={token} setToken={setToken} externalNotice={authNotice} onSignedIn={(user) => { setAuthNotice(''); setAuth({ status: 'AUTHENTICATED', user }) }} />
   return <DashboardApp user={auth.user!} onSignOut={(reason?: string) => { setAuthNotice(reason || ''); setAuth({ status: 'UNAUTHENTICATED' }) }} />
 }
@@ -491,7 +491,7 @@ function AuthScreen({ screen, setScreen, token, setToken, externalNotice, onSign
     finally { setBusy(false) }
   }
   return <main className="auth-screen"><section className="auth-card">
-    <div className="auth-brand"><span className="brand-mark">N</span><span>NIFTY <small>SYSTEM DESK</small></span></div>
+    <div className="auth-brand"><img className="brand-mark brand-logo" src="/logo-192.png" alt="NIFTY System Desk logo" width={34} height={34} /><span>NIFTY <small>SYSTEM DESK</small></span></div>
     <p className="eyebrow">PAPER TRADING · INDIA</p><h1>{title}</h1>
     <p className="auth-copy">Secure access to your personal trading workspace.</p>
     <form onSubmit={(event) => void submit(event)}>
@@ -1550,7 +1550,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
 
   return <div className="app-shell">
     <aside className={`sidebar ${navOpen ? 'nav-open' : ''}`}>
-      <div className="brand"><span className="brand-mark">N</span><span>NIFTY<span className="brand-sub">SYSTEM DESK</span></span><button type="button" className="nav-close" aria-label="Close menu" onClick={() => setNavOpen(false)}>×</button></div>
+      <div className="brand"><img className="brand-mark brand-logo" src="/logo-192.png" alt="NIFTY System Desk logo" width={34} height={34} /><span>NIFTY<span className="brand-sub">SYSTEM DESK</span></span><button type="button" className="nav-close" aria-label="Close menu" onClick={() => setNavOpen(false)}>×</button></div>
       <div className="session-label">MULTI-BROKER TRADING · INDIA</div>
       <nav aria-label="Dashboard pages">{nav.map(([key, label, icon]) => <button key={key} title={label} aria-label={label} aria-current={page === key ? 'page' : undefined} className={`nav-item ${page === key ? 'active' : ''}`} onClick={() => { setPage(key); setError(''); setNotice(''); setNavOpen(false) }}><span className="nav-icon" aria-hidden="true">{icon}</span>{label}</button>)}</nav>
       <div className="side-bottom">
