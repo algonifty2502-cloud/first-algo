@@ -8,10 +8,12 @@ type GlassFormModalProps = {
   busy?: boolean
   onClose: () => void
   children: ReactNode
+  /** Extra class on the card, e.g. to make it wider. */
+  className?: string
 }
 
 /** Centered pop-up for short forms (e.g. broker sign-in), drawn over the page instead of inside a card. */
-export function GlassFormModal({ open, eyebrow, title, busy = false, onClose, children }: GlassFormModalProps) {
+export function GlassFormModal({ open, eyebrow, title, busy = false, onClose, children, className = '' }: GlassFormModalProps) {
   useEffect(() => {
     if (!open) return
     const onKeyDown = (event: KeyboardEvent) => {
@@ -31,7 +33,7 @@ export function GlassFormModal({ open, eyebrow, title, busy = false, onClose, ch
         if (e.target === e.currentTarget && !busy) onClose()
       }}
     >
-      <div className="glass-modal-card tone-info glass-form-modal" role="dialog" aria-modal="true" aria-labelledby="glass-form-modal-title">
+      <div className={`glass-modal-card tone-info glass-form-modal ${className}`.trim()} role="dialog" aria-modal="true" aria-labelledby="glass-form-modal-title">
         <div className="glass-modal-head">
           <div className="glass-modal-title-group">
             <span className="glass-modal-icon tone-info" aria-hidden="true">i</span>

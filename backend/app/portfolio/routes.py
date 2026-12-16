@@ -5,6 +5,7 @@ from app.db import get_db
 from app.portfolio.schemas import PortfolioAccount, PortfolioAccountUpdate, PortfolioSummary, ResetCapitalRequest, ResetDailyPnlRequest
 from app.portfolio.service import (
     get_portfolio_account,
+    pnl_history,
     portfolio_summary,
     reset_daily_pnl,
     reset_virtual_capital,
@@ -30,6 +31,12 @@ def update_account(
 @router.get("/summary", response_model=PortfolioSummary)
 def summary(db: Session = Depends(get_db)) -> PortfolioSummary:
     return portfolio_summary(db)
+
+
+@router.get("/pnl-history")
+def paper_pnl_history(db: Session = Depends(get_db)) -> dict:
+    """All stored paper P&L: closed trades grouped by trading day, newest first."""
+    return pnl_history(db)
 
 
 @router.post("/reset-virtual-capital", response_model=PortfolioSummary)

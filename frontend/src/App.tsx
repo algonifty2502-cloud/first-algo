@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useRef, useState } from 'react'
+import { FormEvent, Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { GlassConfirmModal, GlassConfirmOptions } from './components/GlassConfirmModal'
 import { GlassFormModal } from './components/GlassFormModal'
 import { GlassSelect } from './components/GlassSelect'
@@ -97,6 +97,10 @@ type ThreeCandleSetupSummary = {
     target_formula?: string | null
   }
 }
+
+type PnlTradeRow = { id: number; instrument: string; quantity: number; entry_price: string; exit_price: string | null; gross: string; costs: string; net: string; exit_reason: string | null; opened_at: string | null; closed_at: string }
+type PnlDay = { date: string; trades: number; wins: number; losses: number; gross: string; costs: string; net: string; items: PnlTradeRow[] }
+type PnlHistory = { days: PnlDay[]; totals: Omit<PnlDay, 'date' | 'items'>; today_reset: { date: string; baseline: string } | null }
 
 type AutomationStatus = {
   automation: string
@@ -583,6 +587,12 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
   // Auto-strike per leg (switch on the STRIKE cards): ITM strike moves to ATM +/- 100.
   const [autoStrike, setAutoStrike] = useState<{ CE: boolean; PE: boolean }>({ CE: false, PE: false })
   const autoChangedAtRef = useRef(0)
+  // Stored P&L history (opened from the arrow on the DAILY P&L card).
+  const [pnlHistoryOpen, setPnlHistoryOpen] = useState(false)
+  const [pnlHistory, setPnlHistory] = useState<PnlHistory | null>(null)
+  const [pnlHistoryLoading, setPnlHistoryLoading] = useState(false)
+  const [pnlHistoryError, setPnlHistoryError] = useState('')
+  const [pnlOpenDay, setPnlOpenDay] = useState<string | null>(null)
   const [multiBrokers, setMultiBrokers] = useState<MultiBrokerSummary | null>(null)
   const [connectingBroker, setConnectingBroker] = useState<BrokerType | null>(null)
   // Phones / small tablets: the sidebar is a slide-in drawer opened from the topbar menu button.
@@ -1170,6 +1180,21 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     setAutoStrike((prev) => (prev.CE === auto.CE && prev.PE === auto.PE ? prev : { CE: auto.CE, PE: auto.PE }))
   }, [automationStatus?.auto_strike?.CE, automationStatus?.auto_strike?.PE])
 
+  async function openPnlHistory() {
+    setPnlHistoryOpen(true)
+    setPnlHistoryLoading(true)
+    setPnlHistoryError('')
+    try {
+      const res = await request<PnlHistory>('/api/v1/portfolio/pnl-history')
+      setPnlHistory(res)
+      setPnlOpenDay((cur) => cur ?? res.days[0]?.date ?? null)
+    } catch (reason) {
+      setPnlHistoryError(reason instanceof Error ? reason.message : 'Could not load P&L history')
+    } finally {
+      setPnlHistoryLoading(false)
+    }
+  }
+
   function toggleAutoStrike(side: 'CE' | 'PE') {
     const next = { ...autoStrike, [side]: !autoStrike[side] }
     const prev = autoStrike
@@ -1571,8 +1596,72 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
       <section className="content">
         <div className="page-heading"><div><p className="eyebrow">NIFTY OPTIONS · INTRADAY</p><h1>{pageTitle(page)}</h1><p className="subheading">{page === 'overview' ? (liveTradingEnabled ? 'Your live demat trading workspace at a glance.' : 'Your paper trading workspace at a glance.') : `Review ${pageTitle(page).toLowerCase()} from the connected system.`}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#34d399' : '#fbbf24' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}><button type="button" className="pause-algo-round" aria-label="Pause Algo" disabled={saving} onClick={() => { setAutomationStatus((prev) => (prev ? { ...prev, automation: 'stopped' } : prev)); void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.', () => syncExecutionState(false)) }} title="Pause Algo · Pause automated strategy execution"><span className="pause-algo-face"><svg className="pause-algo-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 5v14" /><path d="M15.5 5v14" /></svg><span>PAUSE</span></span></button><button type="button" className={`emergency-stop-round ${risk?.emergency_stop ? 'is-active' : ''}`} disabled={saving} onClick={() => void toggleEmergencyStop()} title={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'} aria-label={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'}><span>{risk?.emergency_stop ? 'RESET' : 'STOP'}</span></button></div>) : (<div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}><button className="start-algo-round" aria-label="Start Algo" disabled={!automationStatus?.start_enabled || saving} onClick={() => { setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)); void runAction(async () => { await request('/api/v1/strategy/automation/start', { method: 'POST', body: JSON.stringify({ ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined, ce_lots: ceLots, pe_lots: peLots, ce_enabled: legsOn.CE, pe_enabled: legsOn.PE }) }); setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)) }, legsOn.CE && legsOn.PE ? 'Dual Algo started! Monitoring NIFTY CE & PE live ticks.' : `Algo started! Monitoring only NIFTY ${legsOn.CE ? 'CE' : 'PE'} live ticks.`, () => syncExecutionState(false)) }} title={automationStatus?.reason ?? 'Checking automation readiness'}><span className="start-algo-face"><svg className="start-algo-power" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.05 6.4a7.5 7.5 0 1 0 9.9 0" /><path d="M12 2.8v8.4" /></svg><span>START</span></span></button><button type="button" className="test-buy-round" aria-label="Test Breakout BUY" disabled={saving} onClick={() => void runAction(async () => { await request('/api/v1/strategy/three-candle/simulate-entry', { method: 'POST', body: JSON.stringify({ side: 'CE', ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined }) }); setOverviewTab('position'); }, '3-Candle strategy breakout confirmed on selected strike! Virtual BUY order filled.', () => syncExecutionState(false))} title="Test Breakout BUY · Execute strategy buy entry on selected strike price"><span className="test-buy-face"><svg className="test-buy-bolt" viewBox="0 0 24 24" aria-hidden="true"><path d="M13.2 2 4.8 13.4h6l-1.4 8.6 9.8-12.6h-6.2L13.2 2Z" /></svg><span>TEST BUY</span></span></button><button type="button" className={`emergency-stop-round ${risk?.emergency_stop ? 'is-active' : ''}`} disabled={saving} onClick={() => void toggleEmergencyStop()} title={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'} aria-label={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'}><span>{risk?.emergency_stop ? 'RESET' : 'STOP'}</span></button></div>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
         {page === 'overview' && <>
+          <GlassFormModal
+            open={pnlHistoryOpen}
+            eyebrow="PAPER P&L HISTORY"
+            title="All stored P&L"
+            onClose={() => setPnlHistoryOpen(false)}
+            className="pnl-history-modal"
+          >
+            {pnlHistoryLoading && !pnlHistory ? (
+              <p className="pnl-history-note">Loading P&amp;L history…</p>
+            ) : pnlHistoryError ? (
+              <p className="pnl-history-note is-error">{pnlHistoryError}</p>
+            ) : !pnlHistory || pnlHistory.days.length === 0 ? (
+              <p className="pnl-history-note">No closed trades yet. P&amp;L is stored here after a position is closed.</p>
+            ) : (
+              <div className="pnl-history">
+                <div className="pnl-history-summary">
+                  <div><span>Total net P&amp;L</span><strong className={Number(pnlHistory.totals.net) >= 0 ? 'positive' : 'negative'}>{money(pnlHistory.totals.net)}</strong></div>
+                  <div><span>Gross</span><strong>{money(pnlHistory.totals.gross)}</strong></div>
+                  <div><span>Costs</span><strong>{money(pnlHistory.totals.costs)}</strong></div>
+                  <div><span>Trades</span><strong>{pnlHistory.totals.trades}</strong></div>
+                  <div><span>Wins · Losses</span><strong>{pnlHistory.totals.wins} · {pnlHistory.totals.losses}</strong></div>
+                  <div><span>Days</span><strong>{pnlHistory.days.length}</strong></div>
+                </div>
+                {liveTradingEnabled && <p className="pnl-history-note">Live mode is on: this history lists PAPER trades stored by this system. Demat P&amp;L is in your Angel One account.</p>}
+                {pnlHistory.today_reset && <p className="pnl-history-note">Today’s Overview Daily P&amp;L was reset (baseline {money(pnlHistory.today_reset.baseline)}); the stored trade figures below are unchanged.</p>}
+                <div className="pnl-history-table-wrap">
+                  <table className="pnl-history-table">
+                    <thead>
+                      <tr><th>Date</th><th>Trades</th><th>W · L</th><th>Gross</th><th>Costs</th><th>Net P&amp;L</th></tr>
+                    </thead>
+                    <tbody>
+                      {pnlHistory.days.map((d) => {
+                        const isOpen = pnlOpenDay === d.date
+                        return (
+                          <Fragment key={d.date}>
+                            <tr className={`pnl-day-row ${isOpen ? 'is-open' : ''}`} onClick={() => setPnlOpenDay(isOpen ? null : d.date)}>
+                              <td><span className="pnl-caret">{isOpen ? '▾' : '▸'}</span>{new Date(`${d.date}T00:00:00`).toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</td>
+                              <td>{d.trades}</td>
+                              <td>{d.wins} · {d.losses}</td>
+                              <td>{money(d.gross)}</td>
+                              <td>{money(d.costs)}</td>
+                              <td className={Number(d.net) >= 0 ? 'positive' : 'negative'}>{money(d.net)}</td>
+                            </tr>
+                            {isOpen && d.items.map((t) => (
+                              <tr className="pnl-trade-row" key={t.id}>
+                                <td colSpan={2}>
+                                  <span className="mono">{t.instrument}</span>
+                                  <small>{t.opened_at ? new Date(t.opened_at).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : '—'} → {new Date(t.closed_at).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}{t.exit_reason ? ` · ${t.exit_reason.replace(/_/g, ' ')}` : ''}</small>
+                                </td>
+                                <td>{t.quantity} qty</td>
+                                <td>{money(t.entry_price)} → {money(t.exit_price)}</td>
+                                <td>{money(t.costs)}</td>
+                                <td className={Number(t.net) >= 0 ? 'positive' : 'negative'}>{money(t.net)}</td>
+                              </tr>
+                            ))}
+                          </Fragment>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </GlassFormModal>
           <section className="metric-grid">
-            <Metric label="DAILY P&L" value={money(portfolio?.daily_pnl ?? null)} detail={liveTradingEnabled ? (portfolio ? 'Demat · realised + MTM (broker)' : 'Demat data unavailable') : portfolio?.cost_estimate_configured ? 'Net of estimated costs' : 'Cost rates not configured'} positive={Number(portfolio?.daily_pnl ?? 0) >= 0} />
+            <Metric label="DAILY P&L" onOpen={() => void openPnlHistory()} openLabel="Show all stored P&L" value={money(portfolio?.daily_pnl ?? null)} detail={liveTradingEnabled ? (portfolio ? 'Demat · realised + MTM (broker)' : 'Demat data unavailable') : portfolio?.cost_estimate_configured ? 'Net of estimated costs' : 'Cost rates not configured'} positive={Number(portfolio?.daily_pnl ?? 0) >= 0} />
             <Metric label="AVAILABLE CAPITAL" value={money(portfolio?.available_capital ?? null)} detail={liveTradingEnabled ? (portfolio?.funds_status === 'UNAVAILABLE' || !portfolio ? 'Demat funds unavailable' : `${portfolio.funds_status === 'STALE' ? 'Last known · ' : 'Demat · '}${money(portfolio.used_capital)} used`) : portfolio?.total_capital ? `₹${Number(portfolio.used_capital ?? 0).toLocaleString('en-IN')} currently used` : 'Default ₹1,00,000'} />
             {(() => {
               const activeExpObj = expiries.find((e) => e.date === selectedExpiry) || expiries[0]
@@ -2966,7 +3055,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
   </div>
 }
 
-function Metric({ label, value, detail, positive }: { label: string; value: string; detail: string; positive?: boolean }) { return <article className="metric-card"><div className="metric-top"><span>{label}</span><i className="metric-icon">↗</i></div><strong className={positive == null ? '' : positive ? 'positive' : 'negative'}>{value}</strong><small>{detail}</small></article> }
+function Metric({ label, value, detail, positive, onOpen, openLabel }: { label: string; value: string; detail: string; positive?: boolean; onOpen?: () => void; openLabel?: string }) { return <article className="metric-card"><div className="metric-top"><span>{label}</span>{onOpen ? <button type="button" className="metric-icon metric-icon-button" onClick={onOpen} aria-label={openLabel ?? `Open ${label}`} title={openLabel ?? `Open ${label}`}>↗</button> : <i className="metric-icon">↗</i>}</div><strong className={positive == null ? '' : positive ? 'positive' : 'negative'}>{value}</strong><small>{detail}</small></article> }
 function Guard({ label, value }: { label: string; value: string }) { return <div className="guard-row"><span>{label}</span><strong>{value}</strong></div> }
 function Field({ label, value, onChange, placeholder, type = 'number', required = false }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; type?: string; required?: boolean }) { return <label className="field"><span>{label}</span><input type={type} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} required={required} min={type === 'number' ? '0' : undefined} step={type === 'number' ? 'any' : undefined} /></label> }
 function Status({ value, title }: { value: string; title?: string }) { return <span className={`status-badge ${value.toLowerCase()}`} title={title}>{value.replace('_', ' ')}</span> }

@@ -398,3 +398,67 @@ def portfolio_summary(db: Session) -> PortfolioSummary:
         latest_mark_price=mark_price,
         latest_mark_at=mark_at,
     )
+
+
+def pnl_history(db: Session) -> dict:
+    """Every closed paper trade's stored P&L, grouped by IST trading day (newest first), with totals.
+
+    Figures are the stored per-trade values (gross, costs, net). A "Reset Daily P&L" only re-bases
+    today's Overview figure; it does not change stored trades, so it is reported separately.
+    """
+    rows = list(db.scalars(
+        select(PaperTradeRecord)
+        .where(PaperTradeRecord.status == "CLOSED", PaperTradeRecord.closed_at.is_not(None))
+        .order_by(PaperTradeRecord.closed_at.desc(), PaperTradeRecord.id.desc())
+    ))
+    days: dict[str, dict] = {}
+    totals = {"trades": 0, "wins": 0, "losses": 0, "gross": Decimal("0"), "costs": Decimal("0"), "net": Decimal("0")}
+    for tr in rows:
+        closed = tr.closed_at if tr.closed_at.tzinfo else tr.closed_at.replace(tzinfo=timezone.utc)
+        opened = tr.opened_at if (tr.opened_at is None or tr.opened_at.tzinfo) else tr.opened_at.replace(tzinfo=timezone.utc)
+        day_key = closed.astimezone(MARKET_TZ).date().isoformat()
+        gross = Decimal(tr.gross_realized_pnl or 0)
+        costs = Decimal(tr.transaction_costs or 0)
+        net = Decimal(tr.net_realized_pnl or 0)
+        day = days.setdefault(day_key, {
+            "date": day_key, "trades": 0, "wins": 0, "losses": 0,
+            "gross": Decimal("0"), "costs": Decimal("0"), "net": Decimal("0"), "items": [],
+        })
+        for bucket in (day, totals):
+            bucket["trades"] += 1
+            bucket["gross"] += gross
+            bucket["costs"] += costs
+            bucket["net"] += net
+            if net > 0:
+                bucket["wins"] += 1
+            elif net < 0:
+                bucket["losses"] += 1
+        day["items"].append({
+            "id": tr.id,
+            "instrument": tr.instrument_identifier,
+            "quantity": tr.exit_quantity or tr.entry_quantity,
+            "entry_price": str(tr.average_entry_price),
+            "exit_price": str(tr.average_exit_price) if tr.average_exit_price is not None else None,
+            "gross": str(gross.quantize(CENT, rounding=ROUND_HALF_UP)),
+            "costs": str(costs.quantize(CENT, rounding=ROUND_HALF_UP)),
+            "net": str(net.quantize(CENT, rounding=ROUND_HALF_UP)),
+            "exit_reason": tr.exit_reason,
+            "opened_at": opened.isoformat() if opened else None,
+            "closed_at": closed.isoformat(),
+        })
+
+    def _money(bucket: dict) -> dict:
+        out = dict(bucket)
+        for key in ("gross", "costs", "net"):
+            out[key] = str(bucket[key].quantize(CENT, rounding=ROUND_HALF_UP))
+        return out
+
+    reset = _daily_pnl_reset(db)
+    return {
+        "days": [_money(d) for d in days.values()],
+        "totals": _money(totals),
+        "today_reset": (
+            {"date": reset.session_date.isoformat(), "baseline": str(Decimal(reset.baseline).quantize(CENT, rounding=ROUND_HALF_UP))}
+            if reset is not None else None
+        ),
+    }

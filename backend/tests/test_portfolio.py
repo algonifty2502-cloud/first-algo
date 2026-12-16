@@ -230,3 +230,58 @@ def test_win_rate_resets_on_first_day_of_month_ist(monkeypatch) -> None:
             assert jan_summary.win_rate_pct is None
     finally:
         engine.dispose()
+
+
+def test_pnl_history_groups_stored_trades_by_ist_day() -> None:
+    from app.execution.models import PaperOrderRecord, PaperPositionRecord, PaperTradeRecord
+    from app.portfolio.service import pnl_history
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    try:
+        with Session(engine) as session:
+            assert pnl_history(session)["days"] == []
+
+            def _trade(n: int, closed_utc: datetime, net: str, gross: str, costs: str, status: str = "CLOSED") -> None:
+                order = PaperOrderRecord(
+                    order_id=f"hist-ord-{n}", client_order_id=f"hist-cid-{n}",
+                    instrument_identifier="NIFTY15DEC2625800CE", side="BUY",
+                    requested_quantity=65, filled_quantity=65, average_fill_price=Decimal("100"),
+                    reference_price=Decimal("100"), status="FILLED",
+                )
+                session.add(order)
+                session.flush()
+                pos = PaperPositionRecord(
+                    instrument_identifier="NIFTY15DEC2625800CE", opening_order_id=order.order_id, quantity=65,
+                    average_entry_price=Decimal("100"), stop_loss_price=Decimal("90"),
+                    target_price=Decimal("120"), status="CLOSED",
+                )
+                session.add(pos)
+                session.flush()
+                session.add(PaperTradeRecord(
+                    position_id=pos.id, instrument_identifier="NIFTY15DEC2625800CE", entry_quantity=65,
+                    exit_quantity=65, average_entry_price=Decimal("100"), average_exit_price=Decimal("110"),
+                    gross_realized_pnl=Decimal(gross), transaction_costs=Decimal(costs),
+                    net_realized_pnl=Decimal(net), exit_reason="TARGET", status=status,
+                    opened_at=closed_utc, closed_at=None if status == "OPEN" else closed_utc,
+                ))
+
+            # 15 Dec 2026: 10:00 IST and 15:00 IST. 14 Dec 2026 IST: 23:00 UTC on 13 Dec = 04:30 IST on 14 Dec.
+            _trade(1, datetime(2026, 12, 15, 4, 30, tzinfo=timezone.utc), "600.50", "650.00", "49.50")
+            _trade(2, datetime(2026, 12, 15, 9, 30, tzinfo=timezone.utc), "-200.25", "-150.00", "50.25")
+            _trade(3, datetime(2026, 12, 13, 23, 0, tzinfo=timezone.utc), "100.00", "130.00", "30.00")
+            _trade(4, datetime(2026, 12, 15, 9, 40, tzinfo=timezone.utc), "0", "0", "0", status="OPEN")
+            session.commit()
+
+            hist = pnl_history(session)
+    finally:
+        engine.dispose()
+
+    assert [d["date"] for d in hist["days"]] == ["2026-12-15", "2026-12-14"]  # newest first, IST days
+    d15, d14 = hist["days"]
+    assert (d15["trades"], d15["wins"], d15["losses"]) == (2, 1, 1)
+    assert (d15["gross"], d15["costs"], d15["net"]) == ("500.00", "99.75", "400.25")
+    assert [t["net"] for t in d15["items"]] == ["-200.25", "600.50"]  # latest trade first
+    assert d14["net"] == "100.00" and d14["trades"] == 1
+    assert hist["totals"] == {"trades": 3, "wins": 2, "losses": 1, "gross": "630.00", "costs": "129.75", "net": "500.25"}
+    assert hist["today_reset"] is None
