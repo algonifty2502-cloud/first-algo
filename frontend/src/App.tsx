@@ -2053,7 +2053,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
 
               {overviewTab === 'margin' && (
                 <div className="margin-desk-view" style={{ marginTop: '6px' }}>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px' }}>
+                  <div className="margin-desk-grid">
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">AVAILABLE MARGIN</span>
                       <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#f3f6fa', fontFamily: "'DM Mono', monospace" }}>
