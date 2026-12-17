@@ -37,7 +37,8 @@ logger = logging.getLogger(__name__)
 
 
 def compute_totp(secret: str) -> str:
-    """Compute 6-digit TOTP from secret key or return raw TOTP code if already 6 digits."""
+    """Compute the 6-digit TOTP from the secret key, or pass through a 6-digit code.
+    An undecodable secret gives "" (login then fails cleanly): the secret itself is never sent."""
     cleaned = secret.strip().upper().replace(" ", "")
     if cleaned.isdigit() and len(cleaned) == 6:
         return cleaned
@@ -51,8 +52,8 @@ def compute_totp(secret: str) -> str:
         code = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % 1000000
         return f"{code:06d}"
     except Exception as exc:
-        logger.debug("Could not compute TOTP from secret, returning original: %s", exc)
-        return secret
+        logger.warning("Could not compute TOTP from the secret key (%s); it is not a valid base32 key", type(exc).__name__)
+        return ""
 
 
 class AngelOneAdapter(BrokerAdapter):
@@ -104,7 +105,12 @@ class AngelOneAdapter(BrokerAdapter):
         return broker_proxy.describe(self._proxy)
 
     def _static_ip(self) -> str:
-        return broker_proxy.public_ip_header(self._proxy) or get_settings().angel_one_static_ip or "106.215.155.225"
+        # The IP Angel One sees: the user's proxy, else the configured IP, else this server's real one.
+        return (
+            broker_proxy.public_ip_header(self._proxy)
+            or (get_settings().angel_one_static_ip or "").strip()
+            or broker_proxy.detected_public_ip()
+        )
 
     def _open(self, req: urllib.request.Request, timeout: float):
         """Open a SmartAPI request through the user's proxy when one is set, else directly."""
@@ -145,6 +151,13 @@ class AngelOneAdapter(BrokerAdapter):
         # Attempt official live SmartAPI login if credentials provided
         if password and totp_raw:
             totp_code = compute_totp(totp_raw)
+            if not totp_code:
+                return BrokerAuthResult(
+                    broker=BrokerType.ANGEL_ONE,
+                    success=False,
+                    message="TOTP is not valid: enter the 6-digit code or the TOTP secret key from Angel One.",
+                    error="INVALID_TOTP",
+                )
             static_ip = self._static_ip()
             try:
                 payload = json.dumps({"clientcode": client_code, "password": password, "totp": totp_code}).encode()

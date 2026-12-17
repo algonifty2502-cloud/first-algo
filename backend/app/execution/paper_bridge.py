@@ -75,9 +75,12 @@ def _refresh_risk_cache(user_id: str) -> None:
     try:
         with SessionLocal() as session:
             session.info["user_id"] = user_id
+            from app.risk.guard import daily_pnl, user_is_live
+
             risk_settings = read_risk_settings(session)
-            summary = portfolio_summary(session)
-            _RISK_SETTINGS_CACHE[user_id] = (time.monotonic(), risk_settings, summary.daily_pnl)
+            pnl = daily_pnl(session, user_id, user_is_live(user_id, session))  # real day P&L (reset ignored)
+            # Unknown demat P&L is cached as 0 here; the full guardrail check re-reads it.
+            _RISK_SETTINGS_CACHE[user_id] = (time.monotonic(), risk_settings, pnl if pnl is not None else Decimal("0"))
     except Exception as exc:
         logger.warning("Risk cache refresh failed for %s: %s", user_id, exc)
     finally:
@@ -131,6 +134,22 @@ def _strategy_level_price(setup: Any, exit_reason: Optional[str] = None) -> Opti
         return None
     level = Decimal(str(level))
     return level if level > 0 else None
+
+
+# A stop loss is filled at exactly the SL level, unless the price JUMPS through it: when the tick
+# that breaks the SL is more than this far below it (1% of the SL, at least ₹0.50), the market
+# gapped and a real stop would fill near that tick, so the paper SELL fills at the tick price.
+SL_GAP_PCT = Decimal("0.01")
+SL_GAP_MIN = Decimal("0.50")
+
+
+def _paper_sl_fill(sl_level: Decimal, tick: Optional[LiveTick]) -> Decimal:
+    px = getattr(tick, "last_traded_price", None) if tick is not None else None
+    if px is None or Decimal(str(px)) <= 0:
+        return sl_level
+    px = Decimal(str(px))
+    gap = max(SL_GAP_MIN, (sl_level * SL_GAP_PCT))
+    return px if px < sl_level - gap else sl_level
 
 
 def resolve_live_option_price(
@@ -300,9 +319,11 @@ def handle_strategy_signals(
             cached_at, cached_risk, cached_daily_pnl = cached
             now_mono = time.monotonic()
             fresh = (now_mono - cached_at) < _RISK_CACHE_TTL_SECONDS
+            from app.risk.guard import square_off_time_for, user_is_live
+
             needs_guardrail_exit = (
                 cached_risk.emergency_stop
-                or square_off_due(datetime.now(timezone.utc), cached_risk.square_off_time)
+                or square_off_due(datetime.now(timezone.utc), square_off_time_for(cached_risk, user_is_live(target_uid)))
                 or daily_loss_limit_hit(cached_daily_pnl, cached_risk)
             )
             if not needs_guardrail_exit:
@@ -317,9 +338,6 @@ def handle_strategy_signals(
             return
 
     exec_lock = _get_exec_lock(user_id or getattr(setup, "user_id", None), side)
-    acquired = exec_lock.acquire(blocking=False)
-    if not acquired:
-        return
 
     def _execute(session):
         target_uid = user_id or getattr(setup, "user_id", None)
@@ -362,6 +380,14 @@ def handle_strategy_signals(
         finally:
             exec_lock.release()
 
+    acquired = exec_lock.acquire(blocking=False)
+    if not acquired:
+        # The side is busy (e.g. a BUY confirmation is placing the target order). An entry tick can
+        # wait for the next tick, but an SL / target / guardrail exit must not be lost: queue it.
+        if exit_signal or setup.has_active_position:
+            _queue_exit_retry(exec_lock, user_id or getattr(setup, "user_id", None), side, _execute)
+        return
+
     if db is None and background:
         try:
             _SIGNAL_EXECUTOR.submit(_run_with_own_session)
@@ -382,6 +408,44 @@ def handle_strategy_signals(
         exec_lock.release()
 
 
+_EXIT_RETRY_PENDING: set[tuple[Optional[str], Optional[str]]] = set()
+_EXIT_RETRY_GUARD = threading.Lock()
+_EXIT_RETRY_LOCK_TIMEOUT = 15.0
+
+
+def _queue_exit_retry(exec_lock: threading.Lock, user_id: Optional[str], side: Optional[str], execute) -> None:
+    """Run the exit check as soon as the side lock frees up (one queued retry per side)."""
+    key = (user_id, side)
+    with _EXIT_RETRY_GUARD:
+        if key in _EXIT_RETRY_PENDING:
+            return
+        _EXIT_RETRY_PENDING.add(key)
+
+    def _deferred() -> None:
+        try:
+            if not exec_lock.acquire(timeout=_EXIT_RETRY_LOCK_TIMEOUT):
+                logger.error("Exit retry for %s %s: side still busy after %ss", user_id, side, _EXIT_RETRY_LOCK_TIMEOUT)
+                return
+            try:
+                with SessionLocal() as session:
+                    execute(session)  # re-reads the engine state: does nothing if already handled
+            except Exception as exc:
+                logger.exception("Queued exit retry failed: %s", exc)
+            finally:
+                exec_lock.release()
+        finally:
+            with _EXIT_RETRY_GUARD:
+                _EXIT_RETRY_PENDING.discard(key)
+
+    if _background_supported():
+        try:
+            _SIGNAL_EXECUTOR.submit(_deferred)
+            return
+        except Exception:
+            pass
+    _deferred()
+
+
 def _check_risk_guardrails_and_square_off(
     db: SessionLocal,
     engine: ThreeCandleStrategyEngine,
@@ -393,6 +457,8 @@ def _check_risk_guardrails_and_square_off(
     if not engine.setup.has_active_position:
         return
 
+    from app.risk.guard import daily_pnl, square_off_time_for
+
     uid = db.info.get("user_id") if hasattr(db, "info") else None
     risk_settings = read_risk_settings(db)
     now_utc = datetime.now(timezone.utc)
@@ -402,19 +468,19 @@ def _check_risk_guardrails_and_square_off(
     reason = None
     if risk_settings.emergency_stop:
         reason = "EMERGENCY_STOP"
-    elif square_off_due(now_utc, risk_settings.square_off_time):
+    elif square_off_due(now_utc, square_off_time_for(risk_settings, not is_paper)):
         reason = "INTRADAY_SQUARE_OFF"
     if reason is not None:
         engine.setup.data_feed_valid = False
         _trigger_full_square_off(uid, reason)
         return
 
-    # 3. Maximum daily loss
-    summary = portfolio_summary(db)
+    # 3. Maximum daily loss (LIVE: the demat's own P&L; PAPER: the paper ledger)
+    pnl = daily_pnl(db, uid, not is_paper)
     if uid:
-        _RISK_SETTINGS_CACHE[uid] = (time.monotonic(), risk_settings, summary.daily_pnl)
-    if daily_loss_limit_hit(summary.daily_pnl, risk_settings):
-        logger.warning("Daily maximum loss limit hit (%s). Square-off open position.", summary.daily_pnl)
+        _RISK_SETTINGS_CACHE[uid] = (time.monotonic(), risk_settings, pnl if pnl is not None else Decimal("0"))
+    if pnl is not None and daily_loss_limit_hit(pnl, risk_settings):
+        logger.warning("Daily maximum loss limit hit (%s). Square-off open position.", pnl)
         if is_paper:
             _execute_paper_exit(db, engine, tick, exit_reason="DAILY_MAX_LOSS")
         else:
@@ -694,6 +760,8 @@ def _execute_paper_exit(
     # Zero slippage: a stop loss exits at exactly the SL level and a target at exactly the target
     # level. Square-off, daily max loss and manual exits keep the live rate of the moment.
     level_price = _strategy_level_price(setup, exit_reason)
+    if level_price is not None and exit_reason == "STOP_LOSS":
+        level_price = _paper_sl_fill(level_price, tick)  # a real gap below the SL fills at the gap price
     simulated_exit_price = max(Decimal("0.05"), level_price or exit_price).quantize(Decimal("0.0001"))
 
     client_order_id = f"PAPER-SELL-{exit_reason}-{setup.setup_id[:8]}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
@@ -756,6 +824,8 @@ def _execute_paper_exit(
 # ---------------------------------------------------------------------------
 
 _LIVE_CONFIRM_TIMEOUT_SECONDS = 8.0
+_UNKNOWN_RECHECKS = 3
+_UNKNOWN_RECHECK_SECONDS = 2.0
 _LIVE_EXIT_RETRY_SECONDS = 2.0
 _LIVE_EXIT_LAST_ATTEMPT: dict[int, float] = {}
 
@@ -863,6 +933,26 @@ def _execute_live_entry(
 
     setup = engine.setup
     uid = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
+
+    # No new LIVE risk after daily max loss (demat P&L), at / after square-off time, or in emergency.
+    from app.risk.guard import new_entry_block_reason
+
+    block = new_entry_block_reason(db, uid)
+    if block:
+        from app.execution import live_resting
+
+        resting = live_resting.take_entry(uid, _side_of(setup.selected_contract_id, side), setup.setup_id) if uid else None
+        if resting is not None:
+            broker_reg = get_user_broker_registry(uid, db=db)
+            live_resting._cancel_entry(uid, resting.side, resting, broker_reg, _routed_adapter(broker_reg), block)
+        setup.state = ThreeCandleState.INVALIDATED
+        setup.invalidation_reason = block
+        setup.status_message = f"Live entry blocked: {block}"
+        record_event(db, category="live_execution", event="live_entry_blocked", severity="WARNING",
+                     message=setup.status_message, instrument_identifier=setup.selected_contract_id)
+        persist_strategy_setup(db, setup)
+        logger.warning(setup.status_message)
+        return
     # The bound CE/PE strike needs no database lookup: the BUY goes out without waiting on I/O.
     target_symbol = setup.selected_contract_id
     selected = None
@@ -963,6 +1053,18 @@ def _execute_live_entry(
     def _confirm() -> None:
         final = _final_order_state(adapter, order_id, variety=cancel_variety)
         held = _broker_net_qty(adapter, target_symbol) if final is None else None
+        # Broker not answering: ask again a few times before falling back to "assume filled".
+        for _ in range(_UNKNOWN_RECHECKS):
+            if final is not None or held is not None:
+                break
+            time.sleep(_UNKNOWN_RECHECK_SECONDS)
+            try:
+                final = adapter.fetch_live_order_status(order_id) if adapter is not None else None
+            except Exception:
+                final = None
+            if final is not None and final.order_status in (OrderStatus.SUBMITTED, OrderStatus.PENDING):
+                final = _final_order_state(adapter, order_id, variety=cancel_variety)
+            held = _broker_net_qty(adapter, target_symbol) if final is None else None
 
         def _apply(session) -> None:
             if engine.setup is not setup or setup.state != ThreeCandleState.ORDER_PENDING:
@@ -971,9 +1073,13 @@ def _execute_live_entry(
             if final is None and held is not None and held > 0:
                 filled = min(held, quantity)
             if final is None and held is None:
-                # Broker unreachable: assume filled so SL/target keep protecting it; the exit
-                # path re-checks the demat quantity before selling, so it can never go short.
+                # Broker unreachable even after rechecks: assume filled so SL/target keep protecting
+                # it; the exit path re-checks the demat quantity before selling, so it can never go short.
                 filled = quantity
+                record_event(session, category="live_execution", event="live_order_status_unknown", severity="ERROR",
+                             message=(f"Live BUY {target_symbol} (order {order_id}): Angel One did not answer; "
+                                      "treated as filled so SL/target protect it. Check the Angel One order book."),
+                             instrument_identifier=target_symbol, details={"order_id": order_id})
             if filled > 0:
                 avg = (final.average_fill_price if final is not None else None) or ref_price
                 engine.record_entry_fill(Decimal(str(avg)), filled)
@@ -1008,6 +1114,33 @@ def _execute_live_entry(
         _run_with_side_lock(uid, side, _apply)
 
     _start_background(f"live-buy-confirm-{order_id}", _confirm)
+
+
+def record_live_target_fill(user_id: str, side: str, order: Any, final: Any) -> None:
+    """The resting target LIMIT SELL filled at Angel One (seen in the order book): close the algo
+    position at its fill price, even if the live ticks never showed the target being touched."""
+    from app.strategy import user_strategy_registry as usr
+
+    with usr._REGISTRY_LOCK:
+        engine = usr._user_side_engines.get(user_id, {}).get(side)
+    if engine is None:
+        return
+
+    def _apply(session) -> None:
+        setup = engine.setup
+        if not setup.has_active_position or setup.setup_id != order.setup_id:
+            return
+        avg = Decimal(str(final.average_fill_price or order.price))
+        engine.record_exit_order_submitted(order.order_id)
+        engine.record_exit_fill(avg)
+        record_event(session, category="live_execution", event="live_exit_filled",
+                     message=f"Live target LIMIT SELL filled at Angel One: {order.symbol} x{final.filled_quantity} @ ₹{avg}",
+                     instrument_identifier=order.symbol, details={"order_id": order.order_id, "exit_reason": "TARGET"})
+        persist_strategy_setup(session, setup)
+        _invalidate_risk_cache(user_id)
+        logger.warning("LIVE TARGET FILLED (order book): %s x%s @ ₹%s", order.symbol, final.filled_quantity, avg)
+
+    _run_with_side_lock(user_id, side, _apply)
 
 
 def submit_live_exit(

@@ -86,10 +86,17 @@ def _warmup_strike_rate_and_candles(
                     side_engine.setup.option_live_premium = live_px
                     side_engine.setup.last_tick_price = live_px
 
-            # 2. Seed today's recent 5m candles for this strike if engine has no active position/setup
+            # 2. Seed today's recent 5m candles for this strike if engine has no active position/setup.
+            # A finished setup (old / invalidated / expired / closed, e.g. left over from an earlier
+            # day or a strike change) does not block it: the candles are replayed from 09:15.
             if (
                 not side_engine.setup.has_active_position
-                and side_engine.setup.state == ThreeCandleState.IDLE
+                and side_engine.setup.state in (
+                    ThreeCandleState.IDLE,
+                    ThreeCandleState.INVALIDATED,
+                    ThreeCandleState.EXPIRED,
+                    ThreeCandleState.POSITION_CLOSED,
+                )
                 and side_engine.setup.selected_contract_id == symbol
             ):
                 now_ist = datetime.now(MARKET_TZ)
@@ -106,6 +113,7 @@ def _warmup_strike_rate_and_candles(
                     cur_bucket_start = now_ist.replace(
                         minute=(now_ist.minute // 5) * 5, second=0, microsecond=0
                     ).astimezone(timezone.utc)
+                    candles: list[CandleData] = []
                     for bar in bars[-24:]:
                         try:
                             ts = datetime.fromisoformat(str(bar["timestamp"]).replace("Z", "+00:00"))
@@ -114,22 +122,87 @@ def _warmup_strike_rate_and_candles(
                             ts_utc = ts.astimezone(timezone.utc)
                             if ts_utc >= cur_bucket_start:
                                 continue
-                            side_engine.process_candle(
-                                CandleData(
-                                    open=Decimal(str(bar["open"])),
-                                    high=Decimal(str(bar["high"])),
-                                    low=Decimal(str(bar["low"])),
-                                    close=Decimal(str(bar["close"])),
-                                    timestamp=ts_utc,
-                                    volume=int(bar.get("volume") or 0),
-                                )
-                            )
+                            candles.append(CandleData(
+                                open=Decimal(str(bar["open"])),
+                                high=Decimal(str(bar["high"])),
+                                low=Decimal(str(bar["low"])),
+                                close=Decimal(str(bar["close"])),
+                                timestamp=ts_utc,
+                                volume=int(bar.get("volume") or 0),
+                            ))
                         except Exception:
                             continue
+                    replay_history_candles(side_engine, symbol, candles)
         except Exception as exc:
             logger.debug("Strike warmup failed for %s (%s): %s", symbol, token, exc)
 
     threading.Thread(target=_run, name=f"strike-warmup-{side}-{token}", daemon=True).start()
+
+
+def _warn_contract_fallback(session: Session, user_id: Optional[str], side: str, strike: float,
+                            expiry: Optional[str], inst: Optional[dict[str, Any]]) -> None:
+    """The bound contract differs from the requested strike / expiry (e.g. the saved expiry has passed):
+    say so in System & logs instead of switching silently."""
+    if not inst:
+        return
+    got_strike = float(inst.get("strike") or 0)
+    got_expiry = str(inst.get("expiry_date") or "")
+    if abs(got_strike - strike) < 0.01 and (not expiry or got_expiry == str(expiry)):
+        return
+    msg = (f"NIFTY {side} {int(strike)} ({expiry}) not available; algo uses {inst.get('symbol')} "
+           f"(strike {int(got_strike)}, expiry {got_expiry}).")
+    logger.warning("Contract fallback for %s: %s", user_id, msg)
+    if not user_id:
+        return
+    try:
+        from app.audit.service import record_event
+
+        record_event(session, category="strategy", event="contract_fallback", severity="WARNING", message=msg,
+                     instrument_identifier=str(inst.get("symbol") or ""),
+                     details={"side": side, "requested_strike": strike, "requested_expiry": expiry,
+                              "bound_strike": got_strike, "bound_expiry": got_expiry})
+    except Exception as exc:
+        logger.debug("Could not record contract fallback: %s", exc)
+
+
+_FINISHED_STATES = (
+    ThreeCandleState.IDLE,
+    ThreeCandleState.INVALIDATED,
+    ThreeCandleState.EXPIRED,
+    ThreeCandleState.POSITION_CLOSED,
+)
+
+
+def replay_history_candles(side_engine: ThreeCandleStrategyEngine, symbol: str, candles: list) -> bool:
+    """Replay today's completed candles so a setup already forming before Start is not missed.
+
+    The replay runs on a scratch copy of the engine and the result is swapped in at the end, so a
+    live tick can never see a half-replayed state. A breakout found in past candles already
+    happened before the algo started: it is expired, never turned into a BUY at today's price.
+    Returns True when the replayed state was applied.
+    """
+    from dataclasses import replace as dc_replace
+
+    if not candles:
+        return False
+    scratch = ThreeCandleStrategyEngine(side_engine.instrument_id)
+    scratch.setup = dc_replace(side_engine.setup)
+    for candle in candles:
+        scratch.process_candle(candle)
+        if scratch.setup.state == ThreeCandleState.ENTRY_TRIGGERED and not scratch.setup.has_active_position:
+            scratch._expire("Breakout happened before the algo started (history); not traded.")
+    live = side_engine.setup
+    # Apply only if the live engine did not move on meanwhile (no position, same contract, still finished).
+    if live.has_active_position or live.state not in _FINISHED_STATES or live.selected_contract_id != symbol:
+        return False
+    result = scratch.setup
+    result.option_live_premium = live.option_live_premium
+    result.last_tick_price = live.last_tick_price
+    result.last_tick_time = live.last_tick_time
+    result.data_feed_valid = live.data_feed_valid
+    side_engine.history.extend(scratch.history)
+    side_engine.setup = result
+    return True
 
 
 _ENSURED_CONTRACTS: set[tuple[int, str]] = set()
@@ -397,6 +470,7 @@ def bind_user_dual_contracts(
                     }
             elif active_expiry:
                 inst = live_option_service.find_nearest_contract(float(target_strike), active_expiry, side)
+                _warn_contract_fallback(session, user_id, side, float(target_strike), active_expiry, inst)
 
             if inst and inst.get("symbol"):
                 sym = str(inst["symbol"])

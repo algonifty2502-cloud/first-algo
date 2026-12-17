@@ -111,6 +111,21 @@ def exit_reason(mark_price: Decimal, brackets: FillBrackets) -> str | None:
     return None
 
 
+# Angel One closes intraday (MIS) positions by itself from about 3:15 PM, with extra charges.
+# A LIVE algo therefore squares off (and stops taking new entries) no later than this.
+LIVE_MIS_SQUARE_OFF_LIMIT = time(15, 15)
+
+
+def effective_square_off_time(square_off_time: time | None, is_live: bool) -> time | None:
+    """The square-off time actually used: the user's time, capped at 15:15 IST in LIVE mode."""
+    if not is_live:
+        return square_off_time
+    if square_off_time is None:
+        return LIVE_MIS_SQUARE_OFF_LIMIT
+    plain = square_off_time.replace(tzinfo=None)
+    return min(plain, LIVE_MIS_SQUARE_OFF_LIMIT)
+
+
 def square_off_due(now: datetime, square_off_time: time | None) -> bool:
     if square_off_time is None:
         raise RiskRejected("intraday square-off time must be configured before automation starts")

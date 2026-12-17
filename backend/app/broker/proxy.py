@@ -240,6 +240,35 @@ def public_ip_header(cfg: Optional[dict[str, Any]]) -> Optional[str]:
         return None
 
 
+_DETECTED_IP: Optional[str] = None
+_DETECTED_LOCK = threading.Lock()
+
+
+def detected_public_ip(timeout: float = 3.0) -> str:
+    """This server's own public IPv4 (asked once, then cached); the machine's local address if the
+    lookup fails. Used for Angel One's X-ClientPublicIP header when no proxy / IP is configured."""
+    global _DETECTED_IP
+    with _DETECTED_LOCK:
+        if _DETECTED_IP:
+            return _DETECTED_IP
+    ip = ""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(IP_ECHO_URL), timeout=timeout) as resp:
+            ip = str(json.loads(resp.read().decode()).get("ip") or "")
+            ipaddress.ip_address(ip)
+    except Exception:
+        ip = ""
+    if not ip:
+        try:
+            ip = socket.gethostbyname(socket.gethostname())
+        except Exception:
+            ip = "127.0.0.1"
+        return ip  # not cached: try the real lookup again next time
+    with _DETECTED_LOCK:
+        _DETECTED_IP = ip
+    return ip
+
+
 def describe(cfg: Optional[dict[str, Any]]) -> Optional[str]:
     """Display form without the password."""
     if not cfg:

@@ -411,6 +411,24 @@ def live_trades(user_id: Optional[str], db: Any = None, trade_date: Optional[str
     return closed[:limit]
 
 
+def live_daily_pnl(user_id: Optional[str], db: Any = None) -> Optional[Decimal]:
+    """Today's demat P&L (realised + open MTM) from Angel One positions, or None if it cannot be read."""
+    try:
+        adapter = _connected_angel_adapter(user_id, db)
+        positions = _positions(user_id, adapter)
+    except Exception as exc:
+        logger.warning("Live daily P&L unavailable for %s: %s", user_id, exc)
+        return None
+    if not positions:
+        return Decimal("0")
+    day_pnl = sum((_dec(p.get("pnl")) for p in positions), Decimal("0"))
+    if day_pnl == 0:
+        realised = sum((_dec(p.get("realised")) for p in positions), Decimal("0"))
+        unrealised = sum((_dec(p.get("unrealised")) for p in positions), Decimal("0"))
+        day_pnl = realised + unrealised
+    return day_pnl
+
+
 def live_portfolio_summary(user_id: Optional[str], db: Any = None) -> dict[str, Any]:
     adapter = _connected_angel_adapter(user_id, db)
     rms, funds_status = _rms(user_id, adapter)

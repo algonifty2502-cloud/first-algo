@@ -177,6 +177,9 @@ def test_proxy_url_escapes_credentials():
 
 
 def test_without_proxy_requests_go_direct(servers, monkeypatch):
+    from app.core.config import get_settings as _gs
+
+    monkeypatch.setattr(_gs(), "angel_one_static_ip", "203.0.113.7")
     _no_feed(monkeypatch)
     _api, proxy = servers
     adapter = AngelOneAdapter(sandbox=False)
@@ -185,7 +188,7 @@ def test_without_proxy_requests_go_direct(servers, monkeypatch):
     assert proxy.tunnels == []  # unchanged behaviour: nothing touches the proxy
     from app.core.config import get_settings
 
-    assert {s["public_ip"] for s in FakeSmartApi.seen} == {get_settings().angel_one_static_ip}
+    assert {s["public_ip"] for s in FakeSmartApi.seen} == {"203.0.113.7"}  # the configured IP
 
 
 def test_with_proxy_every_smartapi_request_goes_through_it(servers, monkeypatch):

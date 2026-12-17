@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 TICK = Decimal("0.05")
 RECONCILE_INTERVAL_SECONDS = 0.5
 STATUS_CHECK_DELAY_SECONDS = 1.5
+TARGET_CHECK_SECONDS = 3.0  # how often a resting target's fill is read from the order book
 ENTRY_TAG = "ALGOE"
 TARGET_TAG = "ALGOT"
 _OPEN_STATUSES = {"open", "open pending", "trigger pending", "validation pending", "put order req received", "modify pending"}
@@ -186,6 +187,21 @@ def _place_entry(user_id: str, side: str, engine: Any, reg: Any, adapter: Any) -
     setup = engine.setup
     symbol = setup.selected_contract_id
     if not symbol or setup.entry_trigger_level is None:
+        return
+    # Same rule as the entry path: no new LIVE risk after daily max loss / square-off / emergency.
+    try:
+        from app import db as app_db
+        from app.risk.guard import new_entry_block_reason
+
+        with app_db.SessionLocal() as session:
+            session.info["user_id"] = user_id
+            block = new_entry_block_reason(session, user_id)
+    except Exception as exc:
+        block = f"risk check failed: {exc}"
+    if block:
+        with _STATE_LOCK:
+            _FAILED_ENTRY[(user_id, side)] = setup.setup_id
+        logger.warning("Resting BUY for %s not placed: %s", symbol, block)
         return
     binding = _live_binding(user_id, symbol, side)
     qty = max(1, int(binding.get("lots") or 1)) * int(binding.get("lot_size") or 65)
@@ -386,8 +402,21 @@ def reconcile_once() -> None:
                         failed = _FAILED_ENTRY.get((user_id, side)) == engine.setup.setup_id
                     if not failed:
                         _place_entry(user_id, side, engine, reg, adapter)
-            # Target order whose position is gone (closed some other way): cancel it.
+            # Target filled at the exchange even though our ticks never showed it: close the position.
             tgt = get(user_id, side, "TARGET")
+            if tgt is not None and engine is not None and engine.setup.has_active_position \
+                    and time.monotonic() - tgt.placed_at >= TARGET_CHECK_SECONDS:
+                tgt.placed_at = time.monotonic()
+                st = _status(adapter, tgt.order_id)
+                if st is not None and st.order_status.value == "FILLED":
+                    with key_lock(user_id, side):
+                        popped = _pop(user_id, side, "TARGET")
+                    if popped is not None:
+                        from app.execution.paper_bridge import record_live_target_fill
+
+                        record_live_target_fill(user_id, side, popped, st)
+                    tgt = None
+            # Target order whose position is gone (closed some other way): cancel it.
             if tgt is not None and (engine is None or not engine.setup.has_active_position
                                     or engine.setup.setup_id != tgt.setup_id):
                 with key_lock(user_id, side):

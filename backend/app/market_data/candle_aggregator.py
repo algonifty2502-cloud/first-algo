@@ -271,7 +271,11 @@ class LiveCandleAggregator:
             uids_set = set(get_active_user_strategy_engines().keys())
             for uid, _, _ in get_active_dual_engine_contexts():
                 uids_set.add(uid)
-            target_uids: list[Optional[str]] = list(uids_set) if uids_set else [None]
+            if not uids_set:
+                # Candles are stored per user (user_id is required); with no running algo there is
+                # nobody to store them for, so skip instead of failing on a NULL user_id.
+                return
+            target_uids: list[Optional[str]] = list(uids_set)
 
             def _write() -> None:
                 db = SessionLocal()

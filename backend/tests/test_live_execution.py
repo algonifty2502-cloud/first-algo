@@ -128,6 +128,19 @@ def live_user(monkeypatch):
     reg._execution_mode = ExecutionMode.LIVE
     reg._live_trading_enabled = True
 
+    # Live entries stop at square-off time (capped at 15:15 IST): keep these tests independent of
+    # the wall clock by moving both to the end of the day.
+    from datetime import time as dtime
+
+    from app.risk.schemas import RiskSettingsUpdate
+    from app.risk.service import update_risk_settings
+
+    monkeypatch.setattr("app.risk.engine.LIVE_MIS_SQUARE_OFF_LIMIT", dtime(23, 59))
+    with factory() as session:
+        session.info["user_id"] = uid
+        update_risk_settings(session, RiskSettingsUpdate(square_off_time=dtime(23, 59)))
+        session.commit()
+
     with factory() as session:
         session.info["user_id"] = uid
         eng = get_user_dual_strategy_engines(uid, session)["CE"]

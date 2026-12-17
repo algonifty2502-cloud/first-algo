@@ -30,7 +30,8 @@ class Settings(BaseSettings):
     angel_one_client_code: str = ""
     angel_one_pin: str = ""
     angel_one_totp_key: str = ""
-    angel_one_static_ip: str = "106.215.155.225"
+    # Optional: the public IP to report to Angel One (X-ClientPublicIP). Empty = detect it.
+    angel_one_static_ip: str = ""
 
     model_config = SettingsConfigDict(
         env_file=Path(__file__).resolve().parents[3] / ".env",

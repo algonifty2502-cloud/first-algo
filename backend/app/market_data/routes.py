@@ -67,6 +67,30 @@ def _payload_completed_candle(payload: dict):
     )
 
 
+_SESSION_OPEN = (9, 15)
+_SESSION_CLOSE = (15, 30)
+
+
+def _in_market_session(dt: Optional[datetime]) -> bool:
+    """True for Monday-Friday 09:15 <= IST time < 15:30 (pre-open and post-close are outside)."""
+    if dt is None:
+        return True
+    from zoneinfo import ZoneInfo
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    ist = dt.astimezone(ZoneInfo("Asia/Kolkata"))
+    if ist.weekday() >= 5:
+        return False
+    hm = (ist.hour, ist.minute)
+    return _SESSION_OPEN <= hm < _SESSION_CLOSE
+
+
+def _session_candle(candle):
+    """A completed candle reaches the strategy only if its 5-minute bucket is inside the session."""
+    return candle if candle is not None and _in_market_session(candle.timestamp) else None
+
+
 def _strategy_tick_dispatcher(tick: LiveTick) -> None:
     """Forward every live tick and completed 5m candle to active dual CE/PE and legacy strategy engines."""
     try:
@@ -80,6 +104,9 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
 
         is_opt = (tick.token != NIFTY_NSE_TOKEN)
         tick_price = Decimal(str(tick.last_traded_price))
+        # Pre-open / post-close / weekend ticks still update prices and candles for display, but
+        # never start a setup or an entry; an open position keeps its SL / target protection.
+        in_session = _in_market_session(tick.exchange_timestamp or tick.received_at)
 
         # Users running the dual CE/PE algo trade ONLY on their selected strikes' own live rate.
         # Their legacy NIFTY-index engine must never open a trade; it is only kept alive to
@@ -92,7 +119,7 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
 
         if not is_opt:
             nifty_payload = candle_aggregator.process_tick(tick, instrument_override="NIFTY 50")
-            nifty_completed = _payload_completed_candle(nifty_payload)
+            nifty_completed = _session_candle(_payload_completed_candle(nifty_payload))
             if nifty_completed is not None:
                 three_candle_engine.process_candle(nifty_completed)
             three_candle_engine.process_tick(
@@ -104,6 +131,8 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
             # Dispatch NIFTY index tick to legacy user engines
             for user_id, user_engine in get_active_user_strategy_engines().items():
                 if not _legacy_may_act(user_id, user_engine):
+                    continue
+                if not in_session and not user_engine.setup.has_active_position:
                     continue
                 try:
                     if nifty_completed is not None:
@@ -132,7 +161,7 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
         payload_cache: dict[str, dict] = {}
         opt_payload = candle_aggregator.process_tick(tick, instrument_override=opt_id)
         payload_cache[opt_id] = opt_payload
-        opt_completed = _payload_completed_candle(opt_payload)
+        opt_completed = _session_candle(_payload_completed_candle(opt_payload))
 
         three_candle_engine.process_tick(tick_price, tick.exchange_timestamp, is_option_tick=True)
 
@@ -149,6 +178,8 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
                 # Leg switched OFF by the user: no new setups or entries on it. A position it
                 # already holds keeps getting ticks so its SL / target still protect it.
                 if not side_on.get(side, True) and not side_engine.setup.has_active_position:
+                    continue
+                if not in_session and not side_engine.setup.has_active_position:
                     continue
                 if not side_engine.setup.data_feed_valid and not side_engine.setup.has_active_position:
                     continue
@@ -171,7 +202,7 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
                     if bound_symbol and bound_symbol != opt_id:
                         if bound_symbol not in payload_cache:
                             payload_cache[bound_symbol] = candle_aggregator.process_tick(tick, instrument_override=bound_symbol)
-                        completed_bar = _payload_completed_candle(payload_cache[bound_symbol])
+                        completed_bar = _session_candle(_payload_completed_candle(payload_cache[bound_symbol]))
 
                     lots = max(1, int(meta.get("lots", 1)))
 
@@ -206,6 +237,8 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
         # Preserve legacy user_engine option premium tracking
         for user_id, user_engine in get_active_user_strategy_engines().items():
             if not _legacy_may_act(user_id, user_engine):
+                continue
+            if not in_session and not user_engine.setup.has_active_position:
                 continue
             try:
                 user_opt_id = user_engine.setup.selected_contract_id

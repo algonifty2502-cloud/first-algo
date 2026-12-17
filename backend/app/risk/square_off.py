@@ -461,6 +461,7 @@ def run_intraday_square_off_check(now: Optional[datetime] = None) -> list[tuple[
     """
     from app import db as app_db
     from app.risk.engine import square_off_due
+    from app.risk.guard import square_off_time_for, user_is_live
     from app.risk.service import read_risk_settings
     from app.strategy import user_strategy_registry as reg
 
@@ -487,7 +488,7 @@ def run_intraday_square_off_check(now: Optional[datetime] = None) -> list[tuple[
                     # Safety net: emergency stop is active but the algo is still running
                     # (e.g. restored after restart) -> stop it and flatten immediately.
                     reason = EMERGENCY_STOP
-                elif square_off_due(now, risk.square_off_time):
+                elif square_off_due(now, square_off_time_for(risk, user_is_live(uid, session))):
                     reason = INTRADAY_SQUARE_OFF
                 else:
                     continue
@@ -504,8 +505,11 @@ def intraday_square_off_window_closed(db: Session, now: Optional[datetime] = Non
     from app.risk.engine import square_off_due
     from app.risk.service import read_risk_settings
 
+    from app.risk.guard import square_off_time_for, user_is_live
+
     risk = read_risk_settings(db)
-    return square_off_due(now or datetime.now(timezone.utc), risk.square_off_time)
+    uid = db.info.get("user_id") if hasattr(db, "info") else None
+    return square_off_due(now or datetime.now(timezone.utc), square_off_time_for(risk, user_is_live(uid, db)))
 
 
 class SquareOffWatchdog:

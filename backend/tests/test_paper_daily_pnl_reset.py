@@ -50,12 +50,13 @@ def test_reset_sets_daily_pnl_to_zero_and_keeps_history(paper_db):
     assert after.daily_pnl == 0
     assert after.realized_pnl == before.realized_pnl          # trade history untouched
     assert after.total_capital == before.total_capital        # capital untouched
-    assert _daily_net_pnl(session) == 0                       # max-loss gate counts from the reset
+    # The daily max-loss gate keeps counting the whole day: a reset only re-bases the display.
+    assert _daily_net_pnl(session) == before.daily_pnl
 
     _round_trip(session, symbol, "2", "100.00", "110.00")     # a later win counts from zero
     later = portfolio_summary(session)
-    assert later.daily_pnl > 0
-    assert later.daily_pnl == _daily_net_pnl(session)
+    assert later.daily_pnl > 0                                # display: from the reset
+    assert _daily_net_pnl(session) == before.daily_pnl + later.daily_pnl  # gate: the whole day
 
 
 def test_reset_from_an_earlier_day_is_ignored(paper_db):
