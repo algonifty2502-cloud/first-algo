@@ -36,7 +36,30 @@ class FakeSmartApi(AngelOneAdapter):
         self.orders: dict[str, dict] = {}
         self.net: dict[str, int] = {}
         self.outcomes: list[str] = []  # per order: "complete" | "rejected"
-        self.fill_price = Decimal("101.50")
+        self.fill_price = Decimal("101.50")  # MARKET orders fill here
+        self.ltp: Decimal | None = None  # last traded price: LIMIT / stop-limit orders fill against it
+        self.cancelled: list[tuple[str, str]] = []
+
+    def _fill(self, row: dict, price: Decimal) -> None:
+        qty = int(row["quantity"])
+        row.update(filledshares=str(qty), averageprice=float(price), orderstatus="complete", text="")
+        sign = 1 if row["transactiontype"] == "BUY" else -1
+        self.net[row["tradingsymbol"]] = self.net.get(row["tradingsymbol"], 0) + sign * qty
+
+    def trade(self, price) -> None:
+        """The market trades at `price`: trigger stop orders and fill limit orders that it reaches."""
+        self.ltp = Decimal(str(price))
+        for row in self.orders.values():
+            if row["orderstatus"] == "trigger pending":
+                trig = Decimal(row["triggerprice"])
+                if (row["transactiontype"] == "BUY" and self.ltp >= trig) or (
+                        row["transactiontype"] == "SELL" and self.ltp <= trig):
+                    row["orderstatus"] = "open"
+            if row["orderstatus"] == "open":
+                limit = Decimal(row["price"])
+                if (row["transactiontype"] == "BUY" and self.ltp <= limit) or (
+                        row["transactiontype"] == "SELL" and self.ltp >= limit):
+                    self._fill(row, limit)
 
     def _smartapi_request(self, path, payload=None, method="GET", timeout=10.0):
         if path.endswith("/placeOrder"):
@@ -44,22 +67,31 @@ class FakeSmartApi(AngelOneAdapter):
             oid = f"ORD{len(self.placed)}"
             outcome = self.outcomes.pop(0) if self.outcomes else "complete"
             qty = int(payload["quantity"])
-            filled = qty if outcome == "complete" else 0
-            self.orders[oid] = {
+            row = {
                 "orderid": oid,
                 "uniqueorderid": f"U-{oid}",
                 "tradingsymbol": payload["tradingsymbol"],
                 "transactiontype": payload["transactiontype"],
+                "ordertype": payload["ordertype"],
+                "variety": payload["variety"],
+                "ordertag": payload.get("ordertag", ""),
+                "price": payload["price"],
+                "triggerprice": payload["triggerprice"],
                 "quantity": str(qty),
-                "filledshares": str(filled),
-                "averageprice": float(self.fill_price) if filled else 0,
-                "orderstatus": outcome,
-                "text": "" if filled else "RMS: Margin Exceeds",
+                "filledshares": "0",
+                "averageprice": 0,
+                "orderstatus": "rejected",
+                "text": "RMS: Margin Exceeds",
             }
-            if filled:
-                sign = 1 if payload["transactiontype"] == "BUY" else -1
-                sym = payload["tradingsymbol"]
-                self.net[sym] = self.net.get(sym, 0) + sign * filled
+            self.orders[oid] = row
+            if outcome == "complete":
+                row["text"] = ""
+                if payload["ordertype"] == "MARKET":
+                    self._fill(row, self.fill_price)
+                else:
+                    row["orderstatus"] = "trigger pending" if payload["ordertype"].startswith("STOPLOSS") else "open"
+                    if self.ltp is not None:
+                        self.trade(self.ltp)
             return {"status": True, "message": "SUCCESS", "data": {"orderid": oid, "uniqueorderid": f"U-{oid}"}}
         if path.endswith("/getOrderBook"):
             return {"status": True, "data": list(self.orders.values())}
@@ -68,12 +100,20 @@ class FakeSmartApi(AngelOneAdapter):
                 {"tradingsymbol": s, "exchange": "NFO", "netqty": str(q)} for s, q in self.net.items()
             ]}
         if path.endswith("/cancelOrder"):
+            self.cancelled.append((payload["orderid"], payload["variety"]))
+            row = self.orders.get(payload["orderid"])
+            if row is not None and row["orderstatus"] in ("open", "trigger pending"):
+                row["orderstatus"] = "cancelled"
             return {"status": True, "data": {}}
         return {"status": True, "data": {}}
 
 
 @pytest.fixture
 def live_user(monkeypatch):
+    from app.execution import live_resting
+
+    monkeypatch.setattr(live_resting, "AUTO_RECONCILE", False)
+    live_resting.reset()
     app, factory, _engine = create_test_app(monkeypatch)
     monkeypatch.setattr(paper_bridge, "SessionLocal", factory)
     monkeypatch.setattr(paper_bridge, "_LIVE_EXIT_RETRY_SECONDS", 0.0)
@@ -103,9 +143,17 @@ def live_user(monkeypatch):
     try:
         yield uid, eng, fake
     finally:
+        # Let order-confirmation threads of this test finish before its database goes away, so
+        # they never write into the next test's database.
+        import threading
+
+        for t in threading.enumerate():
+            if t.name.startswith(("live-buy-confirm", "live-sell-confirm")):
+                t.join(timeout=20)
         clear_user_strategy_engine(uid)
         clear_user_broker_registry(uid)
         paper_bridge._LIVE_EXIT_LAST_ATTEMPT.clear()
+        live_resting.reset()
 
 
 def _tick(price: str, ts: datetime) -> LiveTick:
@@ -123,7 +171,16 @@ def _wait_for(predicate, timeout=6.0):
     return False
 
 
-def _build_setup_and_breakout(uid, eng):
+def _confirmations_done(timeout=20.0):
+    """Wait for the BUY / SELL confirmation threads (fill recording, target placement) to finish."""
+    import threading
+
+    for t in threading.enumerate():
+        if t.name.startswith(("live-buy-confirm", "live-sell-confirm")):
+            t.join(timeout=timeout)
+
+
+def _build_setup_and_breakout(uid, eng, fake=None):
     """C1 red 100-110 (H 112 / L 95); C2 green breaks 95 low, stays < 112 (H 105 / L 90); C3 > 105."""
     t0 = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=10)
     eng.process_candle(CandleData(open=Decimal("110"), high=Decimal("112"), low=Decimal("95"), close=Decimal("100"), timestamp=t0))
@@ -133,6 +190,8 @@ def _build_setup_and_breakout(uid, eng):
     assert eng.setup.stop_loss_level == Decimal("90")
     assert eng.setup.target_level == Decimal("117.00")  # 105 + (105-90)*0.8
     ts = t0 + timedelta(minutes=10, seconds=5)
+    if fake is not None:
+        fake.trade("105.00")  # the market trades at C2 high on its way through the breakout
     eng.process_tick(Decimal("105.50"), ts)
     assert eng.setup.state == ThreeCandleState.ENTRY_TRIGGERED
     handle_strategy_signals(eng, _tick("105.50", ts), user_id=uid, side="CE", lots=2)
@@ -141,28 +200,37 @@ def _build_setup_and_breakout(uid, eng):
 
 def test_live_breakout_buy_then_stop_loss_sell_go_to_broker(live_user):
     uid, eng, fake = live_user
-    ts = _build_setup_and_breakout(uid, eng)
+    ts = _build_setup_and_breakout(uid, eng, fake)
 
-    assert len(fake.placed) == 1
     buy = fake.placed[0]
     assert buy["transactiontype"] == "BUY"
     assert buy["tradingsymbol"] == SYMBOL and buy["symboltoken"] == TOKEN
     assert buy["quantity"] == "130"  # 2 lots x 65
-    assert buy["ordertype"] == "MARKET" and buy["producttype"] == "INTRADAY" and buy["exchange"] == "NFO"
+    # Never above C2 high: a LIMIT BUY at exactly 105.00
+    assert buy["ordertype"] == "LIMIT" and Decimal(buy["price"]) == Decimal("105")
+    assert buy["producttype"] == "INTRADAY" and buy["exchange"] == "NFO"
 
     assert _wait_for(lambda: eng.setup.state == ThreeCandleState.POSITION_OPEN)
     assert eng.setup.has_active_position
     assert eng.setup.entry_quantity == 130
-    assert eng.setup.option_entry_avg_price == Decimal("101.50")  # real broker fill price
+    assert eng.setup.option_entry_avg_price == Decimal("105")  # exact C2 high
+    # Target LIMIT SELL rests at 117.00 right after the fill
+    assert _wait_for(lambda: len(fake.placed) == 2)
+    tgt = fake.placed[1]
+    assert tgt["transactiontype"] == "SELL" and tgt["ordertype"] == "LIMIT" and Decimal(tgt["price"]) == Decimal("117")
 
-    # Stop loss: live strike rate falls strictly below C2 low (90)
+    # Stop loss (SL-M): live strike rate falls strictly below C2 low (90)
+    fake.fill_price = Decimal("89.95")
+    fake.trade("89.95")
     eng.process_tick(Decimal("89.95"), ts + timedelta(seconds=30))
     assert eng.setup.state == ThreeCandleState.STOP_LOSS_TRIGGERED
     handle_strategy_signals(eng, _tick("89.95", ts + timedelta(seconds=30)), user_id=uid, side="CE", lots=2)
 
-    assert len(fake.placed) == 2
-    sell = fake.placed[1]
-    assert sell["transactiontype"] == "SELL" and sell["quantity"] == "130" and sell["symboltoken"] == TOKEN
+    # The resting target is cancelled first, then one MARKET SELL of the held quantity.
+    assert ("ORD2", "NORMAL") in fake.cancelled
+    sell = fake.placed[2]
+    assert sell["transactiontype"] == "SELL" and sell["ordertype"] == "MARKET"
+    assert sell["quantity"] == "130" and sell["symboltoken"] == TOKEN
     assert _wait_for(lambda: eng.setup.state == ThreeCandleState.POSITION_CLOSED)
     assert not eng.setup.has_active_position
     assert fake.net[SYMBOL] == 0
@@ -170,20 +238,24 @@ def test_live_breakout_buy_then_stop_loss_sell_go_to_broker(live_user):
 
 def test_live_target_exit(live_user):
     uid, eng, fake = live_user
-    ts = _build_setup_and_breakout(uid, eng)
+    ts = _build_setup_and_breakout(uid, eng, fake)
     assert _wait_for(lambda: eng.setup.state == ThreeCandleState.POSITION_OPEN)
-    eng.process_tick(Decimal("117.00"), ts + timedelta(seconds=40))
+    assert _wait_for(lambda: len(fake.placed) == 2)  # resting target LIMIT SELL
+    fake.trade("117.40")  # market reaches the target: the resting limit fills at exactly 117.00
+    eng.process_tick(Decimal("117.40"), ts + timedelta(seconds=40))
     assert eng.setup.state == ThreeCandleState.TARGET_TRIGGERED
-    handle_strategy_signals(eng, _tick("117.00", ts + timedelta(seconds=40)), user_id=uid, side="CE", lots=2)
-    assert fake.placed[-1]["transactiontype"] == "SELL"
+    handle_strategy_signals(eng, _tick("117.40", ts + timedelta(seconds=40)), user_id=uid, side="CE", lots=2)
     assert _wait_for(lambda: eng.setup.state == ThreeCandleState.POSITION_CLOSED)
+    assert len(fake.placed) == 2  # no extra market SELL
+    target_row = fake.orders["ORD2"]
+    assert target_row["orderstatus"] == "complete" and Decimal(str(target_row["averageprice"])) == Decimal("117")
     assert fake.net[SYMBOL] == 0
 
 
 def test_rejected_live_buy_never_opens_a_position(live_user):
     uid, eng, fake = live_user
     fake.outcomes = ["rejected"]
-    _build_setup_and_breakout(uid, eng)
+    _build_setup_and_breakout(uid, eng, fake)
     assert _wait_for(lambda: eng.setup.state == ThreeCandleState.INVALIDATED)
     assert not eng.setup.has_active_position
     assert "Margin" in (eng.setup.status_message or "")
@@ -192,8 +264,9 @@ def test_rejected_live_buy_never_opens_a_position(live_user):
 
 def test_exit_sells_only_what_the_demat_holds_and_never_goes_short(live_user):
     uid, eng, fake = live_user
-    ts = _build_setup_and_breakout(uid, eng)
+    ts = _build_setup_and_breakout(uid, eng, fake)
     assert _wait_for(lambda: eng.setup.state == ThreeCandleState.POSITION_OPEN)
+    _confirmations_done()  # target LIMIT SELL is resting before the exit tick
 
     fake.net[SYMBOL] = 65  # user manually sold one lot from the broker app
     eng.process_tick(Decimal("89"), ts + timedelta(seconds=30))
@@ -205,20 +278,22 @@ def test_exit_sells_only_what_the_demat_holds_and_never_goes_short(live_user):
 
 def test_exit_when_demat_already_flat_places_no_order(live_user):
     uid, eng, fake = live_user
-    ts = _build_setup_and_breakout(uid, eng)
+    ts = _build_setup_and_breakout(uid, eng, fake)
     assert _wait_for(lambda: eng.setup.state == ThreeCandleState.POSITION_OPEN)
+    _confirmations_done()  # target LIMIT SELL is resting before the exit tick
 
     fake.net[SYMBOL] = 0  # squared off manually
     eng.process_tick(Decimal("89"), ts + timedelta(seconds=30))
     handle_strategy_signals(eng, _tick("89", ts + timedelta(seconds=30)), user_id=uid, side="CE", lots=2)
-    assert len(fake.placed) == 1  # only the BUY
+    assert [p for p in fake.placed if p["ordertype"] == "MARKET"] == []  # no SELL sent
     assert eng.setup.state == ThreeCandleState.POSITION_CLOSED
 
 
 def test_rejected_stop_loss_sell_is_retried_until_filled(live_user):
     uid, eng, fake = live_user
-    ts = _build_setup_and_breakout(uid, eng)
+    ts = _build_setup_and_breakout(uid, eng, fake)
     assert _wait_for(lambda: eng.setup.state == ThreeCandleState.POSITION_OPEN)
+    _confirmations_done()  # target LIMIT SELL is resting before the exit tick
 
     fake.outcomes = ["rejected", "complete"]
     eng.process_tick(Decimal("89"), ts + timedelta(seconds=30))
@@ -229,7 +304,7 @@ def test_rejected_stop_loss_sell_is_retried_until_filled(live_user):
 
     handle_strategy_signals(eng, _tick("88.5", ts + timedelta(seconds=32)), user_id=uid, side="CE", lots=2)
     assert _wait_for(lambda: eng.setup.state == ThreeCandleState.POSITION_CLOSED)
-    sells = [p for p in fake.placed if p["transactiontype"] == "SELL"]
+    sells = [p for p in fake.placed if p["transactiontype"] == "SELL" and p["ordertype"] == "MARKET"]
     assert len(sells) == 2 and fake.net[SYMBOL] == 0
 
 
@@ -381,6 +456,7 @@ def test_feed_signal_runs_off_the_feed_thread(live_user, monkeypatch):
 
     monkeypatch.setattr(fake, "_smartapi_request", slow_request)
     monkeypatch.setattr(paper_bridge, "_background_supported", lambda: True)
+    fake.trade("105.00")
     started = time.monotonic()
     handle_strategy_signals(eng, _tick("105.50", ts), user_id=uid, side="CE", lots=2, background=True)
     assert time.monotonic() - started < 0.5  # the feed thread is not held while the order is placed
@@ -388,5 +464,5 @@ def test_feed_signal_runs_off_the_feed_thread(live_user, monkeypatch):
     handle_strategy_signals(eng, _tick("105.60", ts), user_id=uid, side="CE", lots=2, background=True)
     gate.set()
     assert _wait_for(lambda: eng.setup.state == ThreeCandleState.POSITION_OPEN)
-    assert len(fake.placed) == 1
+    assert len([p for p in fake.placed if p["transactiontype"] == "BUY"]) == 1
     assert placing_thread and placing_thread[0].startswith("signal-exec")

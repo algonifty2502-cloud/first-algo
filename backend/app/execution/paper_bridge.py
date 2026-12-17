@@ -112,6 +112,27 @@ def _invalidate_risk_cache(user_id: Optional[str]) -> None:
         _RISK_SETTINGS_CACHE.pop(user_id, None)
 
 
+def _strategy_level_price(setup: Any, exit_reason: Optional[str] = None) -> Optional[Decimal]:
+    """PAPER fill at the strategy's own level (zero slippage), or None when there is no such level.
+
+    Entry (Candle 3 breakout): the breakout trigger, C2 high.
+    Exit on stop loss: the SL level (C2 low). Exit on target: the target level.
+    Other exits (square-off, daily max loss, emergency, manual) keep the live rate.
+    """
+    if exit_reason is None:
+        level = getattr(setup, "entry_trigger_level", None)
+    elif exit_reason == "STOP_LOSS":
+        level = getattr(setup, "stop_loss_level", None)
+    elif exit_reason == "TARGET":
+        level = getattr(setup, "target_level", None)
+    else:
+        return None
+    if level is None:
+        return None
+    level = Decimal(str(level))
+    return level if level > 0 else None
+
+
 def resolve_live_option_price(
     symbol: str,
     user_id: Optional[str] = None,
@@ -253,6 +274,12 @@ def handle_strategy_signals(
     """
     setup = engine.setup
     background = background and db is None and _background_supported()
+
+    # LIVE: a valid setup gets its stop-limit BUY resting at C2 high (placed by the reconciler).
+    if setup.state == ThreeCandleState.WAITING_FOR_THIRD_CANDLE_BREAKOUT and side:
+        from app.execution import live_resting
+
+        live_resting.wake()
 
     # Guard: If data feed is not valid, block new entries but preserve existing positions
     if not setup.data_feed_valid and not setup.has_active_position:
@@ -520,8 +547,10 @@ def _execute_paper_entry(
         persist_strategy_setup(db, setup)
         return
 
-    # Fill at the selected strike's live rate of the signal tick (no artificial slippage).
-    simulated_fill_price = fill_price.quantize(Decimal("0.0001"))
+    # Zero slippage: a strategy breakout fills at exactly the breakout level (C2 high), not at the
+    # first sampled tick above it or the ask. Without a level (e.g. no setup) the live rate is used.
+    level_price = _strategy_level_price(setup) if setup.state == ThreeCandleState.ENTRY_TRIGGERED else None
+    simulated_fill_price = (level_price or fill_price).quantize(Decimal("0.0001"))
 
     # Check available virtual funds
     summary = portfolio_summary(db)
@@ -664,8 +693,10 @@ def _execute_paper_exit(
     if exit_price is None or exit_price <= 0:
         exit_price = position.average_entry_price
 
-    # Exit at the selected strike's live rate of the signal tick (no artificial slippage).
-    simulated_exit_price = max(Decimal("0.05"), exit_price).quantize(Decimal("0.0001"))
+    # Zero slippage: a stop loss exits at exactly the SL level and a target at exactly the target
+    # level. Square-off, daily max loss and manual exits keep the live rate of the moment.
+    level_price = _strategy_level_price(setup, exit_reason)
+    simulated_exit_price = max(Decimal("0.05"), level_price or exit_price).quantize(Decimal("0.0001"))
 
     client_order_id = f"PAPER-SELL-{exit_reason}-{setup.setup_id[:8]}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
     trigger_nifty_price = setup.last_tick_price
@@ -774,7 +805,7 @@ def _routed_adapter(broker_reg: Any) -> Any:
         return None
 
 
-def _final_order_state(adapter: Any, order_id: str) -> Any:
+def _final_order_state(adapter: Any, order_id: str, variety: str = "NORMAL") -> Any:
     """Wait for the broker to finalise the order; cancel it if it is still open after the timeout."""
     from app.broker.base import OrderStatus
 
@@ -784,7 +815,10 @@ def _final_order_state(adapter: Any, order_id: str) -> Any:
     if final is not None and final.order_status in (OrderStatus.SUBMITTED, OrderStatus.PENDING, OrderStatus.PARTIALLY_FILLED):
         logger.warning("Live order %s still open after %ss; cancelling remainder.", order_id, _LIVE_CONFIRM_TIMEOUT_SECONDS)
         if hasattr(adapter, "cancel_live_order"):
-            adapter.cancel_live_order(order_id)
+            try:
+                adapter.cancel_live_order(order_id, variety=variety)
+            except TypeError:
+                adapter.cancel_live_order(order_id)
         final = adapter.wait_for_order_final(order_id, timeout_seconds=3.0) or final
     return final
 
@@ -861,20 +895,40 @@ def _execute_live_entry(
         persist_strategy_setup(db, setup)
         return
 
+    from app.execution import live_resting
+
+    # Exact price: the stop-limit BUY already resting at C2 high takes this breakout. Without one,
+    # a LIMIT BUY at C2 high (never above it); it is cancelled if it does not fill in time.
+    resting = live_resting.take_entry(uid, option_side, setup.setup_id) if uid else None
+    cancel_variety = "NORMAL"
+    limit_price = live_resting.tick_down(setup.entry_trigger_level) if setup.entry_trigger_level else None
     req = BrokerOrderRequest(
         trading_symbol=target_symbol,
         symbol_token=_symbol_token(target_symbol, binding),
         exchange="NFO",
         side=OrderSide.BUY,
         quantity=quantity,
-        price=ref_price,
-        order_type=OrderType.MARKET,
+        price=limit_price or ref_price,
+        order_type=OrderType.LIMIT if limit_price else OrderType.MARKET,
         product_type=OrderProduct.MIS,
         client_order_id=f"ALGO{option_side}{setup.setup_id[:8]}",
     )
     try:
         broker_reg = get_user_broker_registry(uid, db=db)
-        resp = broker_reg.route_strategy_order(req)
+        if resting is not None:
+            from app.broker.base import BrokerOrderResponse, BrokerType
+
+            quantity = resting.quantity
+            ref_price = resting.price
+            cancel_variety = resting.variety
+            resp = BrokerOrderResponse(
+                broker=BrokerType(broker_reg.selected_broker.value), order_id=resting.order_id,
+                client_order_id="", trading_symbol=target_symbol, side=OrderSide.BUY,
+                order_status=OrderStatus.SUBMITTED, requested_quantity=quantity, filled_quantity=0,
+                average_fill_price=None, status_message="Resting stop-limit BUY at C2 high", is_live=True,
+            )
+        else:
+            resp = broker_reg.route_strategy_order(req)
     except Exception as exc:
         logger.error("Live BUY submission failed for %s: %s", target_symbol, exc)
         setup.status_message = f"Live BUY order rejected ({target_symbol}): {exc}"
@@ -909,7 +963,7 @@ def _execute_live_entry(
     order_id = resp.order_id
 
     def _confirm() -> None:
-        final = _final_order_state(adapter, order_id)
+        final = _final_order_state(adapter, order_id, variety=cancel_variety)
         held = _broker_net_qty(adapter, target_symbol) if final is None else None
 
         def _apply(session) -> None:
@@ -934,12 +988,18 @@ def _execute_live_entry(
                 )
                 logger.warning("LIVE BUY FILLED: %s x%s @ ₹%s (SL %s / Target %s)",
                                target_symbol, filled, avg, setup.stop_loss_level, setup.target_level)
+                # Exact-price target: a LIMIT SELL rests at the target right away.
+                if uid:
+                    try:
+                        live_resting.place_target(uid, option_side, setup, target_symbol, filled)
+                    except Exception as tgt_exc:
+                        logger.error("Target LIMIT SELL placement failed for %s: %s", target_symbol, tgt_exc)
             else:
                 reason = (final.status_message if final is not None else "") or (
                     final.order_status.value if final is not None else "not filled")
                 setup.state = ThreeCandleState.INVALIDATED
-                setup.invalidation_reason = f"Live BUY not filled: {reason}"
-                setup.status_message = f"Live BUY {target_symbol} not filled ({reason})"
+                setup.invalidation_reason = f"Live BUY not filled at ₹{ref_price} (never bought above C2 high): {reason}"
+                setup.status_message = f"Live BUY {target_symbol} not filled at ₹{ref_price} ({reason})"
                 record_event(session, category="live_execution", event="live_order_rejected", severity="ERROR",
                              message=setup.status_message, instrument_identifier=target_symbol,
                              details={"order_id": order_id})
@@ -986,6 +1046,24 @@ def submit_live_exit(
     exit_ref, _ = resolve_live_option_price(
         symbol, user_id=uid, setup_premium=setup.option_live_premium, tick=tick, is_exit=True, db=db,
     )
+
+    # The resting target LIMIT SELL is resolved first: on a target exit it is the fill (exact price);
+    # on any other exit it is cancelled before the market SELL, so the position is never sold twice.
+    if is_live and uid:
+        from app.broker.base import OrderStatus
+        from app.execution import live_resting
+
+        tgt_order, tgt_final = live_resting.settle_target_before_exit(uid, option_side, adapter, exit_reason)
+        if tgt_order is not None and tgt_final is not None and tgt_final.order_status == OrderStatus.FILLED:
+            avg = tgt_final.average_fill_price or tgt_order.price
+            engine.record_exit_order_submitted(tgt_order.order_id)
+            engine.record_exit_fill(Decimal(str(avg)))
+            record_event(db, category="live_execution", event="live_exit_filled",
+                         message=f"Live target LIMIT SELL filled: {symbol} x{tgt_final.filled_quantity} @ ₹{avg}",
+                         instrument_identifier=symbol, details={"order_id": tgt_order.order_id, "exit_reason": "TARGET"})
+            persist_strategy_setup(db, setup)
+            _invalidate_risk_cache(uid)
+            return {"status": "FILLED", "quantity": tgt_final.filled_quantity, "price": avg, "order_id": tgt_order.order_id}
 
     held = _broker_net_qty(adapter, symbol) if is_live else None
     if held is not None and held <= 0:
