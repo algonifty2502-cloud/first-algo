@@ -130,11 +130,14 @@ def resolve_strict_live_exit_price(
         inst = live_option_service.get_instrument_by_symbol(symbol)
         if inst and inst.get("token"):
             token = str(inst["token"])
-        feed_px = angel_one_feed.last_ltp.get(symbol)
-        if (feed_px is None or Decimal(str(feed_px)) <= 0) and token:
-            feed_px = angel_one_feed.last_ltp.get(token)
+        # Only this contract's own tick counts, timed by its own arrival. (The feed's last_tick_at
+        # belongs to whichever token ticked last, usually the NIFTY index, so it says nothing about
+        # how old this contract's price is; a price stored under the symbol name by an earlier REST
+        # quote has no tick time at all and is never treated as live.)
+        feed_px = angel_one_feed.last_ltp.get(token) if token else None
         if feed_px is not None and Decimal(str(feed_px)) > 0:
-            candidates.append((Decimal(str(feed_px)), _aware(getattr(angel_one_feed, "last_tick_at", None)), "LIVE_FEED"))
+            tick_at = getattr(angel_one_feed, "last_tick_at_by_token", {}).get(token)
+            candidates.append((Decimal(str(feed_px)), _aware(tick_at), "LIVE_FEED"))
     except Exception:
         pass
 
@@ -162,6 +165,7 @@ def resolve_strict_live_exit_price(
                     if px > 0:
                         angel_one_feed.last_ltp[token] = px
                         angel_one_feed.last_ltp[symbol] = px
+                        getattr(angel_one_feed, "last_tick_at_by_token", {})[token] = datetime.now(timezone.utc)
                         return px, "ANGEL_ONE_LTP"
         except Exception as exc:
             logger.warning("Square-off LTP fetch failed for %s (%s): %s", symbol, token, exc)

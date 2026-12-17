@@ -364,3 +364,65 @@ def test_emergency_stop_turns_persisted_algo_switch_off(monkeypatch):
         clear_user_broker_registry(uid)
         square_off.clear_user_risk_state(uid)
         engine.dispose()
+
+
+def _feed_state(monkeypatch, *, token_px=None, token_age=None, symbol_px=None, index_fresh=True):
+    """Feed state like 15:29 on 17 Dec: a stale price under the contract name, the NIFTY index ticking."""
+    from datetime import timedelta
+
+    from app.market_data.angel_one_feed import angel_one_feed
+    from app.options.live_market_service import live_option_service
+
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(angel_one_feed, "last_ltp", {})
+    monkeypatch.setattr(angel_one_feed, "last_tick_at_by_token", {})
+    monkeypatch.setattr(angel_one_feed, "last_tick_at", now if index_fresh else None)
+    monkeypatch.setattr(live_option_service, "get_instrument_by_symbol",
+                        lambda sym: {"symbol": sym, "token": "777001"} if sym == "NIFTY22DEC2625750CE" else None)
+    angel_one_feed.last_ltp["26000"] = Decimal("25700")
+    if symbol_px is not None:
+        angel_one_feed.last_ltp["NIFTY22DEC2625750CE"] = Decimal(symbol_px)  # old REST quote
+    if token_px is not None:
+        angel_one_feed.last_ltp["777001"] = Decimal(token_px)
+        angel_one_feed.last_tick_at_by_token["777001"] = now - timedelta(seconds=token_age or 0)
+    candle_aggregator._last_ltp.pop("NIFTY22DEC2625750CE", None)
+    candle_aggregator._last_tick_time.pop("NIFTY22DEC2625750CE", None)
+
+
+def test_square_off_uses_the_contracts_own_fresh_tick_not_a_stale_named_price(monkeypatch):
+    _feed_state(monkeypatch, token_px="115.25", token_age=1, symbol_px="89.65")
+    px, source = square_off.resolve_strict_live_exit_price("NIFTY22DEC2625750CE", None, None)
+    assert (px, source) == (Decimal("115.25"), "LIVE_FEED")
+
+
+def test_square_off_never_treats_a_stale_named_price_as_live(monkeypatch):
+    # Only the old 89.65 under the contract name; the NIFTY index tick is fresh. Before the fix this
+    # returned 89.65 as "LIVE_FEED". Now it is not a live price at all.
+    _feed_state(monkeypatch, symbol_px="89.65")
+    px, source = square_off.resolve_strict_live_exit_price("NIFTY22DEC2625750CE", None, None)
+    assert px is None and source == "UNAVAILABLE"
+
+
+def test_square_off_asks_angel_one_when_the_contract_tick_is_old(monkeypatch):
+    from app.broker.base import BrokerType
+    from app.broker.registry import get_user_broker_registry
+
+    _feed_state(monkeypatch, token_px="89.65", token_age=600, symbol_px="89.65")
+    reg = get_user_broker_registry("sq-ltp-user")
+    adapter = reg.get_adapter(BrokerType.ANGEL_ONE)
+    monkeypatch.setattr(adapter, "_connected", True)
+    monkeypatch.setattr(adapter, "_live_authenticated", True)
+    monkeypatch.setattr(adapter, "fetch_quote", lambda **kw: {"data": {"fetched": [{"ltp": 115.25}]}})
+    try:
+        px, source = square_off.resolve_strict_live_exit_price("NIFTY22DEC2625750CE", "sq-ltp-user", None)
+    finally:
+        clear_user_broker_registry("sq-ltp-user")
+    assert (px, source) == (Decimal("115.25"), "ANGEL_ONE_LTP")
+
+
+def test_paper_exit_price_also_ignores_stale_named_price(monkeypatch):
+    from app.execution.paper_bridge import resolve_live_option_price
+
+    _feed_state(monkeypatch, token_px="115.25", token_age=1, symbol_px="89.65")
+    px, _ = resolve_live_option_price("NIFTY22DEC2625750CE")
+    assert px == Decimal("115.25")

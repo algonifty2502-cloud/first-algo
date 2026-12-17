@@ -175,18 +175,15 @@ def resolve_live_option_price(
         from app.market_data.angel_one_feed import angel_one_feed
         from app.options.live_market_service import live_option_service
 
-        sym_ltp = angel_one_feed.last_ltp.get(symbol)
-        if sym_ltp is not None and sym_ltp > 0:
-            feed_ltp = Decimal(sym_ltp)
-            feed_at = angel_one_feed.last_tick_at
+        # Only this contract's own tick, timed by its own arrival (the feed-wide last_tick_at is
+        # whichever token ticked last, usually the NIFTY index, and says nothing about this price).
         inst = live_option_service.get_instrument_by_symbol(symbol)
         if inst and inst.get("token"):
             tok = str(inst["token"])
-            if feed_ltp is None:
-                tok_ltp = angel_one_feed.last_ltp.get(tok)
-                if tok_ltp is not None and tok_ltp > 0:
-                    feed_ltp = Decimal(tok_ltp)
-                    feed_at = angel_one_feed.last_tick_at
+            tok_ltp = angel_one_feed.last_ltp.get(tok)
+            if tok_ltp is not None and tok_ltp > 0:
+                feed_ltp = Decimal(tok_ltp)
+                feed_at = getattr(angel_one_feed, "last_tick_at_by_token", {}).get(tok)
     except Exception:
         pass
 
@@ -220,6 +217,7 @@ def resolve_live_option_price(
                     if live_px > 0:
                         angel_one_feed.last_ltp[tok] = live_px
                         angel_one_feed.last_ltp[symbol] = live_px
+                        getattr(angel_one_feed, "last_tick_at_by_token", {})[tok] = datetime.now(timezone.utc)
                         return live_px, True
         except Exception as exc:
             logger.debug("Live quote lookup failed for %s (%s): %s", symbol, tok, exc)

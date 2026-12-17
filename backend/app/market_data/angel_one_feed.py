@@ -115,6 +115,8 @@ class AngelOneFeed:
         self.last_tick_at: Optional[datetime] = None
         self.total_ticks_received = 0
         self.last_ltp: dict[str, Decimal] = {}
+        # When each token's own last tick arrived (last_tick_at is the newest tick of ANY token).
+        self.last_tick_at_by_token: dict[str, datetime] = {}
 
     # ------------------------------------------------------------------
     # Configuration
@@ -266,6 +268,7 @@ class AngelOneFeed:
                         exchange_timestamp=now_utc,
                     )
                     self.last_ltp[tok] = cur_opt
+                    self.last_tick_at_by_token[tok] = now_utc
                     for cb in list(self._callbacks):
                         try:
                             cb(opt_tick)
@@ -443,6 +446,7 @@ class AngelOneFeed:
             self.last_tick_at = tick.received_at
             self.total_ticks_received += 1
             self.last_ltp[tick.token] = tick.last_traded_price
+            self.last_tick_at_by_token[tick.token] = tick.received_at
 
             for cb in self._callbacks:
                 try:
