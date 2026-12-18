@@ -203,10 +203,10 @@ def test_exit_tick_is_queued_not_dropped_while_the_side_is_busy(live_user, monke
     lock = paper_bridge._get_exec_lock(uid, "CE")
     assert lock.acquire(timeout=5)
     try:
-        fake.fill_price = Decimal("89.90")
-        fake.trade("89.90")
-        eng.process_tick(Decimal("89.90"), ts + timedelta(seconds=30))
-        handle_strategy_signals(eng, _tick("89.90", ts + timedelta(seconds=30)), user_id=uid, side="CE", lots=2)
+        fake.fill_price = Decimal("89.40")
+        fake.trade("89.40")
+        eng.process_tick(Decimal("89.40"), ts + timedelta(seconds=30))
+        handle_strategy_signals(eng, _tick("89.40", ts + timedelta(seconds=30)), user_id=uid, side="CE", lots=2)
         assert eng.setup.state == ThreeCandleState.STOP_LOSS_TRIGGERED  # busy: nothing sent yet
     finally:
         lock.release()

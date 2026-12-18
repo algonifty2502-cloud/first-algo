@@ -1,4 +1,4 @@
-"""PAPER fills at exactly the strategy's levels: entry = C2 high, SL exit = C2 low, target exit = target."""
+"""PAPER fills at exactly the strategy's levels: entry = C2 high, SL exit = C2 low - 0.50, target exit = target."""
 from __future__ import annotations
 
 from datetime import timedelta
@@ -39,16 +39,16 @@ def test_stop_loss_exits_at_exactly_the_sl_level(dual_user):
     from app.strategy.user_strategy_registry import get_user_dual_strategy_engines
 
     user_id, factory = dual_user
-    _run_setup("PE")  # C2 high 119.00, C2 low (SL) 113.00
-    _tick(PE_TOK, "112.50", T_C3 + timedelta(seconds=5))  # gaps below SL; bid 112.40
+    _run_setup("PE")  # C2 high 119.00, C2 low 113.00 -> SL 112.50
+    _tick(PE_TOK, "111.90", T_C3 + timedelta(seconds=5))  # breaks the SL (within 1%); bid 111.80
     assert get_user_dual_strategy_engines(user_id)["PE"].setup.state == ThreeCandleState.POSITION_CLOSED
     assert _orders(factory, user_id, PE_SYM) == [
         ("BUY", Decimal("119.0000"), None),
-        ("SELL", Decimal("113.0000"), "STOP_LOSS"),
+        ("SELL", Decimal("112.5000"), "STOP_LOSS"),
     ]
     trade = _trade(factory, user_id, PE_SYM)
-    assert Decimal(trade.average_entry_price) == Decimal("119") and Decimal(trade.average_exit_price) == Decimal("113")
-    assert Decimal(trade.gross_realized_pnl) == Decimal("-6") * 65
+    assert Decimal(trade.average_entry_price) == Decimal("119") and Decimal(trade.average_exit_price) == Decimal("112.5")
+    assert Decimal(trade.gross_realized_pnl) == Decimal("-6.5") * 65
 
 
 def test_target_exits_at_exactly_the_target_level(dual_user):

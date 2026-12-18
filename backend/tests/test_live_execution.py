@@ -200,7 +200,7 @@ def _build_setup_and_breakout(uid, eng, fake=None):
     eng.process_candle(CandleData(open=Decimal("92"), high=Decimal("105"), low=Decimal("90"), close=Decimal("104"),
                                   timestamp=t0 + timedelta(minutes=5)))
     assert eng.setup.state == ThreeCandleState.WAITING_FOR_THIRD_CANDLE_BREAKOUT
-    assert eng.setup.stop_loss_level == Decimal("90")
+    assert eng.setup.stop_loss_level == Decimal("89.50")  # C2 low 90 - 0.50
     assert eng.setup.target_level == Decimal("117.00")  # 105 + (105-90)*0.8
     ts = t0 + timedelta(minutes=10, seconds=5)
     if fake is not None:
@@ -232,12 +232,12 @@ def test_live_breakout_buy_then_stop_loss_sell_go_to_broker(live_user):
     tgt = fake.placed[1]
     assert tgt["transactiontype"] == "SELL" and tgt["ordertype"] == "LIMIT" and Decimal(tgt["price"]) == Decimal("117")
 
-    # Stop loss (SL-M): live strike rate falls strictly below C2 low (90)
-    fake.fill_price = Decimal("89.95")
-    fake.trade("89.95")
-    eng.process_tick(Decimal("89.95"), ts + timedelta(seconds=30))
+    # Stop loss (SL-M): live strike rate falls strictly below the SL (89.50 = C2 low 90 - 0.50)
+    fake.fill_price = Decimal("89.45")
+    fake.trade("89.45")
+    eng.process_tick(Decimal("89.45"), ts + timedelta(seconds=30))
     assert eng.setup.state == ThreeCandleState.STOP_LOSS_TRIGGERED
-    handle_strategy_signals(eng, _tick("89.95", ts + timedelta(seconds=30)), user_id=uid, side="CE", lots=2)
+    handle_strategy_signals(eng, _tick("89.45", ts + timedelta(seconds=30)), user_id=uid, side="CE", lots=2)
 
     # The resting target is cancelled first, then one MARKET SELL of the held quantity.
     assert ("ORD2", "NORMAL") in fake.cancelled

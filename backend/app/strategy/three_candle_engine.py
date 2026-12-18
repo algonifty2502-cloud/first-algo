@@ -41,6 +41,10 @@ from uuid import uuid4
 logger = logging.getLogger(__name__)
 
 
+# Stop loss sits this many points below the Candle 2 low (buffer against a marginal low break).
+SL_BUFFER_POINTS = Decimal("0.50")
+
+
 class ThreeCandleState(StrEnum):
     IDLE = "IDLE"
     FIRST_RED_CANDLE_DETECTED = "FIRST_RED_CANDLE_DETECTED"
@@ -241,7 +245,7 @@ class ThreeCandleStrategyEngine:
             s.c2_forming = False
             s.c2_low_broken = True
             s.entry_trigger_level = candle.high
-            s.stop_loss_level = candle.low
+            s.stop_loss_level = candle.low - SL_BUFFER_POINTS  # C2 low minus a 0.50-point buffer
             s.c2_range = candle.high - candle.low
             s.target_points = (s.c2_range * Decimal("0.80")).quantize(Decimal("0.05"))
             s.target_level = (candle.high + s.target_points).quantize(Decimal("0.05"))

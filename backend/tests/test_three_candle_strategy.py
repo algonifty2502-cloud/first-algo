@@ -65,7 +65,7 @@ def test_01_valid_setup_generates_entry():
     engine.process_candle(c2)
     assert engine.setup.state == ThreeCandleState.WAITING_FOR_THIRD_CANDLE_BREAKOUT
     assert engine.setup.entry_trigger_level == Decimal("24510")
-    assert engine.setup.stop_loss_level == Decimal("24440")
+    assert engine.setup.stop_loss_level == Decimal("24439.50")  # C2 low 24440 - 0.50 buffer
 
     # C3: Live tick strictly breaks C2 High
     t2 = t1 + timedelta(minutes=5)
@@ -209,10 +209,10 @@ def test_07_stop_loss_on_underlying():
     # Position is opened
     engine.record_entry_fill(fill_price=Decimal("125.50"), quantity=25)
     assert engine.setup.state == ThreeCandleState.POSITION_OPEN
-    assert engine.setup.stop_loss_level == Decimal("24430")
+    assert engine.setup.stop_loss_level == Decimal("24429.50")  # C2 low 24430 - 0.50 buffer
 
-    # Underlying tick drops strictly below C2 Low (24429.50 < 24430)
-    engine.process_tick(Decimal("24429.50"), t1 + timedelta(minutes=8))
+    # Underlying tick drops strictly below the SL (24429.00 < 24429.50 = C2 low - 0.50)
+    engine.process_tick(Decimal("24429.00"), t1 + timedelta(minutes=8))
     assert engine.setup.state == ThreeCandleState.STOP_LOSS_TRIGGERED
 
 
@@ -310,7 +310,7 @@ def test_11_backend_restart_recovery(db_session: Session):
 
     assert recovered_engine.setup.state == ThreeCandleState.WAITING_FOR_THIRD_CANDLE_BREAKOUT
     assert recovered_engine.setup.entry_trigger_level == Decimal("24510")
-    assert recovered_engine.setup.stop_loss_level == Decimal("24430")
+    assert recovered_engine.setup.stop_loss_level == Decimal("24429.50")
     assert recovered_engine.setup.c1.high == Decimal("24520")
     assert recovered_engine.setup.c2.low == Decimal("24430")
     assert recovered_engine.setup.selected_contract_id == "NIFTY26DEC24500CE"
@@ -337,7 +337,7 @@ def test_12_dynamic_target_and_sl_calculation():
     engine.process_candle(c2)
 
     assert engine.setup.state == ThreeCandleState.WAITING_FOR_THIRD_CANDLE_BREAKOUT
-    assert engine.setup.stop_loss_level == Decimal("24880")  # C2 Low
+    assert engine.setup.stop_loss_level == Decimal("24879.50")  # C2 Low - 0.50 buffer
     assert engine.setup.c2_range == Decimal("80")
     assert engine.setup.target_points == Decimal("64.00")
     assert engine.setup.target_level == Decimal("25024.00")
@@ -486,8 +486,8 @@ def test_13_simultaneous_ce_pe_live_ticks_buy_and_immediate_sl_exit(monkeypatch)
         dual = get_user_dual_strategy_engines(user_id)
         assert dual["CE"].setup.state == ThreeCandleState.POSITION_OPEN
         assert dual["PE"].setup.state == ThreeCandleState.POSITION_OPEN
-        assert dual["CE"].setup.stop_loss_level == Decimal("143.00")
-        assert dual["PE"].setup.stop_loss_level == Decimal("113.00")
+        assert dual["CE"].setup.stop_loss_level == Decimal("142.50")
+        assert dual["PE"].setup.stop_loss_level == Decimal("112.50")
 
         with factory() as session:
             session.info["user_id"] = user_id
@@ -495,13 +495,13 @@ def test_13_simultaneous_ce_pe_live_ticks_buy_and_immediate_sl_exit(monkeypatch)
             assert {p.instrument_identifier for p in open_positions} == {ce_sym, pe_sym}
             assert {p.slot_id for p in open_positions} == {1, 2}
 
-        # Immediate Stop Loss hit ONLY on PE (112.50 < 113.00 C2_LOW)
+        # Immediate Stop Loss hit ONLY on PE (112.00 < 112.50 = C2_LOW 113.00 - 0.50)
         _strategy_tick_dispatcher(LiveTick(
             token=pe_tok,
             exchange_type=2,
-            last_traded_price=Decimal("112.50"),
-            best_bid=Decimal("112.40"),
-            best_ask=Decimal("112.60"),
+            last_traded_price=Decimal("112.00"),
+            best_bid=Decimal("111.90"),
+            best_ask=Decimal("112.10"),
             exchange_timestamp=t_c3 + timedelta(seconds=5),
         ))
 
@@ -763,7 +763,7 @@ def test_red_candle_that_invalidates_c2_becomes_new_c1():
     engine.process_candle(bar(2, "172.25", "176.55", "164.70", "172.30"))  # valid green C2
     assert engine.setup.state == ThreeCandleState.WAITING_FOR_THIRD_CANDLE_BREAKOUT
     assert engine.setup.entry_trigger_level == Decimal("176.55")
-    assert engine.setup.stop_loss_level == Decimal("164.70")
+    assert engine.setup.stop_loss_level == Decimal("164.20")
 
 
 def test_green_candle_that_invalidates_c2_does_not_start_setup():

@@ -84,7 +84,7 @@ def test_levels_come_from_angel_candles_not_ticks(angel):
     assert (s.c1.open, s.c1.high, s.c1.low, s.c1.close) == (Decimal("150.05"), Decimal("152.7"), Decimal("144.55"), Decimal("146"))
     assert (s.c2.high, s.c2.low) == (Decimal("150.4"), Decimal("142.95"))
     assert s.entry_trigger_level == Decimal("150.4")
-    assert s.stop_loss_level == Decimal("142.95")
+    assert s.stop_loss_level == Decimal("142.45")  # official C2 low 142.95 - 0.50
     # 150.30 would have been a breakout against the tick candle (150.00) but is not against 150.40.
     assert s.state == ThreeCandleState.WAITING_FOR_THIRD_CANDLE_BREAKOUT
     assert _open_symbols(factory, user_id) == set()
@@ -251,7 +251,7 @@ def test_target_spike_missed_by_ticks_exits_at_the_target(angel):
 def test_entry_candle_dip_below_sl_is_not_an_exit(angel):
     user_id, factory, fake = angel
     eng = _open_ce_position(user_id)
-    # Low under the SL (142.95) in the SAME candle the position was bought: may be before the entry.
+    # Low under the SL (142.45) in the SAME candle the position was bought: may be before the entry.
     fake.bars["2026-12-07 09:25"] = {"open": 149.00, "high": 152.00, "low": 142.00, "close": 151.00}
     _tick(CE_TOK, "151.00", T_C3 + timedelta(minutes=5))
     time.sleep(0.5)
@@ -262,7 +262,7 @@ def test_later_candle_breaking_sl_exits_at_the_sl(angel):
     user_id, factory, fake = angel
     eng = _open_ce_position(user_id)
     fake.bars["2026-12-07 09:25"] = {"open": 149.00, "high": 152.00, "low": 148.00, "close": 151.00}
-    fake.bars["2026-12-07 09:30"] = {"open": 151.00, "high": 151.50, "low": 142.50, "close": 145.00}
+    fake.bars["2026-12-07 09:30"] = {"open": 151.00, "high": 151.50, "low": 142.00, "close": 145.00}
     _tick(CE_TOK, "151.00", T_C3 + timedelta(minutes=5))
-    _tick(CE_TOK, "145.00", T_C3 + timedelta(minutes=10))  # closes 09:30; ticks never went under 142.95
+    _tick(CE_TOK, "145.00", T_C3 + timedelta(minutes=10))  # closes 09:30; ticks never went under the 142.45 SL
     assert _wait_state(eng, ThreeCandleState.POSITION_CLOSED)

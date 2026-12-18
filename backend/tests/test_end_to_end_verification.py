@@ -234,11 +234,11 @@ def test_strategy_dynamic_stop_loss_and_target_formula():
     # Range = 25020 - 24920 = 100 pts
     # Target points = 100 * 0.80 = 80 pts
     # Target level = 25020 + 80 = 25100 pts
-    # Stop loss level = 24920 pts (C2 Low)
+    # Stop loss level = 24919.50 pts (C2 Low 24920 - 0.50 buffer)
     c2 = CandleData(open=Decimal("24930"), high=Decimal("25020"), low=Decimal("24920"), close=Decimal("25000"), timestamp=t1)
     engine.process_candle(c2)
 
-    assert engine.setup.stop_loss_level == Decimal("24920")
+    assert engine.setup.stop_loss_level == Decimal("24919.50")
     assert engine.setup.c2_range == Decimal("100")
     assert engine.setup.target_points == Decimal("80.00")
     assert engine.setup.target_level == Decimal("25100.00")
@@ -246,8 +246,8 @@ def test_strategy_dynamic_stop_loss_and_target_formula():
     # Enter position
     engine.record_entry_fill(fill_price=Decimal("120.00"), quantity=65)
 
-    # Tick drops below SL (24919.50 < 24920) -> SL triggered
-    engine.process_tick(Decimal("24919.50"), t1 + timedelta(minutes=7))
+    # Tick drops below SL (24919.00 < 24919.50) -> SL triggered
+    engine.process_tick(Decimal("24919.00"), t1 + timedelta(minutes=7))
     assert engine.setup.state == ThreeCandleState.STOP_LOSS_TRIGGERED
 
 

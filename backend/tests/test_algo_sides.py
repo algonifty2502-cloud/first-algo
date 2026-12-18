@@ -183,8 +183,8 @@ def test_switching_off_mid_run_keeps_open_position_protected(dual_user):
 
     dual = get_user_dual_strategy_engines(user_id)
     assert dual["PE"].setup.state == ThreeCandleState.POSITION_OPEN  # not closed by the switch
-    # PE stop loss still fires while PE is OFF.
-    _tick(PE_TOK, "112.50", T_C3 + timedelta(seconds=5))
+    # PE stop loss still fires while PE is OFF (112.00 < SL 112.50 = C2 low 113.00 - 0.50).
+    _tick(PE_TOK, "112.00", T_C3 + timedelta(seconds=5))
     assert dual["PE"].setup.state == ThreeCandleState.POSITION_CLOSED
     assert _open_symbols(factory, user_id) == {CE_SYM}
 
