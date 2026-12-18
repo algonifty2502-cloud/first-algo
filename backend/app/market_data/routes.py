@@ -206,6 +206,11 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
 
                     lots = max(1, int(meta.get("lots", 1)))
 
+                    # PAPER position open at a bucket close: check the official candle for a target /
+                    # SL touch the sampled ticks may have missed (runs in the background).
+                    if completed_bar is not None and side_engine.setup.has_active_position and bound_token:
+                        official_candles.check_open_position_candle(user_id, side, side_engine, bound_token, completed_bar)
+
                     # Leg waiting for Angel One's official candle: keep this tick for replay.
                     if official_candles.buffer_if_held(user_id, side, tick):
                         continue

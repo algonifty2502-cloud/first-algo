@@ -58,19 +58,44 @@ def leg_gate(user_id: str, side: str) -> LegGate:
 
 
 def clear_gates() -> None:
+    """Tests: forget held legs and cached official candles."""
     with _GATES_LOCK:
         _GATES.clear()
+    with _CANDLE_CACHE_LOCK:
+        _CANDLE_CACHE.clear()
+
+
+def _is_live_session(adapter: Any) -> bool:
+    return bool(
+        adapter is not None
+        and getattr(adapter, "_connected", False)
+        and getattr(adapter, "_live_authenticated", False)
+        and not str(getattr(adapter, "_jwt_token", "") or "").startswith("ao_sim_")
+    )
 
 
 def _live_adapter(user_id: str):
-    """The user's authenticated Angel One adapter, or None."""
+    """An authenticated Angel One session to read market candles with: the user's own, else any
+    other connected user's (candles are the same market data for everyone). None if there is none."""
     from app.broker.base import BrokerType
-    from app.broker.registry import get_user_broker_registry
+    from app.broker import registry as broker_registry
 
-    adapter = get_user_broker_registry(user_id).get_adapter(BrokerType.ANGEL_ONE)
-    if not getattr(adapter, "_connected", False) or not getattr(adapter, "_live_authenticated", False):
-        return None
-    return adapter
+    try:
+        own = broker_registry.get_user_broker_registry(user_id).get_adapter(BrokerType.ANGEL_ONE)
+    except Exception:
+        own = None
+    if _is_live_session(own):
+        return own
+    with broker_registry._REGISTRY_LOCK:
+        registries = list(broker_registry._user_broker_registries.values())
+    for reg in registries:
+        try:
+            adapter = reg.get_adapter(BrokerType.ANGEL_ONE)
+        except Exception:
+            continue
+        if _is_live_session(adapter):
+            return adapter
+    return None
 
 
 def source_available(user_id: str) -> bool:
@@ -100,6 +125,39 @@ def _parse_ts(raw: Any) -> Optional[datetime]:
     except ValueError:
         return None
     return ts if ts.tzinfo else ts.replace(tzinfo=IST)
+
+
+_CANDLE_CACHE: dict[tuple[str, str], Any] = {}
+_CANDLE_CACHE_LOCK = threading.Lock()
+_CANDLE_CACHE_MAX = 500
+
+
+def _cached(token: str, bucket_start: datetime):
+    with _CANDLE_CACHE_LOCK:
+        return _CANDLE_CACHE.get((str(token), bucket_start.astimezone(timezone.utc).isoformat()))
+
+
+def _remember(token: str, bucket_start: datetime, candle: Any) -> None:
+    with _CANDLE_CACHE_LOCK:
+        if len(_CANDLE_CACHE) >= _CANDLE_CACHE_MAX:
+            for key in list(_CANDLE_CACHE)[: _CANDLE_CACHE_MAX // 2]:
+                _CANDLE_CACHE.pop(key, None)
+        _CANDLE_CACHE[(str(token), bucket_start.astimezone(timezone.utc).isoformat())] = candle
+
+
+def official_candle_for(user_id: str, token: str, bucket_start: datetime):
+    """The official candle for this bucket: from the shared cache (every user and leg on the same
+    strike gets the same numbers, one Angel One call), else fetched once. None if not served yet."""
+    hit = _cached(token, bucket_start)
+    if hit is not None:
+        return hit
+    adapter = _live_adapter(user_id)
+    if adapter is None:
+        raise LookupError("no connected Angel One session")
+    candle = fetch_official_candle(adapter, token, bucket_start)
+    if candle is not None:
+        _remember(token, bucket_start, candle)
+    return candle
 
 
 def fetch_official_candle(adapter: Any, token: str, bucket_start: datetime, exchange: str = "NFO"):
@@ -159,14 +217,13 @@ def hold_for_official_candle(
             time.sleep(FIRST_FETCH_DELAY_SECONDS)
             while True:
                 try:
-                    adapter = _live_adapter(user_id)
-                    if adapter is None:
-                        source = "ticks (Angel One not connected)"
-                        break
-                    candle = fetch_official_candle(adapter, token, tick_candle.timestamp)
+                    candle = official_candle_for(user_id, token, tick_candle.timestamp)
                     if candle is not None:
                         source = "angel_one"
                         break
+                except LookupError:
+                    source = "ticks (no Angel One session connected)"
+                    break
                 except Exception as exc:
                     logger.warning("Official candle fetch failed for %s %s: %s", side, token, exc)
                 if time.monotonic() - started + RETRY_INTERVAL_SECONDS > DEADLINE_SECONDS:
@@ -204,3 +261,66 @@ def _release(gate: LegGate, candle: Any, closing_tick: Any, apply: Callable[[Any
                 apply(None, held)
             except Exception:
                 logger.exception("Replaying held tick failed")
+
+
+# ----------------------------------------------------------------- open positions (PAPER)
+
+
+def check_open_position_candle(user_id: str, side: str, engine: Any, token: str, tick_candle: Any) -> None:
+    """PAPER: when a 5-minute bucket closes with a position open, check Angel One's official candle.
+    Sampled LTP ticks can miss a short spike; if the official high reached the target (or the low
+    broke the SL), the exit is taken at that level, as a resting exchange order would have done.
+    LIVE needs no check: its target is a real LIMIT order at Angel One."""
+    setup_id = engine.setup.setup_id
+
+    def _run() -> None:
+        candle = None
+        started = time.monotonic()
+        time.sleep(FIRST_FETCH_DELAY_SECONDS)
+        while candle is None:
+            try:
+                candle = official_candle_for(user_id, token, tick_candle.timestamp)
+            except LookupError:
+                return  # no Angel One session: the ticks already did what they could
+            except Exception as exc:
+                logger.warning("Official candle fetch failed for %s %s: %s", side, token, exc)
+            if candle is None:
+                if time.monotonic() - started + RETRY_INTERVAL_SECONDS > DEADLINE_SECONDS:
+                    return
+                time.sleep(RETRY_INTERVAL_SECONDS)
+        try:
+            apply_candle_exit(user_id, side, engine, setup_id, candle)
+        except Exception:
+            logger.exception("Candle-close exit check failed for %s %s", user_id, side)
+
+    threading.Thread(target=_run, name=f"candle-exit-{side}-{token}", daemon=True).start()
+
+
+def apply_candle_exit(user_id: str, side: str, engine: Any, setup_id: str, candle: Any) -> Optional[str]:
+    """Exit the open PAPER position if the official candle touched its target or broke its SL.
+    Returns "TARGET" / "STOP_LOSS" when it did. Both in one candle: SL is assumed first (cautious).
+    In the candle the position was bought in, only the target counts: a dip below the SL could have
+    happened before the entry."""
+    from app.execution.paper_bridge import handle_strategy_signals, is_paper_trading_mode
+    from app.strategy.three_candle_engine import STATUS_MESSAGES, ThreeCandleState
+
+    s = engine.setup
+    if s.setup_id != setup_id or not s.has_active_position or s.state != ThreeCandleState.POSITION_OPEN:
+        return None
+    if not is_paper_trading_mode(user_id):
+        return None
+    entry_candle = s.c3_timestamp is not None and candle.timestamp <= s.c3_timestamp
+    hit_sl = (not entry_candle) and s.stop_loss_level is not None and candle.low < s.stop_loss_level
+    hit_target = s.target_level is not None and candle.high >= s.target_level
+    if hit_sl:
+        state, label = ThreeCandleState.STOP_LOSS_TRIGGERED, "STOP_LOSS"
+    elif hit_target:
+        state, label = ThreeCandleState.TARGET_TRIGGERED, "TARGET"
+    else:
+        return None
+    s.state = state
+    s.status_message = STATUS_MESSAGES[state]
+    logger.warning("%s %s: official candle %s (H %s / L %s) hit %s; exiting at the level",
+                   user_id, side, _ist_minute(candle.timestamp), candle.high, candle.low, label)
+    handle_strategy_signals(engine, None, user_id=user_id, side=side)
+    return label

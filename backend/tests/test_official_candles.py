@@ -134,11 +134,10 @@ def test_open_position_is_never_held(angel):
     _tick(CE_TOK, "150.50", T_C3)
     _settle(user_id)
     assert _open_symbols(factory, user_id) == {CE_SYM}
-    calls = len(fake.calls)
-    # Next bucket closes with the position open: SL acts on that very tick, no fetch, no hold.
+    # Next bucket closes with the position open: SL acts on that very tick, the leg is not held.
+    # (The official candle is still read in the background for a missed target / SL touch.)
     _tick(CE_TOK, "142.00", T_C3 + timedelta(minutes=5))
     assert official_candles.leg_gate(user_id, "CE").pending is False
-    assert len(fake.calls) == calls
     assert get_user_dual_strategy_engines(user_id)["CE"].setup.state == ThreeCandleState.POSITION_CLOSED
 
 
@@ -170,3 +169,100 @@ def test_fetch_returns_none_until_angel_serves_the_bucket():
             return {"status": True, "data": [["2026-12-14T12:50:00+05:30", 1, 2, 0.5, 1.5, 0]]}
 
     assert official_candles.fetch_official_candle(Empty(), "1", datetime(2026, 12, 14, 7, 25, tzinfo=timezone.utc)) is None
+
+
+# ----------------------------------------------------------------- A: any Angel session, shared cache
+
+
+def test_user_without_own_session_uses_another_connected_session(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.broker import registry as broker_registry
+
+    live = SimpleNamespace(_connected=True, _live_authenticated=True, _jwt_token="jwt")
+    sandbox = SimpleNamespace(_connected=True, _live_authenticated=False, _jwt_token="ao_sim_x")
+    own_reg = SimpleNamespace(get_adapter=lambda bt: sandbox)
+    other_reg = SimpleNamespace(get_adapter=lambda bt: live)
+    monkeypatch.setattr(broker_registry, "get_user_broker_registry", lambda uid, db=None: own_reg)
+    monkeypatch.setattr(broker_registry, "_user_broker_registries", {"me": own_reg, "other": other_reg})
+    assert official_candles._live_adapter("me") is live
+    monkeypatch.setattr(broker_registry, "_user_broker_registries", {"me": own_reg})
+    assert official_candles._live_adapter("me") is None
+
+
+def test_one_angel_call_serves_every_user_on_the_same_strike(monkeypatch):
+    from datetime import datetime, timezone
+
+    official_candles.clear_gates()
+    fake = FakeAngel()
+    monkeypatch.setattr(official_candles, "_live_adapter", lambda uid: fake)
+    bucket = datetime(2026, 12, 7, 3, 45, tzinfo=timezone.utc)  # 09:15 IST
+    a = official_candles.official_candle_for("user-a", "990101", bucket)
+    b = official_candles.official_candle_for("user-b", "990101", bucket)
+    assert a is b and (a.high, a.low) == (Decimal("152.7"), Decimal("144.55"))
+    assert len(fake.calls) == 1
+    official_candles.clear_gates()
+
+
+# ----------------------------------------------------------------- B: paper exit on the official candle
+
+
+def _open_ce_position(user_id):
+    from app.strategy.user_strategy_registry import get_user_dual_strategy_engines
+
+    _feed(("150.00", "152.00", "145.00", "146.00"), T_C1, user_id)
+    _feed(("144.00", "150.00", "143.00", "149.00"), T_C2, user_id)
+    _tick(CE_TOK, "150.45", T_C3)
+    _settle(user_id)
+    eng = get_user_dual_strategy_engines(user_id)["CE"]
+    assert eng.setup.state == ThreeCandleState.POSITION_OPEN
+    return eng
+
+
+def _wait_state(eng, state, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if eng.setup.state == state:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_target_spike_missed_by_ticks_exits_at_the_target(angel):
+    user_id, factory, fake = angel
+    eng = _open_ce_position(user_id)
+    target = eng.setup.target_level  # from official C2: 150.40 + 0.8 * 7.45 = 156.36
+    assert target == Decimal("156.36")
+    # The ticks of the breakout candle never reach the target, but Angel One's candle did (156.40).
+    fake.bars["2026-12-07 09:25"] = {"open": 149.00, "high": 156.40, "low": 148.50, "close": 153.00}
+    _tick(CE_TOK, "153.10", T_C3 + timedelta(seconds=20))
+    _tick(CE_TOK, "153.00", T_C3 + timedelta(minutes=5))  # closes the 09:25 bucket
+    assert _wait_state(eng, ThreeCandleState.POSITION_CLOSED)
+    from sqlalchemy import select
+
+    from app.execution.models import PaperOrderRecord
+
+    with factory() as s:
+        s.info["user_id"] = user_id
+        sell = s.scalar(select(PaperOrderRecord).where(PaperOrderRecord.side == "SELL"))
+    assert sell.exit_reason == "TARGET" and Decimal(sell.average_fill_price) == Decimal("156.36")
+
+
+def test_entry_candle_dip_below_sl_is_not_an_exit(angel):
+    user_id, factory, fake = angel
+    eng = _open_ce_position(user_id)
+    # Low under the SL (142.95) in the SAME candle the position was bought: may be before the entry.
+    fake.bars["2026-12-07 09:25"] = {"open": 149.00, "high": 152.00, "low": 142.00, "close": 151.00}
+    _tick(CE_TOK, "151.00", T_C3 + timedelta(minutes=5))
+    time.sleep(0.5)
+    assert eng.setup.state == ThreeCandleState.POSITION_OPEN
+
+
+def test_later_candle_breaking_sl_exits_at_the_sl(angel):
+    user_id, factory, fake = angel
+    eng = _open_ce_position(user_id)
+    fake.bars["2026-12-07 09:25"] = {"open": 149.00, "high": 152.00, "low": 148.00, "close": 151.00}
+    fake.bars["2026-12-07 09:30"] = {"open": 151.00, "high": 151.50, "low": 142.50, "close": 145.00}
+    _tick(CE_TOK, "151.00", T_C3 + timedelta(minutes=5))
+    _tick(CE_TOK, "145.00", T_C3 + timedelta(minutes=10))  # closes 09:30; ticks never went under 142.95
+    assert _wait_state(eng, ThreeCandleState.POSITION_CLOSED)
