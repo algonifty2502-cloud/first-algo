@@ -82,3 +82,29 @@ def test_warning_is_written_to_system_logs(feed):
             ev = s.scalar(select(SystemLogRecord).where(SystemLogRecord.event == "feed_token_resubscribed"))
         time.sleep(0.05)
     assert ev is not None and ev.severity == "WARNING"
+
+
+def test_token_added_while_connected_is_sent_on_the_open_connection():
+    """Root cause of 21 Dec: a subscribe() while the feed was connected was only queued for the
+    next reconnect. It must go out on the live WebSocket immediately."""
+    import asyncio
+    import json
+
+    from app.market_data.angel_one_feed import AngelOneFeed
+
+    class FakeWS:
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, msg):
+            self.sent.append(json.loads(msg))
+
+    feed = AngelOneFeed()
+    ws = FakeWS()
+    feed._ws = ws
+    asyncio.run(feed._send_subscribe([{"exchangeType": 2, "tokens": ["44444"], "mode": 1}]))
+    assert ws.sent and ws.sent[0]["params"]["tokenList"] == [{"exchangeType": 2, "tokens": ["44444"]}]
+
+    feed._ws = None  # not connected: nothing to send now (goes out with the full list on connect)
+    asyncio.run(feed._send_subscribe([{"exchangeType": 2, "tokens": ["55555"], "mode": 1}]))
+    assert len(ws.sent) == 1

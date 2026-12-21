@@ -108,6 +108,9 @@ class AngelOneFeed:
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        # The open WebSocket while connected, so a token added later is subscribed at once
+        # (not only on the next reconnect).
+        self._ws = None
 
         # Feed state visible to callers
         self.connected = False
@@ -385,15 +388,19 @@ class AngelOneFeed:
             ) as ws:
                 self.connected = True
                 self.last_error = None
+                self._ws = ws
                 logger.info("AngelOneFeed: WebSocket connected successfully")
 
                 # Subscribe to all queued tokens
                 await self._send_subscribe(self._subscriptions, ws)
 
-                async for raw_message in ws:
-                    if not self._running:
-                        break
-                    self._handle_raw_message(raw_message)
+                try:
+                    async for raw_message in ws:
+                        if not self._running:
+                            break
+                        self._handle_raw_message(raw_message)
+                finally:
+                    self._ws = None
         except Exception as exc:
             # If rejected with 401, toggle between raw token and Bearer for next attempt
             if "401" in str(exc):
@@ -429,9 +436,14 @@ class AngelOneFeed:
                 "action": ACTION_SUBSCRIBE,
                 "params": {"mode": mode, "tokenList": token_list},
             })
-            if ws:
-                await ws.send(msg)
-                logger.info("AngelOneFeed: subscribed mode=%d tokens=%s", mode, token_list)
+            target = ws or self._ws
+            if target is not None:
+                try:
+                    await target.send(msg)
+                    logger.info("AngelOneFeed: subscribed mode=%d tokens=%s", mode, token_list)
+                except Exception as exc:
+                    # Connection dropping: the token is in the list and goes out on reconnect.
+                    logger.warning("AngelOneFeed: subscribe send failed (%s); will retry on reconnect", exc)
             else:
                 # Will be sent on next connect
                 logger.info("AngelOneFeed: subscription queued (not yet connected)")
