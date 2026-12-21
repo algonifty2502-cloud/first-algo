@@ -150,6 +150,18 @@ class AngelOneFeed:
         if self._running and self._loop:
             asyncio.run_coroutine_threadsafe(self._send_subscribe([entry]), self._loop)
 
+    def resubscribe(self, token: str, exchange_type: int = NIFTY_EXCHANGE_TYPE, mode: int = MODE_LTP) -> bool:
+        """Send the subscription for `token` again even if it is already listed (a token that went
+        silent). Returns True when the request was sent to a running feed."""
+        if not any(e["exchangeType"] == exchange_type and token in e["tokens"] for e in self._subscriptions):
+            self._subscriptions.append({"exchangeType": exchange_type, "tokens": [token], "mode": mode})
+        if self._running and self._loop:
+            entry = {"exchangeType": exchange_type, "tokens": [token], "mode": mode}
+            asyncio.run_coroutine_threadsafe(self._send_subscribe([entry]), self._loop)
+            logger.warning("AngelOneFeed: re-sent subscription for silent token=%s", token)
+            return True
+        return False
+
     def add_tick_callback(self, callback: TickCallback) -> None:
         """Register a callback that fires on every live tick."""
         if callback not in self._callbacks:

@@ -149,6 +149,13 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
                 on_index_tick(tick_price)
             except Exception as auto_exc:
                 logger.error("Auto-strike check failed: %s", auto_exc)
+            # A bound strike that sends no ticks gets its subscription sent again.
+            try:
+                from app.market_data.tick_watchdog import check as check_bound_ticks
+
+                check_bound_ticks(tick.exchange_timestamp or tick.received_at)
+            except Exception as wd_exc:
+                logger.error("Tick watchdog failed: %s", wd_exc)
             return
 
         # Option tick: resolve contract symbol & aggregate its independent 5m candles

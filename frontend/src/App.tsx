@@ -1043,6 +1043,24 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     if (exp) setSelectedExpiry(exp)
   }, [algoActive, serverBindings, savedSelection])
 
+  // While the algo runs, the strike shown is always the one the server trades: if a saved or
+  // session selection left the page on another strike (or the server moved it, e.g. auto-strike),
+  // follow the server. A strike the user just picked is kept while the server applies it.
+  const strikeEditAtRef = useRef(0)
+  useEffect(() => {
+    if (!algoActive || Date.now() - strikeEditAtRef.current < 6000) return
+    const ce = serverBindings?.CE?.strike
+    const pe = serverBindings?.PE?.strike
+    if (ce) {
+      const s = String(Math.round(Number(ce)))
+      if (s !== ceStrike) setCeStrike(s)
+    }
+    if (pe) {
+      const s = String(Math.round(Number(pe)))
+      if (s !== peStrike) setPeStrike(s)
+    }
+  }, [algoActive, serverBindings, ceStrike, peStrike])
+
   // Auto-strike while the algo is paused: the server moves a running algo's strikes itself (and this
   // page adopts them above); a paused algo's strike is this page's selection, so it is moved here.
   const selectContractRef = useRef(handleSelectContractOption)
@@ -1793,6 +1811,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                         size="lg"
                         value={strike}
                         onChange={(val) => {
+                          strikeEditAtRef.current = Date.now()
                           setStrike(val)
                           void handleSelectContractOption(val, lots, undefined, side)
                         }}
@@ -1811,7 +1830,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                         className="text-action"
                         style={{ fontSize: '10px' }}
                         disabled={saving}
-                        onClick={() => void handleSelectContractOption(strike, lots, undefined, side)}
+                        onClick={() => { strikeEditAtRef.current = Date.now(); void handleSelectContractOption(strike, lots, undefined, side) }}
                       >
                         {saving && activeOptionSide === side ? 'Saving…' : 'Apply Strike ↻'}
                       </button>
