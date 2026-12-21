@@ -136,6 +136,7 @@ type SquareOffReport = {
 }
 type EmergencyStopResult = Risk & { square_off?: SquareOffReport | null }
 type BrokerType = 'ANGEL_ONE' | 'ZERODHA' | 'MOTILAL_OSWAL'
+type SavedProxy = { configured: boolean; host: string | null; port: number | null; username: string | null; has_password: boolean }
 type BrokerConnection = { broker: BrokerType; display_name: string; connected: boolean; account_id_masked: string | null; token_expiry: string | null; execution_mode: string; live_trading_enabled: boolean; is_selected_for_execution: boolean; available_funds: string | null; used_margin: string | null; positions_count: number; orders_count: number; blockers: string[]; message: string; outbound_proxy?: string | null }
 type MultiBrokerSummary = { selected_broker: BrokerType; execution_mode: string; live_trading_enabled: boolean; brokers: BrokerConnection[] }
 type Page = 'overview' | 'contracts' | 'positions' | 'orders' | 'margins' | 'trades' | 'brokers' | 'risk' | 'strategy' | 'system' | 'daily_scanner'
@@ -605,6 +606,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
   }, [navOpen])
   const [proxyTest, setProxyTest] = useState<{ ok: boolean; message: string } | null>(null)
   const [proxyTesting, setProxyTesting] = useState(false)
+  const [savedProxy, setSavedProxy] = useState<SavedProxy | null>(null)
+  const [proxyEditing, setProxyEditing] = useState(false)
+  const [proxyForm, setProxyForm] = useState({ proxy_host: '', proxy_port: '', proxy_username: '', proxy_password: '' })
   const [brokerCreds, setBrokerCreds] = useState({ api_key: '', client_code: '', password: '', totp: '', api_secret: '', request_token: '', proxy_host: '', proxy_port: '', proxy_username: '', proxy_password: '' })
   const [portfolio, setPortfolio] = useState<Portfolio | null>(null)
   const liveModeRef = useRef(false)
@@ -1390,18 +1394,59 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     })
   }
 
-  async function handleTestProxy() {
+  const loadSavedProxy = useCallback(async () => {
+    try {
+      setSavedProxy(await request<SavedProxy>('/api/v1/brokers/proxy'))
+    } catch {
+      // keep the last known value; the section shows a retry through Edit
+    }
+  }, [])
+
+  useEffect(() => {
+    if (page === 'brokers') void loadSavedProxy()
+  }, [page, loadSavedProxy])
+
+  function startProxyEdit() {
+    setProxyTest(null)
+    setProxyForm({
+      proxy_host: savedProxy?.host ?? '',
+      proxy_port: savedProxy?.port != null ? String(savedProxy.port) : '',
+      proxy_username: savedProxy?.username ?? '',
+      proxy_password: '',
+    })
+    setProxyEditing(true)
+  }
+
+  async function handleSaveProxy(event: FormEvent) {
+    event.preventDefault()
+    await runAction(async () => {
+      const res = await request<SavedProxy>('/api/v1/brokers/proxy', { method: 'PUT', body: JSON.stringify(proxyForm) }, 15000)
+      setSavedProxy(res)
+      setProxyEditing(false)
+    }, 'Static IP Proxy saved.', () => {
+      void syncAfterBrokerChange()
+    })
+  }
+
+  async function handleRemoveProxy() {
+    if (!window.confirm('Remove the saved Static IP Proxy? Broker calls will go direct (live orders need the registered IP).')) return
+    await runAction(async () => {
+      const res = await request<SavedProxy>('/api/v1/brokers/proxy', { method: 'DELETE' })
+      setSavedProxy(res)
+      setProxyEditing(false)
+      setProxyTest(null)
+    }, 'Static IP Proxy removed.', () => {
+      void syncAfterBrokerChange()
+    })
+  }
+
+  async function handleTestProxy(useSaved = false) {
     setProxyTesting(true)
     setProxyTest(null)
     try {
       const res = await request<{ ok: boolean; message: string }>('/api/v1/brokers/angel_one/proxy-test', {
         method: 'POST',
-        body: JSON.stringify({
-          proxy_host: brokerCreds.proxy_host,
-          proxy_port: brokerCreds.proxy_port,
-          proxy_username: brokerCreds.proxy_username,
-          proxy_password: brokerCreds.proxy_password,
-        }),
+        body: JSON.stringify(useSaved ? {} : proxyForm),
       }, 15000)
       setProxyTest({ ok: res.ok, message: res.message })
     } catch (err) {
@@ -2701,7 +2746,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                           <button className="secondary-button" style={{ flex: 1 }} onClick={() => void handleDisconnectBroker(b.broker)}>Disconnect</button>
                         </>
                       ) : (
-                        <button className="primary-button" style={{ width: '100%' }} onClick={() => { setConnectingBroker(b.broker); setProxyTest(null); setBrokerCreds({ api_key: '', client_code: '', password: '', totp: '', api_secret: '', request_token: '', proxy_host: '', proxy_port: '', proxy_username: '', proxy_password: '' }) }}>Connect {b.display_name.split(' ')[0]}</button>
+                        <button className="primary-button" style={{ width: '100%' }} onClick={() => { setConnectingBroker(b.broker); setBrokerCreds({ api_key: '', client_code: '', password: '', totp: '', api_secret: '', request_token: '', proxy_host: '', proxy_port: '', proxy_username: '', proxy_password: '' }) }}>Connect {b.display_name.split(' ')[0]}</button>
                       )}
                     </div>
                     {b.broker !== multiBrokers?.selected_broker ? (
@@ -2732,20 +2777,13 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                           💡 Required by Angel One SmartAPI for Live Market Data feed & real-time NIFTY ticks.
                         </small>
                       </>}
-                      {b.broker === 'ANGEL_ONE' && <>
-                        <div className="proxy-section-title">Static IP Proxy (optional)</div>
-                        <small style={{ color: '#98a4b6', display: 'block', fontSize: 11, margin: '0 0 10px' }}>
-                          For live orders: your VPS static IP that is registered in SmartAPI. Leave empty to connect directly.
-                        </small>
-                        <Field label="Proxy IP (VPS Static IP)" value={brokerCreds.proxy_host} onChange={(v) => { setProxyTest(null); setBrokerCreds({ ...brokerCreds, proxy_host: v }) }} placeholder="e.g. 139.59.10.20" type="text" />
-                        <Field label="Proxy Port" value={brokerCreds.proxy_port} onChange={(v) => { setProxyTest(null); setBrokerCreds({ ...brokerCreds, proxy_port: v }) }} placeholder="e.g. 8888" type="text" />
-                        <Field label="Proxy Username" value={brokerCreds.proxy_username} onChange={(v) => { setProxyTest(null); setBrokerCreds({ ...brokerCreds, proxy_username: v }) }} placeholder="Proxy username" type="text" />
-                        <Field label="Proxy Password" value={brokerCreds.proxy_password} onChange={(v) => { setProxyTest(null); setBrokerCreds({ ...brokerCreds, proxy_password: v }) }} placeholder="Proxy password" type="password" />
-                        <button className="secondary-button proxy-test-button" type="button" disabled={saving || proxyTesting || !brokerCreds.proxy_host || !brokerCreds.proxy_port} onClick={() => void handleTestProxy()}>
-                          {proxyTesting ? 'Testing Proxy…' : 'Test Proxy'}
-                        </button>
-                        {proxyTest && <div className={`proxy-test-result ${proxyTest.ok ? 'ok' : 'fail'}`}>{proxyTest.message}</div>}
-                      </>}
+                      {b.broker === 'ANGEL_ONE' && (
+                        <div className={`proxy-connect-note ${savedProxy?.configured ? 'ok' : ''}`}>
+                          {savedProxy?.configured
+                            ? <>Static IP Proxy <strong>{savedProxy.host}:{savedProxy.port}</strong> is used for this connection.</>
+                            : <>No Static IP Proxy saved: connects directly. For live orders, save your VPS proxy in the Static IP Proxy section first.</>}
+                        </div>
+                      )}
                       <div className="form-actions">
                         <button className="primary-button" type="submit" disabled={saving}>{saving ? 'Connecting…' : 'Authenticate & Save'}</button>
                         <button className="secondary-button" type="button" disabled={saving} onClick={() => setConnectingBroker(null)}>Cancel</button>
@@ -2754,6 +2792,55 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                   </GlassFormModal>
                 </div>
               ))}
+            </div>
+
+            {/* ── Static IP Proxy: saved once, used by every broker connect, kept on Disconnect ── */}
+            <div className="proxy-glass-panel">
+              <div className="proxy-panel-head">
+                <div>
+                  <span className="eyebrow" style={{ color: savedProxy?.configured ? '#34d399' : '#98a4b6' }}>STATIC IP PROXY</span>
+                  <h3>VPS Static IP for Broker API</h3>
+                  <p>Save it once. Every broker connect uses it, and Disconnect keeps it.</p>
+                </div>
+                <span className={`status-badge ${savedProxy?.configured ? 'filled' : 'cancelled'}`}>
+                  {savedProxy?.configured ? '● SAVED' : 'NOT SET'}
+                </span>
+              </div>
+              {!proxyEditing ? (
+                <>
+                  {savedProxy?.configured && (
+                    <div className="broker-meta-list">
+                      <div className="broker-meta-item"><span>Proxy IP : Port</span><strong>{savedProxy.host}:{savedProxy.port}</strong></div>
+                      <div className="broker-meta-item"><span>Username</span><strong>{savedProxy.username || '—'}</strong></div>
+                      <div className="broker-meta-item"><span>Password</span><strong>{savedProxy.has_password ? 'Saved (hidden)' : '—'}</strong></div>
+                    </div>
+                  )}
+                  <div className="btn-row proxy-panel-actions">
+                    {savedProxy?.configured ? (
+                      <>
+                        <button className="secondary-button" type="button" disabled={proxyTesting || saving} onClick={() => void handleTestProxy(true)}>{proxyTesting ? 'Testing…' : 'Test Proxy'}</button>
+                        <button className="secondary-button" type="button" disabled={saving} onClick={startProxyEdit}>Edit</button>
+                        <button className="secondary-button danger-text" type="button" disabled={saving} onClick={() => void handleRemoveProxy()}>Remove</button>
+                      </>
+                    ) : (
+                      <button className="primary-button" type="button" disabled={saving} onClick={startProxyEdit}>Add Static IP Proxy</button>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <form className="proxy-panel-form" onSubmit={handleSaveProxy}>
+                  <Field label="Proxy IP (VPS Static IP)" value={proxyForm.proxy_host} onChange={(v) => { setProxyTest(null); setProxyForm({ ...proxyForm, proxy_host: v }) }} placeholder="Your VPS static IP" required type="text" />
+                  <Field label="Proxy Port" value={proxyForm.proxy_port} onChange={(v) => { setProxyTest(null); setProxyForm({ ...proxyForm, proxy_port: v }) }} placeholder="e.g. 8888" required type="text" />
+                  <Field label="Proxy Username" value={proxyForm.proxy_username} onChange={(v) => { setProxyTest(null); setProxyForm({ ...proxyForm, proxy_username: v }) }} placeholder="Proxy username" type="text" />
+                  <Field label="Proxy Password" value={proxyForm.proxy_password} onChange={(v) => { setProxyTest(null); setProxyForm({ ...proxyForm, proxy_password: v }) }} placeholder={savedProxy?.has_password ? 'Leave empty to keep the saved password' : 'Proxy password'} type="password" />
+                  <div className="btn-row proxy-panel-actions">
+                    <button className="secondary-button" type="button" disabled={saving || proxyTesting || !proxyForm.proxy_host || !proxyForm.proxy_port} onClick={() => void handleTestProxy()}>{proxyTesting ? 'Testing…' : 'Test Proxy'}</button>
+                    <button className="primary-button" type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save Proxy'}</button>
+                    <button className="secondary-button" type="button" disabled={saving} onClick={() => { setProxyEditing(false); setProxyTest(null) }}>Cancel</button>
+                  </div>
+                </form>
+              )}
+              {proxyTest && <div className={`proxy-test-result ${proxyTest.ok ? 'ok' : 'fail'}`}>{proxyTest.message}</div>}
             </div>
 
             {/* ── Angel One Live Feed Panel ── */}

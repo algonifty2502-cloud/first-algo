@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.broker.base import BrokerType
 from app.broker.crypto import encrypt_broker_session
 from app.broker import proxy as broker_proxy
+from app.broker import proxy_store
 from app.broker.models import BrokerAccountConfigRecord
 from app.broker.registry import get_user_broker_registry, multi_broker_registry
 from app.db import get_db
@@ -185,6 +186,13 @@ def connect_broker(
                 )
             except broker_proxy.ProxyConfigError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
+            if user_id:
+                if proxy_cfg is not None:
+                    # Proxy typed in the connect form: also keep it in the user's saved proxy.
+                    proxy_store.save_proxy(db, user_id, proxy_cfg)
+                else:
+                    # Nothing typed: use the proxy saved in the Static IP Proxy section.
+                    proxy_cfg = proxy_store.load_proxy(db, user_id)
         credentials = {
             "api_key": body.api_key,
             "client_code": body.client_code,
@@ -239,9 +247,80 @@ def connect_broker(
         raise HTTPException(status_code=404, detail=f"Unsupported broker: {broker_type}")
 
 
+def _keep_saved_password(db: Session, user_id: Optional[str], body: "ProxyTestRequest") -> "ProxyTestRequest":
+    """An empty password field means "keep the saved one" (the page never receives it)."""
+    if body.proxy_password or not body.proxy_username:
+        return body
+    saved = proxy_store.load_proxy(db, user_id)
+    if saved and saved.get("username") == body.proxy_username.strip() and saved.get("password"):
+        return body.model_copy(update={"proxy_password": saved["password"]})
+    return body
+
+
+def _apply_proxy_to_connected_angel(db: Session, user_id: Optional[str], cfg: Optional[dict[str, Any]]) -> None:
+    """Use the new proxy right away on a connected Angel One session, and keep its saved session in step."""
+    if not user_id:
+        return
+    registry = get_user_broker_registry(user_id, db=db)
+    adapter = registry.get_adapter(BrokerType.ANGEL_ONE)
+    if hasattr(adapter, "set_proxy"):
+        adapter.set_proxy(cfg)
+    if not getattr(adapter, "_connected", False):
+        return
+    row = db.scalar(select(BrokerAccountConfigRecord).where(BrokerAccountConfigRecord.broker == BrokerType.ANGEL_ONE.value))
+    export_fn = getattr(adapter, "export_session_state", None)
+    if row is not None and row.connected and callable(export_fn):
+        row.encrypted_session_json = encrypt_broker_session(export_fn())
+        db.commit()
+
+
+@router.get("/proxy")
+def get_saved_proxy(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """The user's saved Static IP Proxy (the password itself is never returned)."""
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    return proxy_store.public_view(proxy_store.load_proxy(db, user_id))
+
+
+@router.put("/proxy")
+def save_proxy_settings(body: ProxyTestRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Save the Static IP Proxy once; every broker connect uses it, and Disconnect keeps it."""
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Sign in to save a proxy.")
+    body = _keep_saved_password(db, user_id, body)
+    try:
+        cfg = broker_proxy.normalize_proxy(body.proxy_host, body.proxy_port, body.proxy_username, body.proxy_password)
+    except broker_proxy.ProxyConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if cfg is None:
+        raise HTTPException(status_code=400, detail="Enter Proxy IP and Proxy Port to save.")
+    proxy_store.save_proxy(db, user_id, cfg)
+    _apply_proxy_to_connected_angel(db, user_id, cfg)
+    return {**proxy_store.public_view(cfg), "message": f"Static IP Proxy saved ({cfg['host']}:{cfg['port']})."}
+
+
+@router.delete("/proxy")
+def delete_proxy_settings(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Remove the saved proxy: broker calls go direct again."""
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Sign in to remove a proxy.")
+    proxy_store.delete_proxy(db, user_id)
+    _apply_proxy_to_connected_angel(db, user_id, None)
+    return {**proxy_store.public_view(None), "message": "Static IP Proxy removed."}
+
+
 @router.post("/angel_one/proxy-test")
-def test_angel_one_proxy(body: ProxyTestRequest) -> dict[str, Any]:
-    """Check a proxy before connecting: one request through it, reporting the IP Angel One will see."""
+def test_angel_one_proxy(body: ProxyTestRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Check a proxy: one request through it, reporting the IP Angel One will see. Empty fields
+    test the saved proxy."""
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    if not body.proxy_host and not body.proxy_port:
+        cfg = proxy_store.load_proxy(db, user_id)
+        if cfg is None:
+            raise HTTPException(status_code=400, detail="Enter Proxy IP and Proxy Port to test.")
+        return broker_proxy.check_proxy(cfg)
+    body = _keep_saved_password(db, user_id, body)
     try:
         cfg = broker_proxy.normalize_proxy(body.proxy_host, body.proxy_port, body.proxy_username, body.proxy_password)
     except broker_proxy.ProxyConfigError as exc:

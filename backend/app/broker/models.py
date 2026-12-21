@@ -36,3 +36,19 @@ class BrokerAccountConfigRecord(TenantScopedMixin, Base):
         server_default=func.now(),
         onupdate=func.now(),
     )
+
+
+class UserProxySettingRecord(TenantScopedMixin, Base):
+    """The user's own static-IP proxy (VPS) for broker API calls, saved apart from any broker
+    session: disconnecting / reconnecting a broker keeps it. Stored encrypted."""
+    __tablename__ = "user_proxy_settings"
+    __table_args__ = (UniqueConstraint("user_id", name="uq_user_proxy_settings_user"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    encrypted_json: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )

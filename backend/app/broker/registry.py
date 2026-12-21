@@ -196,6 +196,21 @@ _user_broker_registries: dict[str, MultiBrokerRegistry] = {}
 _REGISTRY_LOCK = threading.RLock()
 
 
+def _apply_saved_proxy(session: Session, user_id: str, adapter: Any) -> None:
+    """The user's saved Static IP Proxy wins over the one inside the broker session. A session
+    proxy from before the Static IP Proxy section existed is adopted into it once."""
+    try:
+        from app.broker import proxy_store
+
+        saved = proxy_store.load_proxy(session, user_id)
+        if saved is not None:
+            adapter.set_proxy(saved)
+        elif getattr(adapter, "_proxy", None) and not proxy_store.has_saved_record(session, user_id):
+            proxy_store.save_proxy(session, user_id, adapter._proxy)
+    except Exception as exc:
+        logger.debug("Could not apply saved proxy for %s: %s", user_id, exc)
+
+
 def _restore_registry_from_db(
     user_id: str,
     reg: MultiBrokerRegistry,
@@ -244,6 +259,8 @@ def _restore_registry_from_db(
                 }
                 restore_fn = getattr(adapter, "restore_session_state", None)
                 restored = bool(restore_fn(state)) if callable(restore_fn) else False
+                if restored and btype == BrokerType.ANGEL_ONE:
+                    _apply_saved_proxy(session, user_id, adapter)
                 if restored and btype == BrokerType.ANGEL_ONE and state.get("live_authenticated"):
                     try:
                         from app.market_data.routes import start_angel_one_feed_from_broker
