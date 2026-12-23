@@ -176,6 +176,14 @@ def test_multi_broker_registry_routing_and_safeguards():
     with pytest.raises(ValueError, match="confirmation flag required"):
         registry.enable_live_trading(confirmation=False)
 
+    # Zerodha has no real order API here: LIVE is refused instead of faking orders
+    with pytest.raises(ValueError, match="only available through Angel One"):
+        registry.enable_live_trading(confirmation=True)
+    registry.set_selected_broker(BrokerType.ANGEL_ONE)
+    with pytest.raises(ValueError, match="PIN and TOTP"):  # sandbox login
+        registry.enable_live_trading(confirmation=True)
+    registry.get_adapter(BrokerType.ANGEL_ONE)._live_authenticated = True
+
     # Enable live trading with confirmation
     live_info = registry.enable_live_trading(confirmation=True)
     assert live_info["live_trading_enabled"] is True

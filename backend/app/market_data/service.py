@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from app.core.market_calendar import is_trading_day
 from app.market_data.models import CandleRecord
 from app.market_data.schemas import Candle
 
@@ -115,7 +116,7 @@ def detect_missing_candles(
         while current < end:
             local = current.astimezone(MARKET_TZ)
             if (
-                local.weekday() < 5
+                is_trading_day(local.date())
                 and local.time() >= time(9, 15)
                 and local.time() < time(15, 30)
                 and local.date() == end.astimezone(MARKET_TZ).date()

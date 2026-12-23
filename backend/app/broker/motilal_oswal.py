@@ -197,6 +197,10 @@ class MotilalOswalAdapter(BrokerAdapter):
         if not self._connected:
             raise PermissionError("Motilal Oswal adapter is not authenticated")
 
+        if is_live:
+            # This adapter has no real order API: never pretend that an order was placed.
+            raise PermissionError("LIVE orders are not available through Motilal Oswal; order NOT placed.")
+
         order_id = f"MO_{uuid4().hex[:10].upper()}"
         fill_price = order.price or Decimal("126.25")
 

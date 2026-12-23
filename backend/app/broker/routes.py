@@ -82,6 +82,34 @@ def _summary(registry, db: Session) -> dict[str, Any]:
     return summary
 
 
+def _refuse_with_real_position(user_id: Optional[str], action: str, force: bool) -> None:
+    """Leaving LIVE while the algo holds a real position would leave it without SL / target."""
+    from app.execution.live_state import real_exposure
+
+    symbols = real_exposure(user_id)
+    if symbols and not force:
+        raise HTTPException(status_code=409, detail=(
+            f"REAL position open: {', '.join(symbols)}. {action} would leave it without SL / target. "
+            "Close it first (Emergency Stop sells it), then try again."))
+
+
+def _cancel_waiting_live_orders(user_id: Optional[str], action: str, force: bool) -> None:
+    """Cancel BUYs resting at the exchange before LIVE goes off, so none can fill afterwards."""
+    if not user_id:
+        return
+    from app.execution import live_resting
+
+    try:
+        live_resting.suspend(user_id)
+    except Exception as exc:
+        logger.error("Resting LIVE orders of %s could not be cancelled: %s", user_id, exc)
+    try:
+        _refuse_with_real_position(user_id, action, force)  # one may have filled meanwhile
+    except HTTPException:
+        live_resting.unsuspend(user_id)  # LIVE stays on
+        raise
+
+
 @router.get("/summary")
 def get_multi_broker_summary(db: Session = Depends(get_db)) -> dict[str, Any]:
     """Retrieve connection and status summary for Angel One, Zerodha, and Motilal Oswal for the authenticated user."""
@@ -95,6 +123,10 @@ def set_active_broker(body: SetActiveBrokerRequest, db: Session = Depends(get_db
     """Select the active execution broker for the authenticated user."""
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
     registry = get_user_broker_registry(user_id, db=db)
+    if body.broker != registry.selected_broker:
+        _refuse_with_real_position(user_id, "Changing the broker", force=False)
+        if registry.is_live_trading_enabled():
+            raise HTTPException(status_code=409, detail="LIVE mode works with Angel One only. Switch to PAPER first.")
     try:
         res = registry.set_selected_broker(body.broker)
         # Persist active route preference in DB (ensure only 1 broker is active route for this user)
@@ -133,11 +165,17 @@ def enable_live_trading(
     try:
         res = registry.enable_live_trading(confirmation=req.confirmation)
         if user_id:
+            from app.execution import live_resting
+
+            live_resting.unsuspend(user_id)
             active_b = registry.selected_broker.value
             cfg = db.scalar(select(BrokerAccountConfigRecord).where(BrokerAccountConfigRecord.broker == active_b))
             if cfg:
                 cfg.execution_mode = "LIVE"
                 cfg.live_trading_enabled = True
+                # Orders go to this broker: save the route too, so a restart restores LIVE on it.
+                for other in db.scalars(select(BrokerAccountConfigRecord)):
+                    other.is_active_route = other.broker == active_b
                 db.commit()
         return {**res, "summary": _summary(registry, db)}
     except ValueError as exc:
@@ -147,11 +185,15 @@ def enable_live_trading(
 @router.put("/live/disable")
 def disable_live_trading(
     include_summary: bool = False,
+    force: bool = False,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Revert authenticated user's execution mode back to safe PAPER trading."""
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
     registry = get_user_broker_registry(user_id, db=db)
+    _refuse_with_real_position(user_id, "Switching to PAPER", force)
+    if registry.is_live_trading_enabled():
+        _cancel_waiting_live_orders(user_id, "Switching to PAPER", force)
     res = registry.disable_live_trading()
     if user_id:
         active_b = registry.selected_broker.value
@@ -331,10 +373,14 @@ def test_angel_one_proxy(body: ProxyTestRequest, db: Session = Depends(get_db)) 
 
 
 @router.post("/{broker_type}/disconnect")
-def disconnect_broker(broker_type: BrokerType, db: Session = Depends(get_db)) -> dict[str, Any]:
+def disconnect_broker(broker_type: BrokerType, force: bool = False, db: Session = Depends(get_db)) -> dict[str, Any]:
     """Disconnect and invalidate session for a broker for the authenticated user."""
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
     registry = get_user_broker_registry(user_id, db=db)
+    if registry.selected_broker == broker_type:
+        _refuse_with_real_position(user_id, "Disconnecting", force)
+        if registry.is_live_trading_enabled():
+            _cancel_waiting_live_orders(user_id, "Disconnecting", force)
     try:
         adapter = registry.get_adapter(broker_type)
         adapter.disconnect()
@@ -354,8 +400,9 @@ def disconnect_broker(broker_type: BrokerType, db: Session = Depends(get_db)) ->
 
         if broker_type == BrokerType.ANGEL_ONE:
             try:
-                from app.market_data.angel_one_feed import angel_one_feed
-                angel_one_feed.stop()
+                from app.market_data.routes import release_feed
+
+                release_feed(user_id, getattr(adapter, "_client_code", None))
             except Exception:
                 pass
         return {
@@ -397,6 +444,18 @@ def get_broker_funds(broker_type: BrokerType, db: Session = Depends(get_db)) -> 
     registry = get_user_broker_registry(user_id, db=db)
     try:
         adapter = registry.get_adapter(broker_type)
+        if broker_type == BrokerType.ANGEL_ONE and registry.is_live_trading_enabled():
+            # LIVE: the demat's real funds, never the adapter's paper placeholder.
+            from app.live_account.service import LiveAccountError, live_broker_card
+
+            try:
+                card = live_broker_card(user_id, db)
+            except LiveAccountError as exc:
+                raise HTTPException(status_code=409, detail=str(exc))
+            if card["available_funds"] is None:
+                raise HTTPException(status_code=409, detail=card["funds_message"] or "Angel One funds are not available.")
+            return {"broker": broker_type.value, "available_cash": card["available_funds"],
+                    "used_margin": card["used_margin"], "currency": "INR"}
         return adapter.get_funds().model_dump()
     except PermissionError as exc:
         raise HTTPException(status_code=401, detail=str(exc))

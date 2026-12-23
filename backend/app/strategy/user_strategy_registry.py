@@ -61,6 +61,7 @@ def _warmup_strike_rate_and_candles(
         try:
             from app.broker.base import BrokerType
             from app.broker.registry import get_user_broker_registry
+            from app.execution.live_state import is_live_now
             from app.market_data.angel_one_feed import angel_one_feed
             from app.market_data.candle_aggregator import MARKET_TZ, candle_aggregator
             from app.strategy.three_candle_engine import CandleData
@@ -108,12 +109,14 @@ def _warmup_strike_rate_and_candles(
                         interval="FIVE_MINUTE",
                         from_date=from_ist.strftime("%Y-%m-%d %H:%M"),
                         to_date=now_ist.strftime("%Y-%m-%d %H:%M"),
+                        live=is_live_now(user_id),
                     )
                     # Only feed completed bars (exclude current still-forming 5m bucket)
                     cur_bucket_start = now_ist.replace(
                         minute=(now_ist.minute // 5) * 5, second=0, microsecond=0
                     ).astimezone(timezone.utc)
                     candles: list[CandleData] = []
+                    forming_high: Optional[Decimal] = None
                     for bar in bars[-24:]:
                         try:
                             ts = datetime.fromisoformat(str(bar["timestamp"]).replace("Z", "+00:00"))
@@ -121,6 +124,7 @@ def _warmup_strike_rate_and_candles(
                                 ts = ts.replace(tzinfo=MARKET_TZ)
                             ts_utc = ts.astimezone(timezone.utc)
                             if ts_utc >= cur_bucket_start:
+                                forming_high = Decimal(str(bar["high"]))
                                 continue
                             candles.append(CandleData(
                                 open=Decimal(str(bar["open"])),
@@ -132,7 +136,7 @@ def _warmup_strike_rate_and_candles(
                             ))
                         except Exception:
                             continue
-                    replay_history_candles(side_engine, symbol, candles)
+                    replay_history_candles(side_engine, symbol, candles, forming_high)
         except Exception as exc:
             logger.debug("Strike warmup failed for %s (%s): %s", symbol, token, exc)
 
@@ -173,13 +177,15 @@ _FINISHED_STATES = (
 )
 
 
-def replay_history_candles(side_engine: ThreeCandleStrategyEngine, symbol: str, candles: list) -> bool:
+def replay_history_candles(side_engine: ThreeCandleStrategyEngine, symbol: str, candles: list,
+                           forming_high: Optional[Decimal] = None) -> bool:
     """Replay today's completed candles so a setup already forming before Start is not missed.
 
     The replay runs on a scratch copy of the engine and the result is swapped in at the end, so a
     live tick can never see a half-replayed state. A breakout found in past candles already
     happened before the algo started: it is expired, never turned into a BUY at today's price.
-    Returns True when the replayed state was applied.
+    forming_high is the high so far of the candle still forming: a breakout already seen in it is
+    also in the past. Returns True when the replayed state was applied.
     """
     from dataclasses import replace as dc_replace
 
@@ -191,6 +197,10 @@ def replay_history_candles(side_engine: ThreeCandleStrategyEngine, symbol: str, 
         scratch.process_candle(candle)
         if scratch.setup.state == ThreeCandleState.ENTRY_TRIGGERED and not scratch.setup.has_active_position:
             scratch._expire("Breakout happened before the algo started (history); not traded.")
+    waiting = scratch.setup
+    if forming_high is not None and waiting.state == ThreeCandleState.WAITING_FOR_THIRD_CANDLE_BREAKOUT \
+            and waiting.entry_trigger_level is not None and forming_high > waiting.entry_trigger_level:
+        scratch._expire("Breakout happened before the algo started (this candle); not traded.")
     live = side_engine.setup
     # Apply only if the live engine did not move on meanwhile (no position, same contract, still finished).
     if live.has_active_position or live.state not in _FINISHED_STATES or live.selected_contract_id != symbol:
@@ -401,6 +411,7 @@ def bind_user_dual_contracts(
     candle aggregator, and update each side's independent ThreeCandleStrategyEngine.
     Preserves any open position's bound contract cleanly so an active trade SL/Target never drops.
     """
+    from app.execution.live_state import contract_locked
     from app.market_data.angel_one_feed import angel_one_feed, NIFTY_NSE_TOKEN
     from app.market_data.candle_aggregator import candle_aggregator
     from app.options.live_market_service import live_option_service
@@ -416,7 +427,24 @@ def bind_user_dual_contracts(
         selected = get_selected_contract(session)
         selected_contract = selected[2] if selected else None
 
-        active_expiry = expiry
+        # A running algo called without strikes (feed start, restart) stays on the strikes it trades:
+        # the ones in memory, else the last ones saved with it (also after an auto-strike move). The
+        # day's old page selection never pulls it back.
+        keep_ce, keep_pe, keep_expiry, keep_lots = None, None, None, {}
+        if user_id and ce_strike is None and pe_strike is None:
+            from app.strategy.algo_state import is_algo_running, read_algo_start_params
+
+            if is_algo_running(user_id, session):
+                saved = read_algo_start_params(user_id, session)
+                with _REGISTRY_LOCK:
+                    bound = dict(_user_contract_bindings.get(key, {}))
+                b_ce, b_pe = bound.get("CE", {}), bound.get("PE", {})
+                keep_ce = b_ce.get("strike") or saved.get("ce_strike")
+                keep_pe = b_pe.get("strike") or saved.get("pe_strike")
+                keep_expiry = b_ce.get("expiry_date") or b_pe.get("expiry_date") or saved.get("expiry")
+                keep_lots = {} if bound else {"CE": saved.get("ce_lots"), "PE": saved.get("pe_lots")}
+
+        active_expiry = expiry or keep_expiry
         if not active_expiry and selected_contract and getattr(selected_contract, "expiry", None):
             active_expiry = selected_contract.expiry.strftime("%Y-%m-%d")
         if not active_expiry:
@@ -430,7 +458,7 @@ def bind_user_dual_contracts(
         with _REGISTRY_LOCK:
             existing_bindings = dict(_user_contract_bindings.get(key, {}))
 
-        eff_ce_strike = ce_strike
+        eff_ce_strike = ce_strike if ce_strike is not None else keep_ce
         if eff_ce_strike is None:
             if selected_contract and selected_contract.option_type == "CE":
                 eff_ce_strike = float(selected_contract.strike_price)
@@ -439,7 +467,7 @@ def bind_user_dual_contracts(
             else:
                 eff_ce_strike = spot_atm
 
-        eff_pe_strike = pe_strike
+        eff_pe_strike = pe_strike if pe_strike is not None else keep_pe
         if eff_pe_strike is None:
             if selected_contract and selected_contract.option_type == "PE":
                 eff_pe_strike = float(selected_contract.strike_price)
@@ -454,12 +482,14 @@ def bind_user_dual_contracts(
             ("PE", eff_pe_strike, pe_lots),
         ):
             eng = engines[side]
+            # Holding a position, or a LIVE BUY on its way: this leg stays on its contract.
+            locked = contract_locked(user_id, eng.setup)
             prev = existing_bindings.get(side, {})
-            lots = max(1, int(explicit_lots)) if explicit_lots is not None else max(1, int(prev.get("lots", 1)))
+            lots = max(1, int(explicit_lots)) if explicit_lots is not None else max(1, int(prev.get("lots") or keep_lots.get(side) or 1))
 
             inst: Optional[dict[str, Any]] = None
             # Keep active open position contract locked until closed
-            if eng.setup.has_active_position and eng.setup.selected_contract_id:
+            if locked and eng.setup.selected_contract_id:
                 inst = live_option_service.get_instrument_by_symbol(eng.setup.selected_contract_id)
                 if not inst:
                     inst = {
@@ -478,7 +508,7 @@ def bind_user_dual_contracts(
                 _ensure_option_contract_record(session, inst, side)
                 if tok:
                     candle_aggregator.register_instrument_token(tok, sym)
-                if not eng.setup.has_active_position:
+                if not locked:
                     if eng.instrument_id != sym:
                         eng.instrument_id = sym
                         eng.setup.instrument_id = sym
@@ -489,9 +519,12 @@ def bind_user_dual_contracts(
                     "token": tok,
                     "strike": inst.get("strike", target_strike),
                     "expiry_date": inst.get("expiry_date", active_expiry),
-                    "lot_size": 65,
+                    "lot_size": int(float(inst.get("lotsize") or 65)),  # exchange lot size
                     "lots": lots,
                 }
+                if not locked and active_expiry and str(inst.get("expiry_date")) != str(active_expiry):
+                    # Another expiry was found instead of the chosen one: LIVE never buys it.
+                    next_bindings[side]["requested_expiry"] = str(active_expiry)
             else:
                 next_bindings[side] = {
                     "symbol": eng.setup.selected_contract_id or f"NIFTY_{side}",
@@ -570,9 +603,15 @@ def get_active_dual_engine_contexts() -> list[tuple[str, dict[str, ThreeCandleSt
 def clear_user_strategy_engine(user_id: str, force: bool = False) -> None:
     """
     Clear in-memory strategy state for a user on sign-out.
-    A RUNNING algo is kept alive (it must keep trading after sign-out) unless `force` is set.
+    A RUNNING algo is kept alive (it must keep trading after sign-out) unless `force` is set, and so
+    is a paused one that still holds a real position: its SL / target must keep working.
     """
     if not force:
+        from app.execution.live_state import real_exposure
+
+        if real_exposure(user_id):
+            logger.warning("Sign-out for user %s: a real position is open, keeping its SL / target active", user_id)
+            return
         from app.strategy.algo_state import is_algo_running
 
         if is_algo_running(user_id):

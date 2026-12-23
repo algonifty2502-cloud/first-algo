@@ -45,8 +45,9 @@ def target_strike(side: str, current: float | int, atm: int) -> Optional[int]:
     return None
 
 
-def on_index_tick(spot: Decimal) -> None:
+def on_index_tick(spot: Decimal, skip_live: bool = False) -> None:
     """Called for every NIFTY index tick (feed thread): schedule moves; never blocks on I/O."""
+    from app.execution.live_state import contract_locked, is_live_now
     from app.strategy.algo_state import auto_strike_sides
     from app.strategy.user_strategy_registry import get_active_dual_engine_contexts
 
@@ -55,6 +56,8 @@ def on_index_tick(spot: Decimal) -> None:
     except Exception:
         return
     for user_id, engines, bindings in get_active_dual_engine_contexts():
+        if skip_live and is_live_now(user_id):
+            continue
         # Only a running algo (Start pressed) moves strikes; a paused one keeps the user's choice.
         if not any(getattr(e.setup, "data_feed_valid", False) for e in engines.values()):
             continue
@@ -67,7 +70,7 @@ def on_index_tick(spot: Decimal) -> None:
                 continue
             eng = engines.get(side)
             cur = bindings.get(side, {}).get("strike")
-            if eng is None or cur is None or eng.setup.has_active_position:
+            if eng is None or cur is None or contract_locked(user_id, eng.setup):
                 continue
             new = target_strike(side, cur, atm)
             if new is not None:
@@ -98,6 +101,7 @@ def apply_moves(user_id: str, moves: dict[str, int], atm: int, db=None) -> dict[
     """Re-bind the leg(s) to the new strike(s), subscribe the new tokens and save the choice."""
     from app import db as app_db
     from app.audit.service import record_event
+    from app.execution.live_state import contract_locked
     from app.strategy.algo_state import is_algo_running, set_algo_running
     from app.strategy.user_strategy_registry import (
         bind_user_dual_contracts,
@@ -114,7 +118,7 @@ def apply_moves(user_id: str, moves: dict[str, int], atm: int, db=None) -> dict[
             # Re-check: a position may have opened since the tick that scheduled this.
             eng = engines.get(side)
             cur = bindings.get(side, {}).get("strike")
-            if eng is None or cur is None or eng.setup.has_active_position:
+            if eng is None or cur is None or contract_locked(user_id, eng.setup):
                 continue
             if target_strike(side, cur, atm) == new:
                 applied[side] = new

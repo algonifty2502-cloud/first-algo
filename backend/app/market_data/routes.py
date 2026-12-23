@@ -72,15 +72,17 @@ _SESSION_CLOSE = (15, 30)
 
 
 def _in_market_session(dt: Optional[datetime]) -> bool:
-    """True for Monday-Friday 09:15 <= IST time < 15:30 (pre-open and post-close are outside)."""
+    """True on NSE trading days (no weekends, no holidays) for 09:15 <= IST time < 15:30."""
     if dt is None:
         return True
     from zoneinfo import ZoneInfo
 
+    from app.core.market_calendar import is_trading_day
+
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     ist = dt.astimezone(ZoneInfo("Asia/Kolkata"))
-    if ist.weekday() >= 5:
+    if not is_trading_day(ist.date()):
         return False
     hm = (ist.hour, ist.minute)
     return _SESSION_OPEN <= hm < _SESSION_CLOSE
@@ -102,6 +104,11 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
         from app.execution.paper_bridge import handle_strategy_signals
         from app.market_data.candle_aggregator import candle_aggregator
 
+        from app.execution.live_state import is_live_now
+
+        # Random paper-simulation prices never reach the engines of a user trading LIVE.
+        simulated = angel_one_feed.simulated
+
         is_opt = (tick.token != NIFTY_NSE_TOKEN)
         tick_price = Decimal(str(tick.last_traded_price))
         # Pre-open / post-close / weekend ticks still update prices and candles for display, but
@@ -113,8 +120,12 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
         # protect (SL / target / square-off) a position it may already hold.
         dual_contexts = get_active_dual_engine_contexts()
         dual_user_ids = {uid for uid, _engines, _b in dual_contexts}
+        if simulated:
+            dual_contexts = [c for c in dual_contexts if not is_live_now(c[0])]
 
         def _legacy_may_act(uid: str, eng) -> bool:
+            if simulated and is_live_now(uid):
+                return False
             return uid not in dual_user_ids or bool(eng.setup.has_active_position)
 
         if not is_opt:
@@ -146,7 +157,7 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
             try:
                 from app.strategy.auto_strike import on_index_tick
 
-                on_index_tick(tick_price)
+                on_index_tick(tick_price, skip_live=simulated)
             except Exception as auto_exc:
                 logger.error("Auto-strike check failed: %s", auto_exc)
             # A bound strike that sends no ticks gets its subscription sent again.
@@ -265,6 +276,22 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
         logger.exception("AngelOneFeed: strategy tick dispatch failed")
 
 
+def _real_session_adapter() -> Any:
+    """An Angel One adapter of any user with a real session and feed token, else None."""
+    from app.broker import registry as broker_registry
+    from app.broker.base import BrokerType
+    from app.market_data.official_candles import _is_live_session
+
+    with broker_registry._REGISTRY_LOCK:
+        regs = list(broker_registry._user_broker_registries.values())
+    for reg in regs:
+        candidate = reg.get_adapter(BrokerType.ANGEL_ONE)
+        feed_token = str(getattr(candidate, "_feed_token", None) or "")
+        if _is_live_session(candidate) and feed_token and not feed_token.startswith("ao_sim_"):
+            return candidate
+    return None
+
+
 def start_angel_one_feed_from_broker(
     user_id: Optional[str] = None,
     adapter: Any = None,
@@ -316,12 +343,23 @@ def start_angel_one_feed_from_broker(
         for tok in subscribed_opt_tokens:
             angel_one_feed.subscribe(tok, exchange_type=2, mode=MODE_LTP)
         angel_one_feed.add_tick_callback(_strategy_tick_dispatcher)
+        if angel_one_feed._running and angel_one_feed.simulated:
+            logger.warning("Real Angel One session available: stopping the simulated price feed")
+            angel_one_feed.stop()
         if not angel_one_feed._running:
             angel_one_feed.start()
         return {
             "success": True,
             "message": "Angel One live WebSocket feed connected. Subscribing to live NIFTY, CE, and PE ticks.",
         }
+
+    # Someone else is connected with a real session: everybody gets the real market prices, never
+    # random ones (the feed is shared by all users).
+    real = _real_session_adapter() if not angel_one_feed._running else None
+    if real is not None and real is not adapter:
+        for tok in subscribed_opt_tokens:
+            angel_one_feed.subscribe(tok, exchange_type=2, mode=MODE_LTP)
+        return start_angel_one_feed_from_broker(adapter=real)
 
     # Paper mode feed activation with sub-second simulated ticks for NIFTY + CE + PE
     angel_one_feed.subscribe(NIFTY_NSE_TOKEN, exchange_type=NIFTY_EXCHANGE_TYPE, mode=MODE_LTP)
@@ -412,10 +450,37 @@ def start_angel_one_feed(db: Session = Depends(get_db)) -> AngelOneFeedStartResp
     return AngelOneFeedStartResponse(**result)
 
 
+def _feed_users(except_user: Optional[str]) -> list[str]:
+    """Other users whose running algo or open position needs the shared price feed."""
+    from app.strategy.user_strategy_registry import get_active_dual_engine_contexts
+
+    return [uid for uid, _engines, _b in get_active_dual_engine_contexts() if uid != except_user]
+
+
+def release_feed(user_id: Optional[str], client_code: Optional[str]) -> None:
+    """A user disconnected Angel One. The feed is shared: stop it only when nobody else needs it."""
+    if _feed_users(user_id) and angel_one_feed._running and not angel_one_feed.simulated:
+        if angel_one_feed._client_code != client_code:
+            return  # it runs on someone else's login
+        other = _real_session_adapter()
+        if other is not None:
+            angel_one_feed.configure(other._jwt_token, other._feed_token, other._api_key or "", other._client_code or "")
+            angel_one_feed.reconnect()
+            logger.warning("Price feed moved to another connected Angel One login")
+            return
+    angel_one_feed.stop()
+
+
 @router.post("/angel-one/stop-feed")
 def stop_angel_one_feed(db: Session = Depends(get_db)) -> dict:
     """Stop the Angel One WebSocket live market data feed for the current session."""
+    from app.execution.live_state import real_exposure
+
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+    if real_exposure(user_id):
+        raise HTTPException(status_code=409, detail="A REAL position is open: its stop loss needs the live feed.")
+    if _feed_users(user_id):
+        raise HTTPException(status_code=409, detail="Another user's algo is using this live feed, so it stays on.")
     try:
         if user_id:
             from app.strategy.user_strategy_registry import get_user_strategy_engine
@@ -803,6 +868,9 @@ def read_candles(
             end_dt = None
     if start_dt and end_dt and start_dt >= end_dt:
         raise HTTPException(status_code=422, detail="start must be earlier than end")
+    from app.execution.live_state import is_live_now
+
+    user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
     records = get_candles(db, instrument_id, start_dt, end_dt, limit, timeframe_minutes)
     if not records:
         try:
@@ -810,7 +878,6 @@ def read_candles(
             from app.broker.base import BrokerType
             from app.options.live_market_service import live_option_service
 
-            user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
             adapter = get_user_broker_registry(user_id, db=db).get_adapter(BrokerType.ANGEL_ONE)
             is_live_adapter = getattr(adapter, "_connected", False) and (
                 getattr(adapter, "_live_authenticated", False) or not getattr(adapter, "_sandbox", True)
@@ -830,6 +897,7 @@ def read_candles(
                         exchange=exchange,
                         symbol_token=token,
                         interval=interval_map.get(timeframe_minutes, "FIVE_MINUTE"),
+                        live=is_live_now(user_id),
                     )
                     if hist:
                         from app.market_data.schemas import Candle
@@ -849,7 +917,7 @@ def read_candles(
         except Exception as exc:
             logger.warning("Historical candle fetch from Angel One failed: %s", exc)
 
-    if not records:
+    if not records and not is_live_now(user_id):  # LIVE never shows made-up candles
         records = _seed_intraday_candles(db, instrument_id, timeframe_minutes)
     if not records:
         return []

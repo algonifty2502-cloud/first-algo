@@ -104,7 +104,9 @@ def test_live_trades_are_closed_broker_round_trips(fake_broker):
     t = trades[0]
     assert t["instrument_identifier"] == "NIFTY08DEC2625600PE"
     assert t["average_entry_price"] == "20.00" and t["average_exit_price"] == "38.50"
-    assert t["net_realized_pnl"] == "1202.50"
+    assert t["gross_realized_pnl"] == "1202.50"
+    assert Decimal(t["transaction_costs"]) > 47  # two orders of ₹20 + GST, plus STT and exchange charges
+    assert Decimal(t["net_realized_pnl"]) == Decimal("1202.50") - Decimal(t["transaction_costs"])
 
 
 def test_live_data_is_cached_briefly_to_respect_broker_rate_limits(fake_broker):

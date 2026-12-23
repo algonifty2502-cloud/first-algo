@@ -136,6 +136,8 @@ def live_user(monkeypatch):
     from app.risk.service import update_risk_settings
 
     monkeypatch.setattr("app.risk.engine.LIVE_MIS_SQUARE_OFF_LIMIT", dtime(23, 59))
+    # SYMBOL's own expiry day, so it is never "expired" whatever day the tests run.
+    monkeypatch.setattr("app.risk.guard._today_ist", lambda: datetime(2026, 12, 8).date())
     with factory() as session:
         session.info["user_id"] = uid
         update_risk_settings(session, RiskSettingsUpdate(square_off_time=dtime(23, 59)))
@@ -163,7 +165,7 @@ def live_user(monkeypatch):
         for t in threading.enumerate():
             if t.name.startswith(("live-buy-confirm", "live-sell-confirm")):
                 t.join(timeout=20)
-        clear_user_strategy_engine(uid)
+        clear_user_strategy_engine(uid, force=True)
         clear_user_broker_registry(uid)
         paper_bridge._LIVE_EXIT_LAST_ATTEMPT.clear()
         live_resting.reset()
@@ -295,7 +297,12 @@ def test_exit_when_demat_already_flat_places_no_order(live_user):
     assert _wait_for(lambda: eng.setup.state == ThreeCandleState.POSITION_OPEN)
     _confirmations_done()  # target LIMIT SELL is resting before the exit tick
 
-    fake.net[SYMBOL] = 0  # squared off manually
+    fake.net[SYMBOL] = 0  # squared off manually: Angel One's order book lists that SELL
+    fake.orders["MANUAL1"] = {
+        "orderid": "MANUAL1", "tradingsymbol": SYMBOL, "transactiontype": "SELL", "ordertype": "MARKET",
+        "variety": "NORMAL", "ordertag": "", "price": "0", "triggerprice": "0", "quantity": "130",
+        "filledshares": "130", "averageprice": 100.0, "orderstatus": "complete", "text": "",
+    }
     eng.process_tick(Decimal("89"), ts + timedelta(seconds=30))
     handle_strategy_signals(eng, _tick("89", ts + timedelta(seconds=30)), user_id=uid, side="CE", lots=2)
     assert [p for p in fake.placed if p["ordertype"] == "MARKET"] == []  # no SELL sent

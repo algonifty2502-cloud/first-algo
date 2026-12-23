@@ -373,13 +373,77 @@ def _square_off_live_positions(db: Session, user_id: Optional[str], reason: str,
                                                 error=str(result.get("error") or result.get("status"))))
 
 
+def _report_real_positions_in_paper(user_id: Optional[str], report: SquareOffReport) -> None:
+    """PAPER mode but a real position is still open (LIVE was switched off meanwhile): say so, loudly."""
+    from app.execution.live_state import real_exposure
+
+    for symbol in real_exposure(user_id):
+        report.failed.append(FailedPosition(
+            instrument_identifier=symbol, quantity=0,
+            error="REAL position open in Angel One but LIVE mode is OFF: close it in the Angel One app"))
+
+
+def _square_off_unknown_live_positions(db: Session, user_id: Optional[str], reason: str, report: SquareOffReport) -> None:
+    """After the known positions: sell whatever the algo's own BUY orders left in the demat."""
+    from app.execution import live_resting, live_safety
+    from app.execution.paper_bridge import _broker_net_qty
+
+    if not user_id:
+        return
+    reg, adapter = live_resting._live_route(user_id)
+    if reg is None or not hasattr(adapter, "fetch_order_book"):
+        return
+    # BUYs still waiting at the exchange go first, so nothing new fills after the square-off.
+    for side in ("CE", "PE"):
+        with live_resting.key_lock(user_id, side):
+            order = live_resting.get(user_id, side, "ENTRY")
+            if order is not None:
+                live_resting._cancel_entry(user_id, side, order, reg, adapter, reason)
+    pytime.sleep(live_safety.RECHECK_SECONDS)
+    rows = live_safety.read_book(adapter)
+    if rows is None:
+        report.failed.append(FailedPosition(
+            instrument_identifier="Angel One order book", quantity=0,
+            error="could not be read; check the Angel One app for open positions"))
+        return
+    known = {c.instrument_identifier for c in report.closed} | {f.instrument_identifier for f in report.failed}
+    for symbol in dict.fromkeys(r.symbol for r in rows if r.kind and r.buy and r.filled):
+        qty = live_safety._stray_quantity(rows, symbol)
+        if qty <= 0 or symbol in known:
+            continue
+        held = _broker_net_qty(adapter, symbol)
+        if held is not None and held <= 0:
+            continue
+        buy = [r for r in rows if r.symbol == symbol and r.kind and r.buy and r.filled][-1]
+        for row in rows:
+            if row.symbol == symbol and row.open and row.kind == "ALGOT":
+                live_resting.cancel_or_watch(adapter, live_resting.RestingOrder(
+                    "TARGET", user_id, buy.leg, "", symbol, row.order_id, row.price, row.quantity, row.variety,
+                    pytime.monotonic()))
+        qty = min(qty, held) if held is not None else qty
+        try:
+            order_id = live_safety.sell_now(reg, user_id, buy.leg, symbol, qty, buy.setup)
+        except Exception as exc:
+            report.failed.append(FailedPosition(instrument_identifier=symbol, quantity=qty, error=str(exc)))
+            continue
+        final = adapter.wait_for_order_final(order_id) if hasattr(adapter, "wait_for_order_final") else None
+        if final is not None and final.filled_quantity >= qty:
+            report.closed.append(ClosedPosition(
+                instrument_identifier=symbol, quantity=qty, exit_price=str(final.average_fill_price or "MARKET"),
+                price_source="BROKER_FILL", order_id=order_id))
+        else:
+            report.failed.append(FailedPosition(
+                instrument_identifier=symbol, quantity=qty,
+                error=(final.status_message if final is not None else "") or "SELL not confirmed yet"))
+
+
 def _build_message(report: SquareOffReport) -> str:
     title = "Emergency Stop" if report.reason == EMERGENCY_STOP else "Intraday square-off"
     if report.closed:
         legs = ", ".join(f"{c.instrument_identifier} x{c.quantity} @ ₹{c.exit_price}" for c in report.closed)
         msg = f"{title}: squared off {len(report.closed)} position(s) at live rate — {legs}. Algo stopped."
     else:
-        msg = f"{title}: no open positions. Algo stopped."
+        msg = f"{title}: Algo stopped." if report.failed else f"{title}: no open positions. Algo stopped."
     if report.failed:
         msg += " FAILED to close: " + ", ".join(f"{f.instrument_identifier} ({f.error})" for f in report.failed) + "."
     return msg
@@ -408,8 +472,10 @@ def square_off_all_and_stop_algo(db: Session, user_id: Optional[str], reason: st
             if is_paper:
                 report.cancelled_orders = _cancel_pending_paper_orders(db)
                 _square_off_paper_positions(db, user_id, reason, report)
+                _report_real_positions_in_paper(user_id, report)
             else:
                 _square_off_live_positions(db, user_id, reason, report)
+                _square_off_unknown_live_positions(db, user_id, reason, report)
         finally:
             for lock in held:
                 lock.release()
@@ -438,6 +504,10 @@ def square_off_all_and_stop_algo(db: Session, user_id: Optional[str], reason: st
         db.rollback()
 
     publish_risk_event(user_id, report)
+    if report.failed and (not is_paper or any("REAL position" in f.error for f in report.failed)):
+        from app.execution import live_alerts
+
+        live_alerts.notify(user_id, "Square-off FAILED - position still open", report.message, key="square-off")
     logger.warning("[%s] user=%s %s", reason, user_id, report.message)
     return report
 
@@ -478,7 +548,11 @@ def run_intraday_square_off_check(now: Optional[datetime] = None) -> list[tuple[
         if not _user_algo_running_or_holding(side_engines, legacy):
             continue
         last = _INTRADAY_LAST_ATTEMPT.get(uid)
-        if last is not None and pytime.monotonic() - last < _INTRADAY_RETRY_SECONDS:
+        # A real position with LIVE switched off cannot be sold from here: remind, do not flood the log.
+        from app.execution.live_state import is_live_now, real_exposure
+
+        retry = _INTRADAY_RETRY_SECONDS if is_live_now(uid) or not real_exposure(uid) else 600.0
+        if last is not None and pytime.monotonic() - last < retry:
             continue
         try:
             with app_db.SessionLocal() as session:

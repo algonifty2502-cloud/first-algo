@@ -61,6 +61,22 @@ class LiveNiftyOptionService:
             except Exception as e:
                 logger.error("Failed to load real NIFTY options instruments: %s", e)
 
+    def replace_instruments(self, rows: list[dict]) -> None:
+        """Switch to a newly read contract list. Contracts of the old list stay findable by symbol and
+        token (an open position or today's records may still use them) but are no longer offered."""
+        by_expiry: dict[str, list[dict]] = {}
+        by_symbol, by_token = dict(self._by_symbol), dict(self._by_token)
+        for item in rows:
+            by_expiry.setdefault(item["expiry_date"], []).append(item)
+            by_symbol[item["symbol"]] = item
+            by_token[str(item["token"])] = item
+        self._instruments, self._by_expiry, self._by_symbol, self._by_token = rows, by_expiry, by_symbol, by_token
+
+    def nearest_expiry(self, today: Optional[date] = None) -> Optional[date]:
+        day = (today or datetime.now(MARKET_TZ).date()).isoformat()
+        coming = [e for e in self._by_expiry if e >= day]
+        return date.fromisoformat(min(coming)) if coming else None
+
     def get_live_expiries(self, count: int = 10) -> list[ExpiryOption]:
         """Returns real Angel One SmartAPI NIFTY options market expiries."""
         today = datetime.now(MARKET_TZ).date()

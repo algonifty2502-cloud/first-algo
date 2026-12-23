@@ -122,6 +122,14 @@ app_db.Base.metadata.create_all(app_db.engine)
 
 
 @pytest.fixture(autouse=True)
+def _no_broker_read_gap(monkeypatch):
+    """The fake broker has no request limit; test_live_medium checks the spacing itself."""
+    from app.broker.angel_one import AngelOneAdapter
+
+    monkeypatch.setattr(AngelOneAdapter, "_READ_GAP_SECONDS", 0.0)
+
+
+@pytest.fixture(autouse=True)
 def _stop_angel_one_feed():
     yield
     from app.market_data.angel_one_feed import angel_one_feed

@@ -34,6 +34,13 @@ NIFTY_EXCHANGE_TYPE = 1  # NSE
 
 WS_URL = "wss://smartapisocket.angelone.in/smart-stream"
 
+HEARTBEAT_SECONDS = 10.0            # Angel One closes a connection without a "ping" for 30 s
+SILENCE_LIMIT_SECONDS = 25.0        # not even a "pong" for this long: the connection is dead
+NO_TICK_LIMIT_SECONDS = 30.0        # prices were flowing, then none for this long in market hours
+RECONNECT_FIRST_SECONDS = 1
+RECONNECT_MAX_SECONDS = 5
+RECONNECT_REFUSED_MAX_SECONDS = 60  # login refused (HTTP 401): only a new broker login helps
+
 # Action codes
 ACTION_SUBSCRIBE = 1
 ACTION_UNSUBSCRIBE = 0
@@ -112,6 +119,12 @@ class AngelOneFeed:
         # (not only on the next reconnect).
         self._ws = None
 
+        self._last_message_at = 0.0   # monotonic time of the last message of any kind (ticks, pong)
+        self._got_data = False        # this connection delivered something
+        self._last_fresh_tick_at = 0.0  # monotonic time of the last tick with a current exchange time
+        # True while the prices are random paper-simulation ticks; LIVE users never act on them.
+        self.simulated = False
+
         # Feed state visible to callers
         self.connected = False
         self.last_error: Optional[str] = None
@@ -188,6 +201,7 @@ class AngelOneFeed:
             self.last_error = "Credentials not configured. Call configure() first."
             return False
         self._running = True
+        self.simulated = False
         self._thread = threading.Thread(target=self._run_event_loop, name="angel-one-feed", daemon=True)
         self._thread.start()
         logger.info("AngelOneFeed: background thread started")
@@ -206,6 +220,7 @@ class AngelOneFeed:
         if self._running:
             return True
         self._running = True
+        self.simulated = True
         self.connected = True
         self._thread = threading.Thread(
             target=self._run_paper_simulation,
@@ -308,7 +323,19 @@ class AngelOneFeed:
                 pass
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5)
+        if self.simulated:
+            # Random prices must never be mistaken for the market once the real feed starts.
+            self.simulated = False
+            self.last_ltp.clear()
+            self.last_tick_at_by_token.clear()
+            self.last_tick_at = None
         logger.info("AngelOneFeed: stopped")
+
+    def reconnect(self) -> None:
+        """Drop the open connection; the feed comes back within a second with the current credentials."""
+        ws, loop = self._ws, self._loop
+        if ws is not None and loop is not None and not loop.is_closed():
+            asyncio.run_coroutine_threadsafe(ws.close(), loop)
 
     def status_dict(self) -> dict:
         """Return a JSON-serializable status snapshot."""
@@ -341,23 +368,30 @@ class AngelOneFeed:
             self.connected = False
 
     async def _connect_loop(self) -> None:
-        """Reconnect loop with exponential back-off."""
+        """Reconnect loop. A connection that worked is reopened after a second; one that never
+        worked backs off, up to 5 s (a refused login, HTTP 401, up to 60 s)."""
         import websockets  # local import to avoid import error at module load
-        backoff = 2
-        max_backoff = 60
+        backoff = RECONNECT_FIRST_SECONDS
 
         while self._running:
+            self._got_data = False
+            limit = RECONNECT_MAX_SECONDS
             try:
                 await self._connect_once(websockets)
-                backoff = 2  # reset on clean disconnect
+                reason = "closed by Angel One"
             except Exception as exc:
-                self.connected = False
-                self.last_error = str(exc)
-                if not self._running:
-                    break
-                logger.warning("AngelOneFeed: connection error — %s. Retrying in %ds", exc, backoff)
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, max_backoff)
+                reason = str(exc) or type(exc).__name__
+                if "401" in reason:
+                    limit = RECONNECT_REFUSED_MAX_SECONDS
+                self.last_error = self.last_error if "401" in reason else reason
+            self.connected = False
+            if not self._running:
+                break
+            if self._got_data:
+                backoff = RECONNECT_FIRST_SECONDS
+            logger.warning("AngelOneFeed: disconnected — %s. Reconnecting in %ds", reason, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, limit)
 
     async def _connect_once(self, websockets) -> None:
         raw_jwt = (self._jwt_token or "").strip()
@@ -384,23 +418,28 @@ class AngelOneFeed:
                 ssl=ssl_context,
                 ping_interval=None,
                 ping_timeout=None,
-                close_timeout=10,
+                close_timeout=2,
             ) as ws:
                 self.connected = True
                 self.last_error = None
                 self._ws = ws
+                self._last_message_at = time.monotonic()
                 logger.info("AngelOneFeed: WebSocket connected successfully")
 
                 # Subscribe to all queued tokens
                 await self._send_subscribe(self._subscriptions, ws)
 
+                reader = asyncio.ensure_future(self._read_messages(ws))
+                heartbeat = asyncio.ensure_future(self._heartbeat(ws))
                 try:
-                    async for raw_message in ws:
-                        if not self._running:
-                            break
-                        self._handle_raw_message(raw_message)
+                    done, _pending = await asyncio.wait({reader, heartbeat}, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        task.result()  # raises what ended the connection
                 finally:
                     self._ws = None
+                    for task in (reader, heartbeat):
+                        task.cancel()
+                    await asyncio.gather(reader, heartbeat, return_exceptions=True)
         except Exception as exc:
             # If rejected with 401, toggle between raw token and Bearer for next attempt
             if "401" in str(exc):
@@ -410,6 +449,37 @@ class AngelOneFeed:
 
         self.connected = False
         logger.info("AngelOneFeed: WebSocket disconnected")
+
+    async def _read_messages(self, ws) -> None:
+        async for raw_message in ws:
+            if not self._running:
+                break
+            self._last_message_at = time.monotonic()
+            self._got_data = True
+            if raw_message in ("pong", b"pong"):
+                continue
+            self._handle_raw_message(raw_message)
+
+    async def _heartbeat(self, ws) -> None:
+        """Angel One needs a "ping" text at least every 30 s and answers "pong". A connection that
+        stays silent, or sends pongs but no price during market hours, is dropped and reopened."""
+        opened = time.monotonic()
+        while self._running:
+            await asyncio.sleep(HEARTBEAT_SECONDS)
+            now = time.monotonic()
+            if now - self._last_message_at > SILENCE_LIMIT_SECONDS:
+                raise ConnectionError(f"no data from Angel One for {now - self._last_message_at:.0f}s")
+            # Only when prices were flowing minutes ago (never on a holiday, when none come at all).
+            quiet = now - self._last_fresh_tick_at
+            if self._last_fresh_tick_at and now - opened > NO_TICK_LIMIT_SECONDS < quiet < 900 and self._market_open():
+                raise ConnectionError(f"no price from Angel One for {quiet:.0f}s in market hours")
+            await ws.send("ping")
+
+    @staticmethod
+    def _market_open() -> bool:
+        from app.market_data.routes import _in_market_session
+
+        return _in_market_session(datetime.now(timezone.utc))
 
     async def _send_subscribe(self, subscriptions: list[dict], ws=None) -> None:
         if not subscriptions:
@@ -468,6 +538,8 @@ class AngelOneFeed:
                 return
 
             self.last_tick_at = tick.received_at
+            if abs((tick.received_at - tick.exchange_timestamp).total_seconds()) < 60:
+                self._last_fresh_tick_at = time.monotonic()
             self.total_ticks_received += 1
             self.last_ltp[tick.token] = tick.last_traded_price
             self.last_tick_at_by_token[tick.token] = tick.received_at

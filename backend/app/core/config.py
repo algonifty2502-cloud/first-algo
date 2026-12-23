@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     angel_one_totp_key: str = ""
     # Optional: the public IP to report to Angel One (X-ClientPublicIP). Empty = detect it.
     angel_one_static_ip: str = ""
+    # NSE quantity freeze for one NIFTY options order (1755 = 27 lots since December 2026).
+    nifty_freeze_quantity: int = 1755
 
     model_config = SettingsConfigDict(
         env_file=Path(__file__).resolve().parents[3] / ".env",

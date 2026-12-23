@@ -99,7 +99,7 @@ def three_candle_status(db: Session = Depends(get_db)) -> dict:
         "candle_1": "Must be bearish (C1_CLOSE < C1_OPEN). Sets reference HIGH and LOW.",
         "candle_2": "Must break C1_LOW, close GREEN, and NEVER exceed C1_HIGH at any point.",
         "candle_3": "Intrabar breakout when live price strictly crosses above C2_HIGH.",
-        "stop_loss": "Strictly C2_LOW (low of setup green candle). Dynamic for every setup.",
+        "stop_loss": "C2_LOW - 0.50 (half a point below the low of the setup's green candle). Dynamic for every setup.",
         "profit_target": "(C2_HIGH - C2_LOW) * 80% (80% of Candle 2 range above entry). Dynamic for every setup.",
     }
     return summary
@@ -142,6 +142,8 @@ class SimulationEntryRequest(BaseModel):
     pe_strike: Optional[float] = None
     expiry: Optional[str] = None
     side: Literal["CE", "PE"] = "CE"
+    # LIVE mode only: the user confirmed that this buys with real money.
+    confirm_live: bool = False
 
 
 @router.post("/three-candle/reset")
@@ -149,6 +151,7 @@ def reset_strategy_engine(db: Session = Depends(get_db)) -> dict:
     """Reset the authenticated user's 3-candle strategy state to IDLE across CE, PE, and legacy engines."""
     from sqlalchemy import select
     from app.execution.models import PaperPositionRecord
+    from app.execution.live_state import contract_locked
     from app.strategy.models import StrategySetupRecord
 
     user_id = db.info.get("user_id")
@@ -179,7 +182,7 @@ def reset_strategy_engine(db: Session = Depends(get_db)) -> dict:
     if user_id:
         dual = get_user_dual_strategy_engines(user_id, db)
         for side, side_engine in dual.items():
-            if side_engine.setup.has_active_position:
+            if contract_locked(user_id, side_engine.setup):
                 continue
             sym = side_engine.setup.selected_contract_id or f"NIFTY_{side}"
             was_valid = side_engine.setup.data_feed_valid
@@ -214,6 +217,12 @@ def simulate_strategy_entry(
     target_side = body.side if body else "CE"
 
     base_time = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    if user_id and get_user_broker_registry(user_id, db=db).is_live_trading_enabled() \
+            and not (body and body.confirm_live):
+        raise HTTPException(
+            status_code=409,
+            detail="LIVE mode is ON: TEST BUY sends a REAL order with real money. Confirm it, or switch to PAPER first.",
+        )
     if user_id:
         bindings = bind_user_dual_contracts(
             user_id=user_id,
@@ -373,6 +382,8 @@ def automation_status(db: Session = Depends(get_db)) -> dict:
     try:
         from app.market_data.angel_one_feed import angel_one_feed
         from app.broker.base import BrokerType
+        from app.execution.live_alerts import notices as live_notices
+        from app.execution.live_monitor import problems as live_problems
         from app.risk.square_off import latest_risk_event
 
         user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
@@ -459,11 +470,20 @@ def automation_status(db: Session = Depends(get_db)) -> dict:
             "risk_event": latest_risk_event(user_id),
             "enabled_sides": _enabled_sides_for(user_id, db),
             "auto_strike": _auto_strike_for(user_id, db),
+            "live_problems": live_problems(user_id) if is_live_mode else [],
+            "live_notices": live_notices(user_id) if is_live_mode else [],
         }
     except Exception as exc:
         logger.exception("Error reading automation_status: %s", exc)
+        # Show what is really known (from memory), never "PAPER / stopped" by default.
+        from app.execution.live_state import is_live_now
+        from app.strategy.algo_state import last_known_running
+
+        uid = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None
+        live, running = is_live_now(uid), last_known_running(uid)
         return {
-            "automation": "stopped",
+            "automation": "active" if running else "stopped",
+            "status_error": True,
             "strategy_name": "EXACT_3_CANDLE_BREAKOUT_WITH_SECOND_CANDLE_HIGH_INVALIDATION",
             "setup_state": "IDLE",
             "status_message": f"Strategy engine status check: {exc}",
@@ -476,9 +496,9 @@ def automation_status(db: Session = Depends(get_db)) -> dict:
             "nifty_ltp": None,
             "selected_contract_locked": False,
             "start_enabled": False,
-            "reason": "Strategy status unavailable.",
-            "execution_mode": "PAPER",
-            "live_order_execution": False,
+            "reason": "Status could not be read just now; showing the last known state.",
+            "execution_mode": "LIVE" if live else "PAPER",
+            "live_order_execution": live,
         }
 
 
@@ -530,6 +550,39 @@ def _assert_algo_start_allowed(db: Session) -> None:
         )
 
 
+def _assert_live_ready(user_id: Optional[str], db: Session, body: Optional[AutomationStartRequest] = None) -> None:
+    """LIVE: find out now, not at the first breakout, that Angel One would refuse the order."""
+    from app.execution import live_monitor
+    from app.execution.live_lease import live_lease
+
+    registry = get_user_broker_registry(user_id, db=db)
+    if not user_id or not registry.is_live_trading_enabled():
+        return
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app.core.market_calendar import closed_reason
+    from app.risk.guard import freeze_block_reason
+
+    closed = closed_reason(datetime.now(ZoneInfo("Asia/Kolkata")).date())
+    if closed:
+        raise HTTPException(status_code=409, detail=f"LIVE algo not started: the market is closed today ({closed}).")
+    if body is not None:
+        lots = max([body.ce_lots] * body.ce_enabled + [body.pe_lots] * body.pe_enabled, default=1)
+        too_many = freeze_block_reason(lots, None)
+        if too_many:
+            raise HTTPException(status_code=409, detail=f"LIVE algo not started: {too_many}.")
+    adapter = registry.get_adapter(registry.selected_broker)
+    problem = adapter.session_problem() if hasattr(adapter, "session_problem") else None
+    if problem:
+        raise HTTPException(status_code=409, detail=f"LIVE algo not started. {problem}")
+    if not live_lease.ensure_owner():
+        raise HTTPException(status_code=409, detail=(
+            f"LIVE algo not started here: another server ({live_lease.holder or 'unknown'}) handles LIVE orders. "
+            "Use the main website."))
+    live_monitor.clear(user_id, "login")
+
+
 def _persist_setups_in_background(db: Session, user_id: Optional[str], setups: list) -> None:
     """Save the engines' setups without making Start / Pause Algo wait on them.
 
@@ -574,6 +627,7 @@ def start_automation(
 
     if hasattr(db, "info"):
         _assert_algo_start_allowed(db)
+        _assert_live_ready(user_id, db, body)
 
     if not angel_one_feed.connected:
         res = start_angel_one_feed_from_broker(user_id=user_id)

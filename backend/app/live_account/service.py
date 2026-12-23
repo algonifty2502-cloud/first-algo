@@ -19,6 +19,7 @@ from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
 
 from app.broker.base import BrokerType
+from app.live_account import history
 
 logger = logging.getLogger(__name__)
 
@@ -275,12 +276,32 @@ def _rms(user_id, adapter) -> tuple[dict[str, Any], dict[str, Any]]:
     return {}, {"state": "UNAVAILABLE", "message": f"{reason}. Funds will appear once the broker returns them.", "as_of": None}
 
 
+def _reader(adapter: Any, name: str, fetch: Callable[[], dict[str, Any]]) -> Callable[[], dict[str, Any]]:
+    """The page shares replies with the order checks, so it never uses up their request limit."""
+    recent = getattr(adapter, "recent_or_fetch", None)
+    return (lambda: recent(name)) if recent is not None else fetch
+
+
 def _positions(user_id, adapter) -> list[dict[str, Any]]:
-    return list(_fetch(user_id, "positions (getPosition)", adapter.fetch_positions) or [])
+    return list(_fetch(user_id, "positions (getPosition)", _reader(adapter, "getPosition", adapter.fetch_positions)) or [])
 
 
 def _order_book(user_id, adapter) -> list[dict[str, Any]]:
-    return list(_fetch(user_id, "orders (getOrderBook)", adapter.fetch_order_book) or [])
+    rows = list(_fetch(user_id, "orders (getOrderBook)", _reader(adapter, "getOrderBook", adapter.fetch_order_book)) or [])
+    history.save_orders(user_id, rows)
+    return rows
+
+
+def _today_trades(positions: list[dict[str, Any]], orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Today's trades from the order book; a round trip it does not explain comes from the positions."""
+    for o in orders:
+        reason = history._EXIT_REASON.get(str(o.get("orderid") or ""))
+        if reason:
+            o["exit_reason"] = reason
+    trades = history.trades_from_orders(orders)
+    known = {t["instrument_identifier"] for t in trades}
+    _open, closed = _position_rows(positions, orders)
+    return trades + [t for t in closed if t["instrument_identifier"] not in known]
 
 
 # ---------------------------------------------------------------------------
@@ -307,6 +328,7 @@ def _map_order(o: dict[str, Any]) -> dict[str, Any]:
         "order_id": str(o.get("orderid") or ""),
         "instrument_identifier": str(o.get("tradingsymbol") or ""),
         "side": str(o.get("transactiontype") or "").upper(),
+        "algo_order": str(o.get("ordertag") or "").startswith(("ALGO", "EXIT")),
         "requested_quantity": qty,
         "filled_quantity": filled,
         "average_fill_price": _money(avg) if avg > 0 else None,
@@ -316,7 +338,7 @@ def _map_order(o: dict[str, Any]) -> dict[str, Any]:
         "order_type": str(o.get("ordertype") or "MARKET").upper(),
         "trigger_price": _money(trigger) if trigger > 0 else None,
         "charges": None,
-        "exit_reason": None,
+        "exit_reason": o.get("exit_reason"),
         "created_at": _iso(created) or datetime.now(timezone.utc).isoformat(),
         "product_type": o.get("producttype"),
         "exchange": o.get("exchange"),
@@ -393,22 +415,40 @@ def _position_rows(positions: list[dict[str, Any]], orders: list[dict[str, Any]]
 # Public reads (used by routes)
 # ---------------------------------------------------------------------------
 def live_orders(user_id: Optional[str], db: Any = None, order_date: Optional[str] = None, limit: int = 100) -> list[dict]:
-    # Broker order book only holds the current trading day.
-    if order_date and order_date != today_ist():
-        return []
+    # Angel One's order book only holds the current trading day; earlier days come from our own copy.
     adapter = _connected_angel_adapter(user_id, db)
-    rows = [_map_order(o) for o in _order_book(user_id, adapter)]
+    if order_date and order_date != today_ist():
+        raw = history.stored_days(user_id, order_date).get(order_date, [])
+    else:
+        raw = _order_book(user_id, adapter)
+    rows = [_map_order(o) for o in raw]
     rows.sort(key=lambda r: r["created_at"], reverse=True)
     return rows[:limit]
 
 
 def live_trades(user_id: Optional[str], db: Any = None, trade_date: Optional[str] = None, limit: int = 100) -> list[dict]:
-    if trade_date and trade_date != today_ist():
-        return []
     adapter = _connected_angel_adapter(user_id, db)
-    _open, closed = _position_rows(_positions(user_id, adapter), _order_book(user_id, adapter))
+    if trade_date and trade_date != today_ist():
+        closed = history.trades_from_orders(history.stored_days(user_id, trade_date).get(trade_date, []))
+    else:
+        closed = _today_trades(_positions(user_id, adapter), _order_book(user_id, adapter))
+        if not trade_date:
+            for day, raw in history.stored_days(user_id, limit_days=60).items():
+                if day != today_ist():
+                    closed.extend(history.trades_from_orders(raw))
     closed.sort(key=lambda r: r["closed_at"] or r["opened_at"], reverse=True)
     return closed[:limit]
+
+
+def live_pnl_history(user_id: Optional[str], db: Any = None) -> dict[str, Any]:
+    """All stored LIVE trades per day; today's are read fresh when Angel One answers."""
+    try:
+        adapter = _connected_angel_adapter(user_id, db)
+        today = _today_trades(_positions(user_id, adapter), _order_book(user_id, adapter))
+    except LiveAccountError as exc:
+        logger.info("LIVE P&L history without fresh data: %s", exc)
+        today = []
+    return history.pnl_history(user_id, today, today_ist())
 
 
 def live_daily_pnl(user_id: Optional[str], db: Any = None) -> Optional[Decimal]:
@@ -429,12 +469,75 @@ def live_daily_pnl(user_id: Optional[str], db: Any = None) -> Optional[Decimal]:
     return day_pnl
 
 
+def _algo_engine(user_id: Optional[str], symbol: str):
+    """(side, engine) of the algo position on this contract, else (None, None)."""
+    from app.execution.live_state import is_real_position
+    from app.strategy import user_strategy_registry as usr
+
+    with usr._REGISTRY_LOCK:
+        engines = dict(usr._user_side_engines.get(user_id or "", {}))
+    for side, eng in engines.items():
+        if is_real_position(eng.setup) and eng.setup.selected_contract_id == symbol:
+            return side, eng
+    return None, None
+
+
+def _mark_algo_positions(user_id: Optional[str], rows: list[dict]) -> None:
+    """Show the algo's own SL / target on its position; other demat positions stay as they are."""
+    for row in rows:
+        _side, eng = _algo_engine(user_id, row["instrument_identifier"])
+        row["algo_position"] = eng is not None
+        if eng is not None:
+            s = eng.setup
+            row["stop_loss_price"] = _money(s.stop_loss_level) if s.stop_loss_level is not None else None
+            row["target_price"] = _money(s.target_level) if s.target_level is not None else None
+
+
+def close_algo_position(user_id: Optional[str], symbol: str, db: Any) -> dict[str, Any]:
+    """Sell one open algo position now, at market, through the same path as a stop loss (its resting
+    target is cancelled first). The algo itself keeps running."""
+    from app.execution.live_lease import live_lease
+    from app.execution.live_state import is_live_now
+    from app.execution.paper_bridge import _get_exec_lock, submit_live_exit
+
+    if not is_live_now(user_id):
+        raise LiveAccountError("LIVE mode is OFF: close this position in the Angel One app.")
+    side, engine = _algo_engine(user_id, symbol)
+    if engine is None:
+        raise LiveAccountError(f"{symbol} was not opened by the algo: close it in the Angel One app.")
+    if not live_lease.ensure_owner():
+        raise LiveAccountError(f"LIVE orders are handled by another server ({live_lease.holder or 'unknown'}).")
+    lock = _get_exec_lock(user_id, side)
+    if not lock.acquire(timeout=5.0):
+        raise LiveAccountError(f"{symbol}: another order is being processed. Try again in a few seconds.")
+    try:
+        if engine.setup.state.value == "EXIT_ORDER_PENDING" or not engine.setup.has_active_position:
+            raise LiveAccountError(f"{symbol} is already being sold.")
+        result = submit_live_exit(db, engine, "MANUAL_EXIT", side=side, wait=True)
+    finally:
+        lock.release()
+    clear_live_account_cache(user_id)
+    status = result.get("status")
+    if status == "FAILED":
+        raise LiveAccountError(f"{symbol} NOT sold: {result.get('error')}")
+    if status == "FILLED":
+        message = f"{symbol}: sold {result.get('quantity')} @ ₹{result.get('price')}."
+    elif status == "FLAT":
+        message = f"{symbol}: nothing left in the demat; the algo position is closed."
+    else:
+        message = f"{symbol}: SELL sent, waiting for Angel One's confirmation. Check the Order tab."
+    return {"status": status, "message": message, "order_id": result.get("order_id")}
+
+
 def live_portfolio_summary(user_id: Optional[str], db: Any = None) -> dict[str, Any]:
     adapter = _connected_angel_adapter(user_id, db)
     rms, funds_status = _rms(user_id, adapter)
     positions = _positions(user_id, adapter)
     orders = _order_book(user_id, adapter)
-    open_rows, closed_rows = _position_rows(positions, orders)
+    open_rows, _closed = _position_rows(positions, orders)
+    closed_rows = _today_trades(positions, orders)
+    charges = sum((_dec(t.get("transaction_costs")) for t in closed_rows), Decimal("0"))
+    _mark_algo_positions(user_id, open_rows)
 
     realised = sum((_dec(p.get("realised")) for p in positions), Decimal("0"))
     unrealised = sum((_dec(p.get("unrealised")) for p in positions), Decimal("0"))
@@ -459,7 +562,7 @@ def live_portfolio_summary(user_id: Optional[str], db: Any = None) -> dict[str, 
         "used_capital": _money(used) if rms else None,
         "reserved_funds": "0.00",
         "current_equity": _money(net) if rms else None,
-        "total_charges": "0.00",
+        "total_charges": _money(charges),
         "open_positions": open_rows,
         "closed_positions": len(closed_rows),
         "realized_gross_pnl": _money(realised),
@@ -472,8 +575,8 @@ def live_portfolio_summary(user_id: Optional[str], db: Any = None) -> dict[str, 
         "losing_trades": losses,
         "break_even_trades": even,
         "win_rate_pct": win_rate,
-        "brokerage_and_cost_estimate": "0.00",
-        "cost_estimate_configured": False,
+        "brokerage_and_cost_estimate": _money(charges),
+        "cost_estimate_configured": True,
         "latest_mark_price": latest_mark,
         "latest_mark_at": datetime.now(timezone.utc).isoformat() if latest_mark else None,
         "source": "BROKER",

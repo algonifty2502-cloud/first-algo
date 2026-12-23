@@ -113,6 +113,12 @@ class BrokerOrderResponse(BaseModel):
     status_message: Optional[str] = None
     broker_timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     is_live: bool = False
+    # The broker will not change this order any more (complete / rejected / cancelled).
+    is_final: bool = False
+
+
+class OrderOutcomeUnknown(RuntimeError):
+    """The order was sent but the broker's answer was lost and could not be looked up: it may exist."""
 
 
 class BrokerTrade(BaseModel):

@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.live_account.service import LiveAccountError, live_orders, live_portfolio_summary, live_trades
+from app.live_account.service import LiveAccountError, close_algo_position, live_orders, live_pnl_history, live_portfolio_summary, live_trades
 
 router = APIRouter(prefix="/api/v1/live", tags=["live-account"])
 
@@ -22,6 +22,24 @@ def _http(exc: LiveAccountError) -> HTTPException:
 def live_summary(db: Session = Depends(get_db)) -> dict[str, Any]:
     try:
         return live_portfolio_summary(_uid(db), db)
+    except LiveAccountError as exc:
+        raise _http(exc)
+
+
+@router.get("/pnl-history")
+def live_pnl(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Closed LIVE trades grouped by trading day (never the paper ledger)."""
+    return live_pnl_history(_uid(db), db)
+
+
+@router.post("/positions/exit")
+def exit_live_position(
+    instrument_identifier: Annotated[str, Query(min_length=1, max_length=100)],
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Square off one open algo position with a real MARKET SELL."""
+    try:
+        return close_algo_position(_uid(db), instrument_identifier, db)
     except LiveAccountError as exc:
         raise _http(exc)
 

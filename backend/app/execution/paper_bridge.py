@@ -268,6 +268,11 @@ def is_paper_trading_mode(user_id: Optional[str] = None) -> bool:
     # By default, paper trading is active and live broker orders are strictly forbidden.
     from app.broker.registry import get_user_broker_registry
     registry = get_user_broker_registry(user_id)
+    if getattr(registry, "restore_failed", False):
+        # Never guess PAPER for someone who may hold a real position: skip this tick, try again.
+        from app.broker.registry import BrokerStateUnknown
+
+        raise BrokerStateUnknown("Saved broker mode could not be read; nothing executed")
     return not registry.is_live_trading_enabled()
 
 
@@ -297,6 +302,13 @@ def handle_strategy_signals(
         from app.execution import live_resting
 
         live_resting.wake()
+    elif side and setup.has_active_position:
+        # A real position (also one restored after a restart) always has the reconciler running.
+        from app.execution import live_resting
+        from app.execution.live_state import is_live_now, is_real_position
+
+        if is_real_position(setup) and is_live_now(user_id):
+            live_resting.ensure_running()
 
     # Guard: If data feed is not valid, block new entries but preserve existing positions
     if not setup.data_feed_valid and not setup.has_active_position:
@@ -348,6 +360,10 @@ def handle_strategy_signals(
             return
 
         is_paper = is_paper_trading_mode(session.info.get("user_id"))
+        if is_paper and setup.has_active_position and _real_position_in_paper_mode(setup, target_uid):
+            return
+        if not is_paper and not _this_server_trades(engine):
+            return
 
         # 1. Check Breakout Entry Signal
         if setup.state == ThreeCandleState.ENTRY_TRIGGERED and not setup.has_active_position:
@@ -406,6 +422,33 @@ def handle_strategy_signals(
             logger.exception("Error in strategy execution bridge: %s", exc)
     finally:
         exec_lock.release()
+
+
+def _real_position_in_paper_mode(setup: ThreeCandleSetup, user_id: Optional[str]) -> bool:
+    """LIVE was switched off while a real position is open: the paper ledger must not "close" it."""
+    from app.execution.live_state import is_real_position
+
+    if not is_real_position(setup):
+        return False
+    setup.status_message = (f"REAL position {setup.selected_contract_id} is open in Angel One but LIVE mode is OFF: "
+                            "switch LIVE on or close it in the Angel One app.")
+    logger.error("%s (user %s)", setup.status_message, user_id)
+    return True
+
+
+def _this_server_trades(engine: ThreeCandleStrategyEngine) -> bool:
+    """LIVE orders go out from one server only. The other one drops the signal, so it can never
+    send it late if it takes over."""
+    from app.execution.live_lease import live_lease
+
+    setup = engine.setup
+    if live_lease.ensure_owner():
+        return True
+    if setup.state == ThreeCandleState.ENTRY_TRIGGERED and not setup.has_active_position:
+        setup.state = ThreeCandleState.INVALIDATED
+        setup.invalidation_reason = setup.status_message = (
+            f"LIVE orders are handled by another server ({live_lease.holder or 'unknown'}).")
+    return False
 
 
 _EXIT_RETRY_PENDING: set[tuple[Optional[str], Optional[str]]] = set()
@@ -824,6 +867,9 @@ def _execute_paper_exit(
 # ---------------------------------------------------------------------------
 
 _LIVE_CONFIRM_TIMEOUT_SECONDS = 8.0
+# Angel One turns a MARKET order into a limit order inside its price protection band. When the price
+# runs away from it, cancel the rest quickly and sell again at the new price.
+_LIVE_EXIT_CONFIRM_SECONDS = 3.0
 _UNKNOWN_RECHECKS = 3
 _UNKNOWN_RECHECK_SECONDS = 2.0
 _LIVE_EXIT_RETRY_SECONDS = 2.0
@@ -873,15 +919,17 @@ def _routed_adapter(broker_reg: Any) -> Any:
         return None
 
 
-def _final_order_state(adapter: Any, order_id: str, variety: str = "NORMAL") -> Any:
-    """Wait for the broker to finalise the order; cancel it if it is still open after the timeout."""
-    from app.broker.base import OrderStatus
+def _final_order_state(adapter: Any, order_id: str, variety: str = "NORMAL", timeout: Optional[float] = None) -> Any:
+    """Wait for the broker to finalise the order; cancel it if it is still open after the timeout.
+    The returned state can still be open (see `live_resting.is_done`) when the cancel failed."""
+    from app.execution.live_resting import is_done
 
     if adapter is None or not hasattr(adapter, "wait_for_order_final"):
         return None
-    final = adapter.wait_for_order_final(order_id, timeout_seconds=_LIVE_CONFIRM_TIMEOUT_SECONDS)
-    if final is not None and final.order_status in (OrderStatus.SUBMITTED, OrderStatus.PENDING, OrderStatus.PARTIALLY_FILLED):
-        logger.warning("Live order %s still open after %ss; cancelling remainder.", order_id, _LIVE_CONFIRM_TIMEOUT_SECONDS)
+    timeout = _LIVE_CONFIRM_TIMEOUT_SECONDS if timeout is None else timeout
+    final = adapter.wait_for_order_final(order_id, timeout_seconds=timeout)
+    if final is not None and not is_done(final):
+        logger.warning("Live order %s still open after %ss; cancelling remainder.", order_id, timeout)
         if hasattr(adapter, "cancel_live_order"):
             try:
                 adapter.cancel_live_order(order_id, variety=variety)
@@ -891,11 +939,11 @@ def _final_order_state(adapter: Any, order_id: str, variety: str = "NORMAL") -> 
     return final
 
 
-def _broker_net_qty(adapter: Any, symbol: str) -> Optional[int]:
+def _broker_net_qty(adapter: Any, symbol: str, quick: bool = False) -> Optional[int]:
     if adapter is None or not hasattr(adapter, "fetch_net_quantity"):
         return None
     try:
-        return adapter.fetch_net_quantity(symbol, "NFO")
+        return adapter.fetch_net_quantity(symbol, "NFO", quick=True) if quick else adapter.fetch_net_quantity(symbol, "NFO")
     except Exception as exc:
         logger.warning("Could not read demat net quantity for %s: %s", symbol, exc)
         return None
@@ -914,6 +962,52 @@ def _run_with_side_lock(user_id: Optional[str], side: Optional[str], fn) -> None
     finally:
         if got:
             lock.release()
+
+
+_SAVE_RETRY_SECONDS = (1.0, 2.0, 5.0, 10.0, 20.0, 30.0)
+
+
+def _save_live(db: Any, setup: Any, *, event: Optional[str] = None, message: str = "", severity: str = "INFO",
+               symbol: Optional[str] = None, details: Optional[dict[str, Any]] = None) -> bool:
+    """Save a LIVE setup (and its log entry). A database error never stops the order flow: the
+    order already exists at the broker, so the save is repeated in the background instead."""
+    if event:
+        from app.execution import live_alerts
+
+        live_alerts.on_event(getattr(setup, "user_id", None), event, message, symbol)
+
+    def _write(session) -> None:
+        if event:
+            record_event(session, category="live_execution", event=event, message=message, severity=severity,
+                         instrument_identifier=symbol, details=details)
+        persist_strategy_setup(session, setup)
+
+    try:
+        _write(db)
+        return True
+    except Exception as exc:
+        logger.error("LIVE setup %s not saved (%s); trying again in the background", setup.setup_id, exc)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    uid = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
+
+    def _retry() -> None:
+        for delay in _SAVE_RETRY_SECONDS:
+            time.sleep(delay)
+            try:
+                with SessionLocal() as session:
+                    if uid:
+                        session.info["user_id"] = uid
+                    _write(session)
+                return
+            except Exception as exc:
+                logger.warning("LIVE setup %s still not saved: %s", setup.setup_id, exc)
+        logger.error("LIVE setup %s could not be saved", setup.setup_id)
+
+    _start_background(f"live-save-{setup.setup_id[:8]}", _retry)
+    return False
 
 
 def _start_background(name: str, target) -> None:
@@ -935,13 +1029,21 @@ def _execute_live_entry(
     uid = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
 
     # No new LIVE risk after daily max loss (demat P&L), at / after square-off time, or in emergency.
-    from app.risk.guard import new_entry_block_reason
+    from app.execution import live_resting
+    from app.risk.guard import is_temporary_block, live_contract_block_reason, new_entry_block_reason
 
-    block = new_entry_block_reason(db, uid)
+    resting = live_resting.take_entry(uid, _side_of(setup.selected_contract_id, side), setup.setup_id) if uid else None
+    block = new_entry_block_reason(db, uid) or live_contract_block_reason(uid, setup.selected_contract_id, side)
+    if is_temporary_block(block):
+        if resting is not None:
+            # This BUY passed the check when it was placed and may be filled already: a check that
+            # cannot be made right now is no reason to throw the position away.
+            logger.warning("Resting BUY %s goes ahead although: %s", resting.order_id, block)
+            block = None
+        else:
+            time.sleep(1.0)
+            block = new_entry_block_reason(db, uid) or live_contract_block_reason(uid, setup.selected_contract_id, side)
     if block:
-        from app.execution import live_resting
-
-        resting = live_resting.take_entry(uid, _side_of(setup.selected_contract_id, side), setup.setup_id) if uid else None
         if resting is not None:
             broker_reg = get_user_broker_registry(uid, db=db)
             live_resting._cancel_entry(uid, resting.side, resting, broker_reg, _routed_adapter(broker_reg), block)
@@ -983,11 +1085,8 @@ def _execute_live_entry(
         persist_strategy_setup(db, setup)
         return
 
-    from app.execution import live_resting
-
     # Exact price: the stop-limit BUY already resting at C2 high takes this breakout. Without one,
     # a LIMIT BUY at C2 high (never above it); it is cancelled if it does not fill in time.
-    resting = live_resting.take_entry(uid, option_side, setup.setup_id) if uid else None
     cancel_variety = "NORMAL"
     limit_price = live_resting.tick_down(setup.entry_trigger_level) if setup.entry_trigger_level else None
     req = BrokerOrderRequest(
@@ -1016,9 +1115,13 @@ def _execute_live_entry(
                 average_fill_price=None, status_message="Resting stop-limit BUY at C2 high", is_live=True,
             )
         else:
+            if limit_price:
+                ref_price = limit_price  # the price of the order itself, not of the breakout tick
             resp = broker_reg.route_strategy_order(req)
     except Exception as exc:
         logger.error("Live BUY submission failed for %s: %s", target_symbol, exc)
+        if uid:
+            live_resting._audit_if_unknown(uid, exc)  # it may exist: the order book check finds it
         setup.status_message = f"Live BUY order rejected ({target_symbol}): {exc}"
         setup.invalidation_reason = str(exc)
         setup.state = ThreeCandleState.INVALIDATED
@@ -1032,19 +1135,18 @@ def _execute_live_entry(
 
     setup.selected_contract_id = target_symbol
     engine.record_entry_order_submitted(resp.order_id)
-    record_event(
-        db, category="live_execution", event="live_order_submitted",
+    _save_live(
+        db, setup, event="live_order_submitted",
         message=f"Live BUY {quantity} {target_symbol} sent to {resp.broker.value} (order {resp.order_id})",
-        instrument_identifier=target_symbol,
+        symbol=target_symbol,
         details={"order_id": resp.order_id, "quantity": quantity, "reference_price": str(ref_price), "side": option_side},
     )
-    persist_strategy_setup(db, setup)
     logger.warning("LIVE BUY SENT: %s x%s ref ₹%s (order %s)", target_symbol, quantity, ref_price, resp.order_id)
 
     if not resp.is_live:
         # Broker adapter filled synchronously (sandbox): record immediately.
         engine.record_entry_fill(resp.average_fill_price or ref_price, resp.filled_quantity or quantity)
-        persist_strategy_setup(db, setup)
+        _save_live(db, setup)
         return
 
     adapter = _routed_adapter(broker_reg)
@@ -1065,10 +1167,22 @@ def _execute_live_entry(
             if final is not None and final.order_status in (OrderStatus.SUBMITTED, OrderStatus.PENDING):
                 final = _final_order_state(adapter, order_id, variety=cancel_variety)
             held = _broker_net_qty(adapter, target_symbol) if final is None else None
+        if uid and final is not None and not live_resting.is_done(final):
+            # The cancel was not confirmed: the order can still fill. Keep cancelling it; anything it
+            # fills later is found by the order book check and gets its SL / target.
+            live_resting.watch_cancel(live_resting.RestingOrder(
+                "ENTRY", uid, option_side, setup.setup_id, target_symbol, order_id, Decimal(str(ref_price)), quantity,
+                cancel_variety, time.monotonic()))
+            live_resting.ensure_running()
 
         def _apply(session) -> None:
             if engine.setup is not setup or setup.state != ThreeCandleState.ORDER_PENDING:
+                if uid and (final is None or final.filled_quantity):
+                    from app.execution import live_safety
+
+                    live_safety.request_audit(uid)  # filled for a setup the algo dropped meanwhile
                 return
+            assumed = False
             filled = int(final.filled_quantity) if final is not None else 0
             if final is None and held is not None and held > 0:
                 filled = min(held, quantity)
@@ -1076,24 +1190,32 @@ def _execute_live_entry(
                 # Broker unreachable even after rechecks: assume filled so SL/target keep protecting
                 # it; the exit path re-checks the demat quantity before selling, so it can never go short.
                 filled = quantity
-                record_event(session, category="live_execution", event="live_order_status_unknown", severity="ERROR",
-                             message=(f"Live BUY {target_symbol} (order {order_id}): Angel One did not answer; "
-                                      "treated as filled so SL/target protect it. Check the Angel One order book."),
-                             instrument_identifier=target_symbol, details={"order_id": order_id})
+                assumed = True
+                _save_live(session, setup, event="live_order_status_unknown", severity="ERROR",
+                           message=(f"Live BUY {target_symbol} (order {order_id}): Angel One did not answer; "
+                                    "treated as filled so SL/target protect it. Check the Angel One order book."),
+                           symbol=target_symbol, details={"order_id": order_id})
             if filled > 0:
                 avg = (final.average_fill_price if final is not None else None) or ref_price
                 engine.record_entry_fill(Decimal(str(avg)), filled)
-                record_event(
-                    session, category="live_execution", event="live_order_filled",
+                from app.execution import live_safety
+
+                live_safety.note_fill(setup)
+                _save_live(
+                    session, setup, event="live_order_filled",
                     message=f"Live BUY filled: {target_symbol} x{filled} @ ₹{avg}",
-                    instrument_identifier=target_symbol,
+                    symbol=target_symbol,
                     details={"order_id": order_id, "filled_quantity": filled, "average_price": str(avg),
                              "stop_loss": str(setup.stop_loss_level), "target": str(setup.target_level)},
                 )
                 logger.warning("LIVE BUY FILLED: %s x%s @ ₹%s (SL %s / Target %s)",
                                target_symbol, filled, avg, setup.stop_loss_level, setup.target_level)
                 # Exact-price target: a LIMIT SELL rests at the target right away.
-                if uid:
+                if uid and assumed and hasattr(adapter, "fetch_live_order_status"):
+                    # Not confirmed: no target SELL yet (it could open a short). Asked again until known.
+                    live_resting.assume_filled(uid, option_side, setup, target_symbol, order_id,
+                                               Decimal(str(ref_price)), quantity, cancel_variety)
+                elif uid:
                     try:
                         live_resting.place_target(uid, option_side, setup, target_symbol, filled)
                     except Exception as tgt_exc:
@@ -1104,11 +1226,9 @@ def _execute_live_entry(
                 setup.state = ThreeCandleState.INVALIDATED
                 setup.invalidation_reason = f"Live BUY not filled at ₹{ref_price} (never bought above C2 high): {reason}"
                 setup.status_message = f"Live BUY {target_symbol} not filled at ₹{ref_price} ({reason})"
-                record_event(session, category="live_execution", event="live_order_rejected", severity="ERROR",
-                             message=setup.status_message, instrument_identifier=target_symbol,
-                             details={"order_id": order_id})
+                _save_live(session, setup, event="live_order_rejected", severity="ERROR",
+                           message=setup.status_message, symbol=target_symbol, details={"order_id": order_id})
                 logger.error(setup.status_message)
-            persist_strategy_setup(session, setup)
             _invalidate_risk_cache(uid)
 
         _run_with_side_lock(uid, side, _apply)
@@ -1133,14 +1253,30 @@ def record_live_target_fill(user_id: str, side: str, order: Any, final: Any) -> 
         avg = Decimal(str(final.average_fill_price or order.price))
         engine.record_exit_order_submitted(order.order_id)
         engine.record_exit_fill(avg)
-        record_event(session, category="live_execution", event="live_exit_filled",
-                     message=f"Live target LIMIT SELL filled at Angel One: {order.symbol} x{final.filled_quantity} @ ₹{avg}",
-                     instrument_identifier=order.symbol, details={"order_id": order.order_id, "exit_reason": "TARGET"})
-        persist_strategy_setup(session, setup)
+        _save_live(session, setup, event="live_exit_filled",
+                   message=f"Live target LIMIT SELL filled at Angel One: {order.symbol} x{final.filled_quantity} @ ₹{avg}",
+                   symbol=order.symbol, details={"order_id": order.order_id, "exit_reason": "TARGET"})
         _invalidate_risk_cache(user_id)
         logger.warning("LIVE TARGET FILLED (order book): %s x%s @ ₹%s", order.symbol, final.filled_quantity, avg)
 
     _run_with_side_lock(user_id, side, _apply)
+
+
+def _read_in_background(fn) -> Any:
+    """Start fn now; calling the returned function waits for its result."""
+    box: list[Any] = [None]
+
+    def _run() -> None:
+        box[0] = fn()
+
+    thread = threading.Thread(target=_run, name="live-exit-quantity", daemon=True)
+    thread.start()
+
+    def _result() -> Any:
+        thread.join()
+        return box[0]
+
+    return _result
 
 
 def submit_live_exit(
@@ -1156,8 +1292,10 @@ def submit_live_exit(
     quantity. Returns a result dict: {status: FILLED|SUBMITTED|FLAT|FAILED, ...}.
     With wait=True the fill is confirmed before returning (used by square-off).
     """
-    from app.broker.base import BrokerOrderRequest, OrderProduct, OrderSide, OrderType
+    from app.broker.base import BrokerOrderRequest, OrderOutcomeUnknown, OrderProduct, OrderSide, OrderType
     from app.broker.registry import get_user_broker_registry
+    from app.execution import live_safety
+    from app.live_account import history as live_history
 
     setup = engine.setup
     uid = getattr(setup, "user_id", None) or (db.info.get("user_id") if hasattr(db, "info") else None)
@@ -1184,27 +1322,57 @@ def submit_live_exit(
         from app.broker.base import OrderStatus
         from app.execution import live_resting
 
+        # The demat is read while the target is being cancelled: a stop loss saves that time.
+        quantity_read = _read_in_background(lambda: _broker_net_qty(adapter, symbol, quick=True))
         tgt_order, tgt_final = live_resting.settle_target_before_exit(uid, option_side, adapter, exit_reason)
         if tgt_order is not None and tgt_final is not None and tgt_final.order_status == OrderStatus.FILLED:
             avg = tgt_final.average_fill_price or tgt_order.price
             engine.record_exit_order_submitted(tgt_order.order_id)
             engine.record_exit_fill(Decimal(str(avg)))
-            record_event(db, category="live_execution", event="live_exit_filled",
-                         message=f"Live target LIMIT SELL filled: {symbol} x{tgt_final.filled_quantity} @ ₹{avg}",
-                         instrument_identifier=symbol, details={"order_id": tgt_order.order_id, "exit_reason": "TARGET"})
-            persist_strategy_setup(db, setup)
+            _save_live(db, setup, event="live_exit_filled",
+                       message=f"Live target LIMIT SELL filled: {symbol} x{tgt_final.filled_quantity} @ ₹{avg}",
+                       symbol=symbol, details={"order_id": tgt_order.order_id, "exit_reason": "TARGET"})
             _invalidate_risk_cache(uid)
             return {"status": "FILLED", "quantity": tgt_final.filled_quantity, "price": avg, "order_id": tgt_order.order_id}
 
-    held = _broker_net_qty(adapter, symbol) if is_live else None
+        if tgt_order is None and (live_safety.sell_rejected(setup) or uid not in live_resting._SCANNED):
+            # A target order forgotten by a restart would make Angel One refuse this SELL (or sell twice).
+            live_safety.cancel_open_targets(adapter, uid, option_side, setup.setup_id, symbol)
+        if tgt_final is not None and tgt_final.filled_quantity:
+            expected = max(1, expected - int(tgt_final.filled_quantity))
+
+    held = quantity_read() if is_live and uid else (_broker_net_qty(adapter, symbol) if is_live else None)
+    if is_live and hasattr(adapter, "fetch_order_book"):
+        unknown = live_safety.sell_unknown(setup)
+        lagging = held is not None and held <= 0 and live_safety.just_filled(setup)
+        if unknown or lagging:
+            # The order book decides: it lists every BUY and SELL, also while the position list lags.
+            rows = live_safety.read_book(adapter)
+            if rows is None:
+                setup.status_message = f"{symbol}: Angel One cannot be read; the SELL waits so nothing is sold twice"
+                logger.error(setup.status_message)
+                return {"status": "FAILED", "error": "Angel One order book unreadable", "quantity": expected}
+            fills = live_safety.setup_fills(rows, setup.setup_id, symbol)
+            if unknown and any(r.kind == "EXIT" for r in fills.open_sells):
+                working = next(r for r in fills.open_sells if r.kind == "EXIT")
+                return _follow_exit_order(db, engine, adapter, uid, side, symbol, working.order_id, working.quantity,
+                                          held, exit_ref, exit_reason, prev_state, wait)
+            left = fills.remaining - (fills.manual_sold if lagging else 0)
+            if fills.bought:
+                if left <= 0:
+                    held = 0
+                elif lagging:
+                    held = left
+                else:
+                    held = left if held is None or held <= 0 else min(held, left)
+            live_safety.note_sell(setup, "done")
     if held is not None and held <= 0:
         # Nothing left in the demat (closed manually / already sold): close the algo position, no order.
         engine.record_exit_order_submitted("DEMAT_FLAT")
         engine.record_exit_fill(exit_ref or setup.option_entry_avg_price or Decimal("0"))
-        record_event(db, category="live_execution", event="live_exit_skipped", severity="WARNING",
-                     message=f"{symbol}: no open quantity in demat; algo position closed without order ({exit_reason})",
-                     instrument_identifier=symbol)
-        persist_strategy_setup(db, setup)
+        _save_live(db, setup, event="live_exit_skipped", severity="WARNING",
+                   message=f"{symbol}: no open quantity in demat; algo position closed without order ({exit_reason})",
+                   symbol=symbol)
         return {"status": "FLAT", "quantity": 0, "price": exit_ref}
     qty = min(held, expected) if held is not None else expected
 
@@ -1223,31 +1391,74 @@ def submit_live_exit(
         resp = broker_reg.route_strategy_order(req)
     except Exception as exc:
         logger.error("Live SELL (%s) submission failed for %s: %s", exit_reason, symbol, exc)
+        live_safety.note_sell(setup, "unknown" if isinstance(exc, OrderOutcomeUnknown) else "rejected")
         setup.status_message = f"Live SELL exit failed ({symbol}): {exc} — retrying"
-        try:
-            record_event(db, category="live_execution", event="live_exit_rejected", severity="ERROR",
-                         message=setup.status_message, instrument_identifier=symbol)
-            persist_strategy_setup(db, setup)
-        except Exception:
-            pass
+        _save_live(db, setup, event="live_exit_rejected", severity="ERROR",
+                   message=setup.status_message, symbol=symbol)
         return {"status": "FAILED", "error": str(exc), "quantity": qty}
 
     engine.record_exit_order_submitted(resp.order_id)
-    record_event(
-        db, category="live_execution", event="live_exit_submitted",
+    live_history.note_exit(resp.order_id, exit_reason)
+    logger.warning("LIVE SELL SENT (%s): %s x%s (order %s)", exit_reason, symbol, qty, resp.order_id)
+    _save_live(
+        db, setup, event="live_exit_submitted",
         message=f"Live SELL {qty} {symbol} sent ({exit_reason}, order {resp.order_id})",
-        instrument_identifier=symbol,
+        symbol=symbol,
         details={"order_id": resp.order_id, "exit_reason": exit_reason, "quantity": qty},
     )
-    persist_strategy_setup(db, setup)
-    logger.warning("LIVE SELL SENT (%s): %s x%s (order %s)", exit_reason, symbol, qty, resp.order_id)
 
     if not resp.is_live:
         engine.record_exit_fill(resp.average_fill_price or exit_ref or Decimal("0"))
-        persist_strategy_setup(db, setup)
+        _save_live(db, setup)
         return {"status": "FILLED", "quantity": qty, "price": resp.average_fill_price or exit_ref, "order_id": resp.order_id}
 
-    order_id = resp.order_id
+    return _follow_exit_order(db, engine, adapter, uid, side, symbol, resp.order_id, qty, held, exit_ref, exit_reason,
+                              prev_state, wait)
+
+
+_EXIT_POLL_SECONDS = 2.0
+_EXIT_FOLLOW_SECONDS = 1800.0  # then the next exit attempt reads the order book itself before selling
+_EXIT_MISSING_LIMIT = 5  # the order book was read this often without the order in it
+
+
+def _resolve_exit(adapter: Any, order_id: str, once: bool = False) -> tuple[Any, bool]:
+    """(final state, known). Asks until Angel One says what happened to the SELL: selling again
+    while the first SELL's result is unknown could sell the position twice."""
+    from app.execution import live_safety
+    from app.execution.live_resting import is_done
+
+    missing = 0
+    give_up = time.monotonic() + _EXIT_FOLLOW_SECONDS
+    while True:
+        final = _final_order_state(adapter, order_id, timeout=min(_LIVE_EXIT_CONFIRM_SECONDS, _LIVE_CONFIRM_TIMEOUT_SECONDS))
+        if is_done(final):
+            return final, True
+        if not hasattr(adapter, "fetch_live_order_status"):
+            return final, True
+        if final is None:
+            rows = live_safety.read_book(adapter)
+            if rows is not None and all(r.order_id != str(order_id) for r in rows):
+                missing += 1
+                if missing >= _EXIT_MISSING_LIMIT:
+                    return None, True  # Angel One has no such order: the demat quantity decides
+        if once:
+            return final, False
+        if time.monotonic() >= give_up:
+            return None, True
+        time.sleep(_EXIT_POLL_SECONDS)
+
+
+def _follow_exit_order(
+    db: Any, engine: ThreeCandleStrategyEngine, adapter: Any, uid: Optional[str], side: Optional[str], symbol: str,
+    order_id: str, qty: int, held: Optional[int], exit_ref: Optional[Decimal], exit_reason: str, prev_state: Any,
+    wait: bool,
+) -> dict[str, Any]:
+    """Confirm a SELL that is at the broker and record its result."""
+    from app.execution import live_safety
+
+    setup = engine.setup
+    if setup.state != ThreeCandleState.EXIT_ORDER_PENDING:
+        engine.record_exit_order_submitted(order_id)
     outcome: dict[str, Any] = {"status": "SUBMITTED", "quantity": qty, "order_id": order_id, "price": exit_ref}
 
     def _apply_final(session, final) -> None:
@@ -1260,32 +1471,36 @@ def submit_live_exit(
             filled = qty if left is not None and left <= max(0, (held or qty) - qty) else 0
         avg = (final.average_fill_price if final is not None else None) or exit_ref or Decimal("0")
         if filled >= qty:
+            live_safety.note_sell(setup, "done")
             engine.record_exit_fill(Decimal(str(avg)))
-            record_event(session, category="live_execution", event="live_exit_filled",
-                         message=f"Live SELL filled ({exit_reason}): {symbol} x{filled} @ ₹{avg}",
-                         instrument_identifier=symbol, details={"order_id": order_id})
+            _save_live(session, setup, event="live_exit_filled",
+                       message=f"Live SELL filled ({exit_reason}): {symbol} x{filled} @ ₹{avg}",
+                       symbol=symbol, details={"order_id": order_id})
             logger.warning("LIVE SELL FILLED (%s): %s x%s @ ₹%s", exit_reason, symbol, filled, avg)
             outcome.update(status="FILLED", price=avg)
         else:
             # Rejected / partial: keep the rest monitored and let the next tick retry the exit.
+            live_safety.note_sell(setup, "rejected" if final is not None else "unknown")
             remaining = qty - filled
             setup.entry_quantity = max(1, (setup.entry_quantity or qty) - filled)
             setup.state = prev_state if prev_state != ThreeCandleState.EXIT_ORDER_PENDING else ThreeCandleState.POSITION_OPEN
             reason = (final.status_message if final is not None else "") or "not filled"
             setup.status_message = f"Live SELL {symbol} not fully filled ({reason}); {remaining} qty still open — retrying"
-            record_event(session, category="live_execution", event="live_exit_rejected", severity="ERROR",
-                         message=setup.status_message, instrument_identifier=symbol, details={"order_id": order_id})
+            _save_live(session, setup, event="live_exit_rejected", severity="ERROR",
+                       message=setup.status_message, symbol=symbol, details={"order_id": order_id})
             logger.error(setup.status_message)
             outcome.update(status="FAILED", error=reason, filled=filled)
-        persist_strategy_setup(session, setup)
         _invalidate_risk_cache(uid)
 
     if wait:
-        _apply_final(db, _final_order_state(adapter, order_id))
-        return outcome
+        final, known = _resolve_exit(adapter, order_id, once=True)
+        if known:
+            _apply_final(db, final)
+            return outcome
+        outcome["error"] = "Angel One has not confirmed the SELL yet; it is being checked"
 
     def _confirm() -> None:
-        final = _final_order_state(adapter, order_id)
+        final, _known = _resolve_exit(adapter, order_id)
         _run_with_side_lock(uid, side, lambda session: _apply_final(session, final))
 
     _start_background(f"live-sell-confirm-{order_id}", _confirm)

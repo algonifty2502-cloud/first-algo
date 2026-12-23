@@ -96,7 +96,14 @@ def is_algo_running(user_id: Optional[str], db: Optional[Session] = None) -> boo
         return running
     except Exception as exc:
         logger.warning("Could not read algo run state for %s: %s", user_id, exc)
-        return False
+        return cached[1] if cached is not None else False  # keep the last known switch
+
+
+def last_known_running(user_id: Optional[str]) -> bool:
+    """The switch as last read, whatever its age. No database access."""
+    with _RUNNING_CACHE_LOCK:
+        cached = _RUNNING_CACHE.get(user_id or "")
+    return bool(cached and cached[1])
 
 
 def read_algo_start_params(user_id: str, db: Optional[Session] = None) -> dict[str, Any]:
@@ -188,8 +195,10 @@ def enabled_sides(user_id: Optional[str], db: Optional[Session] = None) -> dict[
     try:
         sides = _with_session(db, user_id, _read)
     except Exception as exc:
+        # Unknown: trade neither leg until it can be read (asked again on the next tick), so a CE-only
+        # user never gets a PE trade. Open positions keep their SL / target.
         logger.warning("Could not read CE/PE switches for %s: %s", user_id, exc)
-        return dict(_BOTH_ON)
+        return {"CE": False, "PE": False}
     with _SIDES_LOCK:
         _SIDES_CACHE[user_id] = dict(sides)
     return dict(sides)
@@ -319,8 +328,95 @@ def resume_user_algo(user_id: str, db: Optional[Session] = None) -> bool:
     except Exception as exc:
         logger.warning("Could not subscribe resumed algo tokens for %s: %s", user_id, exc)
     sync_engines_with_run_state(user_id, db)
+    _start_live_checks(user_id)
     logger.info("Resumed running algo for user %s", user_id)
     return True
+
+
+def unresumed_users() -> list[str]:
+    """Users whose algo should run but has no engines / contracts in memory yet."""
+    from app.strategy.user_strategy_registry import get_user_dual_bindings
+
+    with app_db.SessionLocal() as session:
+        running = list(session.scalars(select(AlgoRunStateRecord.user_id).where(AlgoRunStateRecord.running.is_(True))))
+    return [uid for uid in running if uid and not get_user_dual_bindings(uid)]
+
+
+def _start_live_checks(user_id: str) -> None:
+    """LIVE: compare the restored state with Angel One's order book right away, not on the next setup."""
+    from app.broker.registry import get_user_broker_registry
+    from app.execution import live_resting
+
+    try:
+        if get_user_broker_registry(user_id).is_live_trading_enabled():
+            live_resting.ensure_running()
+    except Exception as exc:
+        logger.warning("Could not start LIVE order checks for %s: %s", user_id, exc)
+
+
+def users_with_real_positions() -> list[str]:
+    """Users whose last saved setup of today still holds a position bought with a real order."""
+    from datetime import timedelta, timezone
+
+    from app.execution.live_state import _SIMULATED_ORDER_PREFIXES
+    from app.strategy.models import StrategySetupRecord
+
+    since = datetime.now(timezone.utc) - timedelta(hours=18)
+    states = ("ORDER_PENDING", "POSITION_OPEN", "STOP_LOSS_TRIGGERED", "TARGET_TRIGGERED", "EXIT_ORDER_PENDING",
+              "WAITING_FOR_THIRD_CANDLE_BREAKOUT")
+    with app_db.SessionLocal() as session:
+        rows = session.execute(
+            select(StrategySetupRecord.user_id, StrategySetupRecord.order_id, StrategySetupRecord.state)
+            .where(StrategySetupRecord.state.in_(states), StrategySetupRecord.created_at >= since,
+                   StrategySetupRecord.instrument_id != "NIFTY", StrategySetupRecord.user_id.is_not(None))
+        ).all()
+    return list(dict.fromkeys(
+        uid for uid, order_id, state in rows
+        if state == "WAITING_FOR_THIRD_CANDLE_BREAKOUT" or (
+            order_id and not str(order_id).startswith(_SIMULATED_ORDER_PREFIXES))))
+
+
+def protect_paused_positions() -> list[str]:
+    """After a restart a paused algo is not resumed, but a real position it holds needs its SL / target."""
+    from app.broker.registry import get_user_broker_registry
+    from app.market_data.angel_one_feed import MODE_LTP, angel_one_feed
+    from app.strategy.user_strategy_registry import bind_user_dual_contracts
+
+    done: list[str] = []
+    for uid in users_with_real_positions():
+        try:
+            if is_algo_running(uid) or not get_user_broker_registry(uid).is_live_trading_enabled():
+                continue
+            for meta in bind_user_dual_contracts(user_id=uid, **read_algo_start_params(uid)).values():
+                if meta.get("token"):
+                    angel_one_feed.subscribe(str(meta["token"]), exchange_type=2, mode=MODE_LTP)
+            sync_engines_with_run_state(uid)
+            _start_live_checks(uid)
+            done.append(uid)
+        except Exception as exc:
+            logger.exception("Could not restore the open position of paused user %s: %s", uid, exc)
+    return done
+
+
+def reload_live_users() -> None:
+    """This server just took over LIVE trading from another one: its memory is old. Read the engines
+    of every LIVE user again from the database and check them against Angel One."""
+    from app.broker import registry as broker_registry
+    from app.execution import live_resting
+    from app.strategy.user_strategy_registry import clear_user_strategy_engine
+
+    with broker_registry._REGISTRY_LOCK:
+        users = [uid for uid, r in broker_registry._user_broker_registries.items() if r.is_live_trading_enabled()]
+    for uid in users:
+        with _RUNNING_CACHE_LOCK:
+            _RUNNING_CACHE.pop(uid, None)
+        live_resting.forget_user(uid)
+        clear_user_strategy_engine(uid, force=True)
+        try:
+            resume_user_algo(uid)
+        except Exception as exc:
+            logger.exception("Could not reload LIVE user %s: %s", uid, exc)
+    protect_paused_positions()
 
 
 def resume_all_running_algos() -> list[str]:

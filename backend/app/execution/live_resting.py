@@ -11,8 +11,10 @@ Goal: no worse fill than the strategy's own levels.
            after the resting target order is cancelled so the position can never be sold twice.
 
 A background reconciler places / cancels the entry order from the engine's state (so Pause,
-expiry, invalidation, strike change, CE/PE switch-off and square-off all cancel it), and on its
-first pass per user it cancels or adopts tagged orders left behind by a server restart.
+expiry, invalidation, strike change, CE/PE switch-off and square-off all cancel it), notices a
+resting BUY that the exchange filled before our ticks showed a breakout, keeps cancelling an order
+whose cancel was not confirmed, and runs the live_safety checks (order book, demat, REST prices).
+No new BUY goes out before the user's order book was read once after a server start.
 
 The strategy engine is not changed: this module only reads its state.
 """
@@ -33,7 +35,6 @@ STATUS_CHECK_DELAY_SECONDS = 1.5
 TARGET_CHECK_SECONDS = 3.0  # how often a resting target's fill is read from the order book
 ENTRY_TAG = "ALGOE"
 TARGET_TAG = "ALGOT"
-_OPEN_STATUSES = {"open", "open pending", "trigger pending", "validation pending", "put order req received", "modify pending"}
 
 
 def tick_up(price: Decimal) -> Decimal:
@@ -46,7 +47,7 @@ def tick_down(price: Decimal) -> Decimal:
 
 @dataclass
 class RestingOrder:
-    kind: str            # "ENTRY" or "TARGET"
+    kind: str            # "ENTRY", "TARGET", or "ASSUMED" (a BUY whose fill is not confirmed yet)
     user_id: str
     side: str            # "CE" / "PE"
     setup_id: str
@@ -57,15 +58,23 @@ class RestingOrder:
     variety: str         # Angel One variety used to cancel it: STOPLOSS (entry) / NORMAL (target)
     placed_at: float
     checked: bool = False
+    last_check: float = 0.0   # monotonic time of the last status read / cancel attempt
+    partial_checks: int = 0
 
 
 _ORDERS: dict[tuple[str, str, str], RestingOrder] = {}
 _FAILED_ENTRY: dict[tuple[str, str], str] = {}  # (user, side) -> setup_id whose resting BUY failed
 _KEY_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 _STATE_LOCK = threading.Lock()
-_SCANNED: set[str] = set()
+_SCANNED: set[str] = set()  # users whose order book was read since this server started
+_WATCH: dict[str, RestingOrder] = {}  # order_id -> order whose cancel is not confirmed yet
+_SUSPENDED: set[str] = set()  # users being switched to PAPER / disconnected: no new orders
 _WAKE = threading.Event()
 _THREAD: Optional[threading.Thread] = None
+CANCEL_RETRY_SECONDS = 1.5
+EXIT_CANCEL_WAIT_SECONDS = 1.0
+ENTRY_RETRY_SECONDS = 2.0
+_RETRY_ENTRY_AT: dict[tuple[str, str], float] = {}
 AUTO_RECONCILE = True  # tests switch the background loop off and call reconcile_once() themselves
 
 
@@ -94,7 +103,13 @@ def _pop(user_id: str, side: str, kind: str) -> Optional[RestingOrder]:
 
 def reset() -> None:
     """Tests only."""
+    from app.execution import live_safety
+
+    live_safety.reset()
     with _STATE_LOCK:
+        _WATCH.clear()
+        _RETRY_ENTRY_AT.clear()
+        _SUSPENDED.clear()
         _ORDERS.clear()
         _FAILED_ENTRY.clear()
         _SCANNED.clear()
@@ -110,10 +125,11 @@ def _live_route(user_id: str):
     and the reconciler must not open database sessions for every user twice a second.
     """
     from app.broker import registry as broker_registry
+    from app.execution.live_lease import live_lease
 
     with broker_registry._REGISTRY_LOCK:
         reg = broker_registry._user_broker_registries.get(user_id)
-    if reg is None or not reg.is_live_trading_enabled():
+    if reg is None or not reg.is_live_trading_enabled() or not live_lease.is_owner():
         return None, None
     try:
         adapter = reg.get_adapter(reg.selected_broker)
@@ -163,8 +179,62 @@ def cancel_and_read(adapter: Any, order: RestingOrder, wait_seconds: float = 3.0
     return _status(adapter, order.order_id)
 
 
+def is_done(final: Any) -> bool:
+    """The broker will not change this order any more."""
+    return final is not None and (
+        getattr(final, "is_final", False) or final.order_status.value in ("FILLED", "REJECTED", "CANCELLED"))
+
+
+def is_tracked(order_id: str) -> bool:
+    with _STATE_LOCK:
+        return order_id in _WATCH or any(o.order_id == order_id for o in _ORDERS.values())
+
+
+def watch_cancel(order: RestingOrder) -> None:
+    """The cancel of this order is not confirmed: keep cancelling until Angel One says it is over."""
+    order.last_check = time.monotonic()
+    with _STATE_LOCK:
+        _WATCH[order.order_id] = order
+    logger.error("Cancel of %s order %s (%s) not confirmed; trying again", order.kind, order.order_id, order.symbol)
+
+
+def cancel_or_watch(adapter: Any, order: RestingOrder, wait_seconds: float = 3.0):
+    """Cancel an order and return its last known state; an unconfirmed cancel stays watched."""
+    final = cancel_and_read(adapter, order, wait_seconds)
+    if not is_done(final):
+        watch_cancel(order)
+    return final
+
+
+def _check_watched(user_id: str, adapter: Any) -> None:
+    from app.execution import live_safety
+
+    with _STATE_LOCK:
+        orders = [o for o in _WATCH.values() if o.user_id == user_id]
+    for order in orders:
+        if time.monotonic() - order.last_check < CANCEL_RETRY_SECONDS:
+            continue
+        order.last_check = time.monotonic()
+        st = _status(adapter, order.order_id)
+        if not is_done(st):
+            st = cancel_and_read(adapter, order, wait_seconds=0.0)
+        if not is_done(st):
+            continue
+        with _STATE_LOCK:
+            _WATCH.pop(order.order_id, None)
+        logger.warning("Order %s is over: %s, filled %s", order.order_id, st.order_status.value, st.filled_quantity)
+        if st.filled_quantity:
+            _record(user_id, "live_cancel_too_late",
+                    f"{order.symbol}: order {order.order_id} filled x{st.filled_quantity} before it could be cancelled; "
+                    "the position is being checked.", "ERROR", order.symbol, {"order_id": order.order_id})
+            live_safety.request_audit(user_id)
+
+
 def _record(user_id: str, event: str, message: str, severity: str = "INFO", symbol: Optional[str] = None,
             details: Optional[dict] = None) -> None:
+    from app.execution import live_alerts
+
+    live_alerts.on_event(user_id, event, message, symbol)
     try:
         from app import db as app_db
         from app.audit.service import record_event
@@ -183,21 +253,27 @@ def _record(user_id: str, event: str, message: str, severity: str = "INFO", symb
 
 def _place_entry(user_id: str, side: str, engine: Any, reg: Any, adapter: Any) -> None:
     from app.execution.paper_bridge import _live_binding, _symbol_token
+    from app.risk.guard import is_temporary_block
 
     setup = engine.setup
     symbol = setup.selected_contract_id
-    if not symbol or setup.entry_trigger_level is None:
+    if not symbol or setup.entry_trigger_level is None or user_id in _SUSPENDED:
         return
     # Same rule as the entry path: no new LIVE risk after daily max loss / square-off / emergency.
     try:
         from app import db as app_db
-        from app.risk.guard import new_entry_block_reason
+        from app.risk.guard import live_contract_block_reason, new_entry_block_reason
 
         with app_db.SessionLocal() as session:
             session.info["user_id"] = user_id
-            block = new_entry_block_reason(session, user_id)
+            block = new_entry_block_reason(session, user_id) or live_contract_block_reason(user_id, symbol, side)
     except Exception as exc:
         block = f"risk check failed: {exc}"
+    if is_temporary_block(block):
+        # e.g. the demat could not be read for a moment: ask again, the setup is still good.
+        _RETRY_ENTRY_AT[(user_id, side)] = time.monotonic() + ENTRY_RETRY_SECONDS
+        logger.warning("Resting BUY for %s waits: %s", symbol, block)
+        return
     if block:
         with _STATE_LOCK:
             _FAILED_ENTRY[(user_id, side)] = setup.setup_id
@@ -211,6 +287,7 @@ def _place_entry(user_id: str, side: str, engine: Any, reg: Any, adapter: Any) -
     try:
         resp = reg.route_strategy_order(req)
     except Exception as exc:
+        _audit_if_unknown(user_id, exc)
         with _STATE_LOCK:
             _FAILED_ENTRY[(user_id, side)] = setup.setup_id
         logger.error("Resting stop-limit BUY for %s not placed: %s", symbol, exc)
@@ -222,6 +299,48 @@ def _place_entry(user_id: str, side: str, engine: Any, reg: Any, adapter: Any) -
     logger.warning("LIVE RESTING BUY: %s x%s stop-limit @ ₹%s (order %s)", symbol, qty, trigger, resp.order_id)
     _record(user_id, "live_entry_resting", f"Stop-limit BUY {qty} {symbol} @ ₹{trigger} resting (order {resp.order_id})",
             symbol=symbol, details={"order_id": resp.order_id, "trigger": str(trigger), "quantity": qty})
+    _save_setup(user_id, setup)  # its SL / target are found again if the server restarts now
+
+
+def _save_setup(user_id: str, setup: Any) -> None:
+    try:
+        from app import db as app_db
+        from app.strategy.three_candle_service import persist_strategy_setup
+
+        with app_db.SessionLocal() as session:
+            session.info["user_id"] = user_id
+            persist_strategy_setup(session, setup)
+    except Exception as exc:
+        logger.warning("Setup %s not saved: %s", setup.setup_id, exc)
+
+
+def _close_saved_setup(user_id: str, setup_id: str, why: str) -> None:
+    """The setup saved with a resting BUY is over: never leave it waiting in the database."""
+    if not setup_id:
+        return
+    try:
+        from sqlalchemy import select
+
+        from app import db as app_db
+        from app.strategy.models import StrategySetupRecord
+
+        with app_db.SessionLocal() as session:
+            session.info["user_id"] = user_id
+            rec = session.scalar(select(StrategySetupRecord).where(StrategySetupRecord.setup_id == setup_id))
+            if rec is not None and rec.state == "WAITING_FOR_THIRD_CANDLE_BREAKOUT":
+                rec.state, rec.invalidation_reason = "EXPIRED", why[:200]
+                session.commit()
+    except Exception as exc:
+        logger.warning("Setup %s not closed in the database: %s", setup_id, exc)
+
+
+def _audit_if_unknown(user_id: str, exc: Exception) -> None:
+    """placeOrder was sent but its answer was lost: the order book check finds the order if it exists."""
+    from app.broker.base import OrderOutcomeUnknown
+    from app.execution import live_safety
+
+    if isinstance(exc, OrderOutcomeUnknown):
+        live_safety.request_audit(user_id)
 
 
 def take_entry(user_id: str, side: str, setup_id: str) -> Optional[RestingOrder]:
@@ -234,8 +353,11 @@ def take_entry(user_id: str, side: str, setup_id: str) -> Optional[RestingOrder]
 
 
 def _cancel_entry(user_id: str, side: str, order: RestingOrder, reg: Any, adapter: Any, why: str) -> None:
-    final = cancel_and_read(adapter, order)
+    final = cancel_or_watch(adapter, order)
     _pop(user_id, side, "ENTRY")
+    _close_saved_setup(user_id, order.setup_id, why)
+    if not is_done(final):
+        return  # still being cancelled; if it fills meanwhile the order book check handles the position
     filled = int(getattr(final, "filled_quantity", 0) or 0) if final is not None else 0
     logger.warning("Resting BUY %s cancelled (%s); filled before cancel: %s", order.order_id, why, filled)
     if filled > 0:
@@ -257,7 +379,10 @@ def _cancel_entry(user_id: str, side: str, order: RestingOrder, reg: Any, adapte
         except Exception as exc:
             _record(user_id, "live_entry_stray_fill_open",
                     f"Stop-limit BUY {order.symbol} filled x{filled} while being cancelled ({why}); "
-                    f"automatic SELL failed: {exc}. Close it in Angel One.", "ERROR", order.symbol)
+                    f"automatic SELL failed: {exc}. Trying again.", "ERROR", order.symbol)
+            from app.execution import live_safety
+
+            live_safety.request_audit(user_id)
 
 
 # ----------------------------------------------------------------- target (limit SELL)
@@ -278,6 +403,7 @@ def place_target(user_id: str, side: str, setup: Any, symbol: str, quantity: int
             resp = reg.route_strategy_order(
                 _order_request(symbol, _symbol_token(symbol, binding), False, quantity, price, None, tag))
         except Exception as exc:
+            _audit_if_unknown(user_id, exc)
             logger.error("Target LIMIT SELL for %s not placed: %s", symbol, exc)
             _record(user_id, "live_target_resting_failed",
                     f"Target LIMIT SELL {symbol} @ ₹{price} not placed: {exc}. Target will exit at market.",
@@ -307,7 +433,8 @@ def settle_target_before_exit(user_id: str, side: str, adapter: Any, exit_reason
     from app.broker.base import OrderStatus
 
     if final is None or final.order_status != OrderStatus.FILLED:
-        final = cancel_and_read(adapter, order) or final
+        # A stop loss does not wait long for the confirmation: an unconfirmed cancel stays watched.
+        final = cancel_or_watch(adapter, order, wait_seconds=EXIT_CANCEL_WAIT_SECONDS) or final
     return order, final
 
 
@@ -317,6 +444,42 @@ def settle_target_before_exit(user_id: str, side: str, adapter: Any, exit_reason
 def wake() -> None:
     _ensure_thread()
     _WAKE.set()
+
+
+def ensure_running() -> None:
+    """Start the reconciler if it is not running (e.g. a position restored after a restart)."""
+    if AUTO_RECONCILE:
+        _ensure_thread()
+
+
+def forget_user(user_id: str) -> None:
+    """Drop everything remembered about a user's orders; the next pass reads the order book again."""
+    from app.execution import live_safety
+
+    live_safety.forget_user(user_id)
+    with _STATE_LOCK:
+        _SCANNED.discard(user_id)
+        for key in [k for k in _ORDERS if k[0] == user_id]:
+            _ORDERS.pop(key, None)
+        for oid in [o.order_id for o in _WATCH.values() if o.user_id == user_id]:
+            _WATCH.pop(oid, None)
+
+
+def suspend(user_id: str) -> None:
+    """LIVE is about to be switched off: cancel the resting BUYs first and place no new ones."""
+    _SUSPENDED.add(user_id)
+    reg, adapter = _live_route(user_id)
+    if reg is None:
+        return
+    for side in ("CE", "PE"):
+        with key_lock(user_id, side):
+            order = get(user_id, side, "ENTRY")
+            if order is not None:
+                _cancel_entry(user_id, side, order, reg, adapter, "LIVE mode switched off")
+
+
+def unsuspend(user_id: str) -> None:
+    _SUSPENDED.discard(user_id)
 
 
 def _ensure_thread() -> None:
@@ -355,100 +518,219 @@ def _wants_entry(engine: Any, side_on: bool) -> bool:
 
 
 def reconcile_once() -> None:
-    from app.strategy.algo_state import enabled_sides
-    from app.strategy.three_candle_engine import ThreeCandleState
-    from app.strategy.user_strategy_registry import get_active_dual_engine_contexts
+    from app.strategy import user_strategy_registry as usr
 
-    contexts = {uid: engines for uid, engines, _b in get_active_dual_engine_contexts()}
+    # Paused users too: an order or position of theirs is still real.
+    with usr._REGISTRY_LOCK:
+        contexts = {
+            uid: (dict(engines), {s: dict(m) for s, m in usr._user_contract_bindings.get(uid, {}).items()})
+            for uid, engines in usr._user_side_engines.items() if uid != "__default__"
+        }
     with _STATE_LOCK:
-        tracked = {k[0] for k in _ORDERS}
+        tracked = {k[0] for k in _ORDERS} | {o.user_id for o in _WATCH.values()}
     for user_id in set(contexts) | tracked:
         reg, adapter = _live_route(user_id)
-        engines = contexts.get(user_id, {})
         if reg is None:
             continue
-        if user_id not in _SCANNED:
-            _SCANNED.add(user_id)
-            _adopt_or_cancel_orphans(user_id, engines, adapter)
-        sides = enabled_sides(user_id)
-        for side in ("CE", "PE"):
-            engine = engines.get(side)
-            with key_lock(user_id, side):
-                order = get(user_id, side, "ENTRY")
-                wants = engine is not None and _wants_entry(engine, sides.get(side, True))
-                if order is not None:
-                    in_use = engine is not None and engine.setup.setup_id == order.setup_id and engine.setup.state in (
-                        ThreeCandleState.ENTRY_TRIGGERED, ThreeCandleState.ORDER_PENDING)
-                    same = wants and engine.setup.setup_id == order.setup_id and tick_up(
-                        engine.setup.entry_trigger_level) == order.price
-                    if not same and not in_use:
-                        _cancel_entry(user_id, side, order, reg, adapter, "setup no longer waiting for breakout")
-                        order = None
-                    elif not order.checked and time.monotonic() - order.placed_at >= STATUS_CHECK_DELAY_SECONDS:
-                        order.checked = True
-                        st = _status(adapter, order.order_id)
-                        if st is not None and st.order_status.value in ("REJECTED", "CANCELLED") and not st.filled_quantity:
-                            # e.g. exchange refused a trigger below the last price: the entry path will
-                            # use a LIMIT BUY at C2 high instead.
-                            _pop(user_id, side, "ENTRY")
-                            with _STATE_LOCK:
-                                _FAILED_ENTRY[(user_id, side)] = order.setup_id
-                            _record(user_id, "live_entry_resting_failed",
-                                    f"Stop-limit BUY {order.symbol} @ ₹{order.price} {st.order_status.value.lower()}: "
-                                    f"{st.status_message}", "WARNING", order.symbol)
-                            order = None
-                if wants and order is None:
-                    with _STATE_LOCK:
-                        failed = _FAILED_ENTRY.get((user_id, side)) == engine.setup.setup_id
-                    if not failed:
-                        _place_entry(user_id, side, engine, reg, adapter)
-            # Target filled at the exchange even though our ticks never showed it: close the position.
-            tgt = get(user_id, side, "TARGET")
-            if tgt is not None and engine is not None and engine.setup.has_active_position \
-                    and time.monotonic() - tgt.placed_at >= TARGET_CHECK_SECONDS:
-                tgt.placed_at = time.monotonic()
-                st = _status(adapter, tgt.order_id)
-                if st is not None and st.order_status.value == "FILLED":
-                    with key_lock(user_id, side):
-                        popped = _pop(user_id, side, "TARGET")
-                    if popped is not None:
-                        from app.execution.paper_bridge import record_live_target_fill
-
-                        record_live_target_fill(user_id, side, popped, st)
-                    tgt = None
-            # Target order whose position is gone (closed some other way): cancel it.
-            if tgt is not None and (engine is None or not engine.setup.has_active_position
-                                    or engine.setup.setup_id != tgt.setup_id):
-                with key_lock(user_id, side):
-                    if _pop(user_id, side, "TARGET") is not None:
-                        cancel_and_read(adapter, tgt)
+        engines, bindings = contexts.get(user_id, ({}, {}))
+        try:
+            _reconcile_user(user_id, engines, bindings, reg, adapter)
+        except Exception:
+            logger.exception("Resting order reconcile failed for %s", user_id)
 
 
-def _adopt_or_cancel_orphans(user_id: str, engines: dict, adapter: Any) -> None:
-    """After a restart: tagged algo orders still open at Angel One are cancelled, or the target adopted."""
-    try:
-        res = adapter.fetch_order_book()
-    except Exception as exc:
-        logger.warning("Orphan order scan failed for %s: %s", user_id, exc)
-        return
-    for row in (res or {}).get("data") or []:
-        tag = str(row.get("ordertag") or "")
-        status = str(row.get("orderstatus") or row.get("status") or "").strip().lower()
-        if not (tag.startswith(ENTRY_TAG) or tag.startswith(TARGET_TAG)) or status not in _OPEN_STATUSES:
-            continue
-        side = tag[len(ENTRY_TAG):len(ENTRY_TAG) + 2]
-        order_id = str(row.get("orderid"))
-        symbol = str(row.get("tradingsymbol") or "")
+def _reconcile_user(user_id: str, engines: dict, bindings: dict, reg: Any, adapter: Any) -> None:
+    from app.execution import live_safety
+    from app.strategy.algo_state import enabled_sides
+
+    # Prices first: a position without live ticks must not wait for the slower checks below.
+    for side, engine in engines.items():
+        live_safety.rest_price_guard(user_id, side, engine, bindings.get(side, {}), adapter)
+    _check_watched(user_id, adapter)
+    if live_safety.audit_due(user_id) and live_safety.audit(user_id, engines, reg, adapter):
+        _SCANNED.add(user_id)
+    sides = enabled_sides(user_id)
+    for side in ("CE", "PE"):
         engine = engines.get(side)
-        if tag.startswith(TARGET_TAG) and engine is not None and engine.setup.has_active_position \
-                and engine.setup.selected_contract_id == symbol:
-            _put(RestingOrder("TARGET", user_id, side, engine.setup.setup_id, symbol, order_id,
-                              Decimal(str(row.get("price") or "0")), int(float(row.get("quantity") or 0)),
-                              str(row.get("variety") or "NORMAL"), time.monotonic(), True))
-            continue
-        order = RestingOrder("ENTRY" if tag.startswith(ENTRY_TAG) else "TARGET", user_id, side, "", symbol, order_id,
-                             Decimal(str(row.get("price") or "0")), int(float(row.get("quantity") or 0)),
-                             str(row.get("variety") or "NORMAL"), time.monotonic(), True)
-        cancel_and_read(adapter, order)
-        _record(user_id, "live_orphan_order_cancelled", f"Left-over algo order {order_id} ({symbol}) cancelled after restart.",
-                "WARNING", symbol, {"order_id": order_id, "tag": tag})
+        filled = _reconcile_entry(user_id, side, engine, sides.get(side, True), reg, adapter)
+        if filled is not None:
+            _take_fill(user_id, side, engine, filled[0], filled[1], adapter)
+        _reconcile_target(user_id, side, engine, adapter)
+        _check_assumed(user_id, side, engine, adapter)
+        if engine is not None:
+            live_safety.check_demat(user_id, side, engine, adapter)
+
+
+def _reconcile_entry(user_id: str, side: str, engine: Any, side_on: bool, reg: Any, adapter: Any):
+    """Place / cancel / check the resting BUY. Returns (order, state) when the exchange filled it."""
+    from app.strategy.three_candle_engine import ThreeCandleState
+
+    with key_lock(user_id, side):
+        order = get(user_id, side, "ENTRY")
+        wants = engine is not None and _wants_entry(engine, side_on)
+        if order is not None:
+            in_use = engine is not None and engine.setup.setup_id == order.setup_id and engine.setup.state in (
+                ThreeCandleState.ENTRY_TRIGGERED, ThreeCandleState.ORDER_PENDING)
+            same = wants and engine.setup.setup_id == order.setup_id and tick_up(
+                engine.setup.entry_trigger_level) == order.price
+            if not same and not in_use:
+                _cancel_entry(user_id, side, order, reg, adapter, "setup no longer waiting for breakout")
+                order = None
+            elif same:
+                last = engine.setup.last_tick_price
+                touched = last is not None and last >= order.price
+                every = min(0.4, STATUS_CHECK_DELAY_SECONDS) if touched else STATUS_CHECK_DELAY_SECONDS
+                if time.monotonic() - max(order.placed_at, order.last_check) >= every:
+                    order.last_check = time.monotonic()
+                    st = _status(adapter, order.order_id)
+                    if st is not None and st.filled_quantity:
+                        # Filled at C2 high although our ticks never went above it: a real position.
+                        order.partial_checks += 1
+                        if st.order_status.value == "FILLED" or is_done(st) or order.partial_checks >= 3:
+                            return order, st
+                    elif st is not None and st.order_status.value in ("REJECTED", "CANCELLED"):
+                        # e.g. exchange refused a trigger below the last price: the entry path will
+                        # use a LIMIT BUY at C2 high instead.
+                        _pop(user_id, side, "ENTRY")
+                        with _STATE_LOCK:
+                            _FAILED_ENTRY[(user_id, side)] = order.setup_id
+                        _record(user_id, "live_entry_resting_failed",
+                                f"Stop-limit BUY {order.symbol} @ ₹{order.price} {st.order_status.value.lower()}: "
+                                f"{st.status_message}", "WARNING", order.symbol)
+                        order = None
+        if wants and order is None and user_id in _SCANNED:
+            with _STATE_LOCK:
+                failed = _FAILED_ENTRY.get((user_id, side)) == engine.setup.setup_id
+            if not failed and time.monotonic() >= _RETRY_ENTRY_AT.get((user_id, side), 0.0):
+                _place_entry(user_id, side, engine, reg, adapter)
+    return None
+
+
+def _take_fill(user_id: str, side: str, engine: Any, order: RestingOrder, st: Any, adapter: Any) -> None:
+    """The exchange filled the resting BUY before the engine saw a breakout: open the position now,
+    with the setup's own SL and target."""
+    from app import db as app_db
+    from app.execution import live_safety
+    from app.execution.paper_bridge import _get_exec_lock, _save_live
+    from app.strategy.three_candle_engine import ThreeCandleState
+
+    lock = _get_exec_lock(user_id, side)
+    if not lock.acquire(timeout=5.0):
+        return  # next pass
+    try:
+        s = engine.setup
+        if s.setup_id != order.setup_id or s.has_active_position or s.state not in (
+                ThreeCandleState.WAITING_FOR_THIRD_CANDLE_BREAKOUT, ThreeCandleState.ENTRY_TRIGGERED):
+            return
+        with key_lock(user_id, side):
+            if get(user_id, side, "ENTRY") is not order:
+                return  # the breakout path took it
+            _pop(user_id, side, "ENTRY")
+        if not is_done(st):
+            st = cancel_or_watch(adapter, order) or st
+        filled = int(st.filled_quantity)
+        avg = Decimal(str(st.average_fill_price or order.price))
+        s.c3_breakout_triggered = True
+        engine.record_entry_order_submitted(order.order_id)
+        engine.record_entry_fill(avg, filled)
+        live_safety.note_fill(s)
+        with app_db.SessionLocal() as session:
+            session.info["user_id"] = user_id
+            _save_live(session, s, event="live_order_filled",
+                       message=f"Live BUY filled at C2 high: {order.symbol} x{filled} @ ₹{avg}", symbol=order.symbol,
+                       details={"order_id": order.order_id, "filled_quantity": filled, "average_price": str(avg),
+                                "stop_loss": str(s.stop_loss_level), "target": str(s.target_level)})
+        logger.warning("LIVE BUY FILLED on touch: %s x%s @ ₹%s", order.symbol, filled, avg)
+        place_target(user_id, side, s, order.symbol, filled)
+    finally:
+        lock.release()
+
+
+def _reconcile_target(user_id: str, side: str, engine: Any, adapter: Any) -> None:
+    tgt = get(user_id, side, "TARGET")
+    if tgt is None:
+        return
+    held = engine is not None and engine.setup.has_active_position
+    if held and engine.setup.setup_id == tgt.setup_id and engine.setup.state.value != "EXIT_ORDER_PENDING" \
+            and time.monotonic() - tgt.placed_at >= TARGET_CHECK_SECONDS:
+        tgt.placed_at = time.monotonic()
+        st = _status(adapter, tgt.order_id)
+        if st is not None and st.order_status.value == "FILLED":
+            # Target filled at the exchange even though our ticks never showed it: close the position.
+            with key_lock(user_id, side):
+                popped = _pop(user_id, side, "TARGET")
+            if popped is not None:
+                from app.execution.paper_bridge import record_live_target_fill
+
+                record_live_target_fill(user_id, side, popped, st)
+            return
+        if st is not None and st.order_status.value in ("REJECTED", "CANCELLED"):
+            with key_lock(user_id, side):
+                _pop(user_id, side, "TARGET")
+            _record(user_id, "live_target_resting_failed",
+                    f"Target LIMIT SELL {tgt.symbol} @ ₹{tgt.price} {st.order_status.value.lower()}: {st.status_message}. "
+                    "Target will exit at market.", "WARNING", tgt.symbol)
+            return
+    if not held or engine.setup.setup_id != tgt.setup_id:
+        # Target order whose position is gone (closed some other way): cancel it.
+        with key_lock(user_id, side):
+            popped = _pop(user_id, side, "TARGET")
+        if popped is not None:
+            cancel_or_watch(adapter, popped)
+
+
+def assume_filled(user_id: str, side: str, setup: Any, symbol: str, order_id: str, price: Decimal, quantity: int,
+                  variety: str) -> None:
+    """Angel One did not say whether a BUY filled: keep asking until it does."""
+    _put(RestingOrder("ASSUMED", user_id, side, setup.setup_id, symbol, order_id, price, quantity, variety,
+                      time.monotonic()))
+    ensure_running()
+
+
+def _check_assumed(user_id: str, side: str, engine: Any, adapter: Any) -> None:
+    from app import db as app_db
+    from app.execution import live_safety
+    from app.execution.paper_bridge import _get_exec_lock, _save_live
+    from app.strategy.three_candle_engine import ThreeCandleState
+
+    order = get(user_id, side, "ASSUMED")
+    if order is None or time.monotonic() - order.last_check < CANCEL_RETRY_SECONDS:
+        return
+    order.last_check = time.monotonic()
+    s = engine.setup if engine is not None else None
+    if s is None or s.setup_id != order.setup_id or not s.has_active_position:
+        _pop(user_id, side, "ASSUMED")
+        return
+    st = _status(adapter, order.order_id)
+    if st is None:
+        return
+    if not is_done(st):
+        st = cancel_and_read(adapter, order, wait_seconds=0.0)
+        if not is_done(st):
+            return
+    lock = _get_exec_lock(user_id, side)
+    if not lock.acquire(blocking=False):
+        return
+    try:
+        if engine.setup is not s or s.state != ThreeCandleState.POSITION_OPEN:
+            return
+        _pop(user_id, side, "ASSUMED")
+        filled = int(st.filled_quantity)
+        if filled:
+            s.entry_quantity = filled
+            s.option_entry_avg_price = Decimal(str(st.average_fill_price or order.price))
+            live_safety.note_fill(s)
+            message, event, severity = f"Live BUY confirmed: {order.symbol} x{filled}", "live_order_filled", "INFO"
+        else:
+            s.has_active_position = False
+            s.state = ThreeCandleState.INVALIDATED
+            s.invalidation_reason = s.status_message = f"Live BUY {order.symbol} was not filled ({st.status_message})"[:250]
+            message, event, severity = s.status_message, "live_order_rejected", "ERROR"
+        with app_db.SessionLocal() as session:
+            session.info["user_id"] = user_id
+            _save_live(session, s, event=event, severity=severity, message=message, symbol=order.symbol,
+                       details={"order_id": order.order_id})
+        if filled:
+            place_target(user_id, side, s, order.symbol, filled)
+    finally:
+        lock.release()
