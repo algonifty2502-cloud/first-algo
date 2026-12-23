@@ -379,7 +379,7 @@ def _settle_open_orders(user_id: str, leg: str, engine: Any, adapter: Any, mine:
             order = live_resting.RestingOrder(
                 "TARGET" if row.kind == "ALGOT" else "ENTRY", user_id, leg, "", row.symbol, row.order_id,
                 row.price, row.quantity, row.variety, time.monotonic(), True)
-            if row.kind == "ALGOT" and _tracking(engine, row.symbol) \
+            if row.kind == "ALGOT" and not live_resting.market_orders() and _tracking(engine, row.symbol) \
                     and live_resting.get(user_id, leg, "TARGET") is None:
                 order.setup_id = s.setup_id
                 live_resting._put(order)

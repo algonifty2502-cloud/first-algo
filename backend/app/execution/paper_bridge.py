@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -858,7 +858,8 @@ def _execute_paper_exit(
 # LIVE execution (real Angel One orders -> demat)
 #
 # Rules:
-#  * Entry BUY / exit SELL are real MARKET orders on the bound CE/PE strike (NFO, INTRADAY).
+#  * Entry BUY, target and stop loss are real MARKET orders on the bound CE/PE strike (NFO, INTRADAY),
+#    sent by the tick that crosses the level. The LIMIT style (setting live_order_type) still exists.
 #  * An order is only treated as filled after the broker's order book says so; the fill
 #    is confirmed on a background thread so ticks for the other side are never stalled.
 #  * An exit always sells the quantity actually held in the demat (getPosition netqty),
@@ -870,6 +871,10 @@ _LIVE_CONFIRM_TIMEOUT_SECONDS = 8.0
 # Angel One turns a MARKET order into a limit order inside its price protection band. When the price
 # runs away from it, cancel the rest quickly and sell again at the new price.
 _LIVE_EXIT_CONFIRM_SECONDS = 3.0
+# MARKET BUY that nobody filled inside the protection band: cancelled, then sent again on the next tick
+# still above C2 high, at most this many orders per setup and only until Candle 3 ends.
+_MARKET_BUY_ATTEMPTS = 3
+_BUY_ATTEMPTS: dict[str, int] = {}
 _UNKNOWN_RECHECKS = 3
 _UNKNOWN_RECHECK_SECONDS = 2.0
 _LIVE_EXIT_RETRY_SECONDS = 2.0
@@ -1014,6 +1019,37 @@ def _start_background(name: str, target) -> None:
     threading.Thread(target=target, name=name, daemon=True).start()
 
 
+def _latest_price(token: Any, tick: Optional[LiveTick]) -> Optional[Decimal]:
+    """The newest known price of this strike: the feed's last tick, else the tick that brought us here
+    (ticks replayed after the official candle can be a few seconds old)."""
+    from app.market_data.angel_one_feed import angel_one_feed
+
+    at = angel_one_feed.last_tick_at_by_token.get(str(token))
+    price = angel_one_feed.last_ltp.get(str(token))
+    if at is not None and price and not angel_one_feed.simulated:
+        at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+        if (datetime.now(timezone.utc) - at).total_seconds() <= 5.0:
+            return Decimal(str(price))
+    return Decimal(str(tick.last_traded_price)) if tick is not None and tick.last_traded_price else None
+
+
+def _market_buy_wait_or_stop(setup: ThreeCandleSetup, price: Optional[Decimal]) -> tuple[bool, Optional[str]]:
+    """Before a MARKET BUY: (send now, why this setup is over). (False, None) = wait for a next tick."""
+    if _BUY_ATTEMPTS.get(setup.setup_id, 0):
+        # A repeat: the breakout must still be there, inside Candle 3.
+        if setup.c3_timestamp is not None and datetime.now(timezone.utc) >= setup.c3_timestamp + timedelta(minutes=5):
+            return False, "MARKET BUY was not filled before Candle 3 ended"
+        if price is None or setup.entry_trigger_level is None or price <= setup.entry_trigger_level:
+            return False, None
+    if price is not None:
+        # Buying now would be sold again on the very next tick: a sure loss, never a trade.
+        if setup.stop_loss_level is not None and price < setup.stop_loss_level:
+            return False, f"price ₹{price} is already below the stop loss ₹{setup.stop_loss_level}"
+        if setup.target_level is not None and price >= setup.target_level:
+            return False, f"price ₹{price} has already reached the target ₹{setup.target_level}"
+    return True, None
+
+
 def _execute_live_entry(
     db: SessionLocal,
     engine: ThreeCandleStrategyEngine,
@@ -1021,7 +1057,8 @@ def _execute_live_entry(
     side: Optional[str] = None,
     lots: int = 1,
 ) -> None:
-    """Places a real MARKET BUY for the bound strike and confirms the fill from the broker order book."""
+    """Places the real BUY for the bound strike (MARKET, or LIMIT at C2 high when that style is set) and
+    confirms the fill from the broker order book."""
     from app.broker.base import BrokerOrderRequest, OrderProduct, OrderSide, OrderStatus, OrderType
     from app.broker.registry import get_user_broker_registry
 
@@ -1032,8 +1069,26 @@ def _execute_live_entry(
     from app.execution import live_resting
     from app.risk.guard import is_temporary_block, live_contract_block_reason, new_entry_block_reason
 
-    resting = live_resting.take_entry(uid, _side_of(setup.selected_contract_id, side), setup.setup_id) if uid else None
-    block = new_entry_block_reason(db, uid) or live_contract_block_reason(uid, setup.selected_contract_id, side)
+    leg = _side_of(setup.selected_contract_id, side)
+    market = live_resting.market_orders()
+    resting = live_resting.take_entry(uid, leg, setup.setup_id) if uid else None
+    armed, block = live_resting.armed_check(uid, leg, setup.setup_id) if market else (False, None)
+    if market and resting is None and setup.selected_contract_id:
+        token = _symbol_token(setup.selected_contract_id, _live_binding(uid, setup.selected_contract_id, leg))
+        send, over = _market_buy_wait_or_stop(setup, _latest_price(token, tick))
+        if over:
+            setup.state = ThreeCandleState.INVALIDATED
+            setup.invalidation_reason = over
+            setup.status_message = f"Live BUY {setup.selected_contract_id} not filled at market: {over}"
+            _save_live(db, setup, event="live_entry_skipped", severity="WARNING", message=setup.status_message,
+                       symbol=setup.selected_contract_id)
+            logger.warning(setup.status_message)
+            return
+        if not send:
+            return  # stays triggered: the next tick asks again
+    if not armed:
+        # Not checked in the last seconds: check now (database and, with a daily max loss, the demat).
+        block = new_entry_block_reason(db, uid) or live_contract_block_reason(uid, setup.selected_contract_id, side)
     if is_temporary_block(block):
         if resting is not None:
             # This BUY passed the check when it was placed and may be filled already: a check that
@@ -1085,10 +1140,11 @@ def _execute_live_entry(
         persist_strategy_setup(db, setup)
         return
 
-    # Exact price: the stop-limit BUY already resting at C2 high takes this breakout. Without one,
-    # a LIMIT BUY at C2 high (never above it); it is cancelled if it does not fill in time.
+    # MARKET style: buy at the market's price now. LIMIT style: the stop-limit BUY already resting at
+    # C2 high takes this breakout; without one, a LIMIT BUY at C2 high (never above it), cancelled if it
+    # does not fill in time.
     cancel_variety = "NORMAL"
-    limit_price = live_resting.tick_down(setup.entry_trigger_level) if setup.entry_trigger_level else None
+    limit_price = live_resting.tick_down(setup.entry_trigger_level) if setup.entry_trigger_level and not market else None
     req = BrokerOrderRequest(
         trading_symbol=target_symbol,
         symbol_token=_symbol_token(target_symbol, binding),
@@ -1117,6 +1173,8 @@ def _execute_live_entry(
         else:
             if limit_price:
                 ref_price = limit_price  # the price of the order itself, not of the breakout tick
+            if market:
+                _BUY_ATTEMPTS[setup.setup_id] = _BUY_ATTEMPTS.get(setup.setup_id, 0) + 1
             resp = broker_reg.route_strategy_order(req)
     except Exception as exc:
         logger.error("Live BUY submission failed for %s: %s", target_symbol, exc)
@@ -1153,7 +1211,8 @@ def _execute_live_entry(
     order_id = resp.order_id
 
     def _confirm() -> None:
-        final = _final_order_state(adapter, order_id, variety=cancel_variety)
+        buy_timeout = min(_LIVE_EXIT_CONFIRM_SECONDS, _LIVE_CONFIRM_TIMEOUT_SECONDS) if market else None
+        final = _final_order_state(adapter, order_id, variety=cancel_variety, timeout=buy_timeout)
         held = _broker_net_qty(adapter, target_symbol) if final is None else None
         # Broker not answering: ask again a few times before falling back to "assume filled".
         for _ in range(_UNKNOWN_RECHECKS):
@@ -1210,7 +1269,7 @@ def _execute_live_entry(
                 )
                 logger.warning("LIVE BUY FILLED: %s x%s @ ₹%s (SL %s / Target %s)",
                                target_symbol, filled, avg, setup.stop_loss_level, setup.target_level)
-                # Exact-price target: a LIMIT SELL rests at the target right away.
+                # LIMIT style: a LIMIT SELL rests at the target right away (MARKET style: nothing rests).
                 if uid and assumed and hasattr(adapter, "fetch_live_order_status"):
                     # Not confirmed: no target SELL yet (it could open a short). Asked again until known.
                     live_resting.assume_filled(uid, option_side, setup, target_symbol, order_id,
@@ -1220,12 +1279,24 @@ def _execute_live_entry(
                         live_resting.place_target(uid, option_side, setup, target_symbol, filled)
                     except Exception as tgt_exc:
                         logger.error("Target LIMIT SELL placement failed for %s: %s", target_symbol, tgt_exc)
+            elif (market and live_resting.is_done(final) and final.order_status == OrderStatus.CANCELLED
+                    and setup.data_feed_valid and _BUY_ATTEMPTS.get(setup.setup_id, 0) < _MARKET_BUY_ATTEMPTS):
+                # Surely not filled and surely cancelled: the next tick above C2 high buys again.
+                setup.state = ThreeCandleState.ENTRY_TRIGGERED
+                setup.status_message = f"MARKET BUY {target_symbol} found no seller; trying again on the next tick"
+                _save_live(session, setup, event="live_order_retry", severity="WARNING", message=setup.status_message,
+                           symbol=target_symbol, details={"order_id": order_id})
+                logger.warning(setup.status_message)
             else:
                 reason = (final.status_message if final is not None else "") or (
                     final.order_status.value if final is not None else "not filled")
                 setup.state = ThreeCandleState.INVALIDATED
-                setup.invalidation_reason = f"Live BUY not filled at ₹{ref_price} (never bought above C2 high): {reason}"
-                setup.status_message = f"Live BUY {target_symbol} not filled at ₹{ref_price} ({reason})"
+                if market:
+                    setup.invalidation_reason = f"Live MARKET BUY not filled: {reason}"
+                    setup.status_message = f"Live BUY {target_symbol} not filled at market ({reason})"
+                else:
+                    setup.invalidation_reason = f"Live BUY not filled at ₹{ref_price} (never bought above C2 high): {reason}"
+                    setup.status_message = f"Live BUY {target_symbol} not filled at ₹{ref_price} ({reason})"
                 _save_live(session, setup, event="live_order_rejected", severity="ERROR",
                            message=setup.status_message, symbol=target_symbol, details={"order_id": order_id})
                 logger.error(setup.status_message)

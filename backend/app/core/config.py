@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     angel_one_totp_key: str = ""
     # Optional: the public IP to report to Angel One (X-ClientPublicIP). Empty = detect it.
     angel_one_static_ip: str = ""
+    # LIVE orders: MARKET = BUY, target and stop loss all go out as market orders the moment their level
+    # is crossed. LIMIT = the earlier way (BUY waits at C2 high, target waits at its level).
+    live_order_type: str = "MARKET"
     # NSE quantity freeze for one NIFTY options order (1755 = 27 lots since December 2026).
     nifty_freeze_quantity: int = 1755
 

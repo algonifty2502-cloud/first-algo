@@ -31,7 +31,10 @@ def buy_in_flight(setup: Any) -> bool:
     """A BUY was triggered or sent and its result is not known yet."""
     from app.strategy.three_candle_engine import ThreeCandleState
 
-    return getattr(setup, "state", None) in (ThreeCandleState.ENTRY_TRIGGERED, ThreeCandleState.ORDER_PENDING)
+    state = getattr(setup, "state", None)
+    # A triggered BUY of a paused algo is never sent (again).
+    return state == ThreeCandleState.ORDER_PENDING or (
+        state == ThreeCandleState.ENTRY_TRIGGERED and bool(getattr(setup, "data_feed_valid", False)))
 
 
 def contract_locked(user_id: Optional[str], setup: Any) -> bool:

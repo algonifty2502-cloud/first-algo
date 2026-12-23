@@ -112,6 +112,11 @@ class FakeSmartApi(AngelOneAdapter):
 def live_user(monkeypatch):
     from app.execution import live_resting
 
+    # These suites cover the LIMIT order style; test_live_market_orders.py covers MARKET, the default.
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "live_order_type", "LIMIT")
+    paper_bridge._BUY_ATTEMPTS.clear()
     monkeypatch.setattr(live_resting, "AUTO_RECONCILE", False)
     live_resting.reset()
     app, factory, _engine = create_test_app(monkeypatch)

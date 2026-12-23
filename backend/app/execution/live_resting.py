@@ -1,6 +1,15 @@
-"""LIVE exact-price orders resting at Angel One for the CE / PE strategy legs.
+"""LIVE orders of the CE / PE strategy legs: order style, resting orders and the reconciler.
 
-Goal: no worse fill than the strategy's own levels.
+Order style (setting `live_order_type`):
+
+  MARKET (default) : nothing waits at the exchange. A tick above C2 high sends a MARKET BUY, a tick at
+           the target or below the stop loss sends a MARKET SELL. An order is not missed because
+           nobody trades at one exact price; the price paid is the market's price of that moment.
+           While a setup waits for its breakout the risk checks are kept ready ("armed"), so the
+           BUY goes out without waiting for the database or the demat.
+  LIMIT  : the exact-price style described below (kept as a switch back).
+
+LIMIT style: no worse fill than the strategy's own levels.
 
   Entry  : as soon as a setup is valid (WAITING_FOR_THIRD_CANDLE_BREAKOUT), a STOP-LIMIT BUY rests at
            the exchange with trigger = limit = C2 high. It fills at C2 high or better, or not at all
@@ -75,6 +84,9 @@ CANCEL_RETRY_SECONDS = 1.5
 EXIT_CANCEL_WAIT_SECONDS = 1.0
 ENTRY_RETRY_SECONDS = 2.0
 _RETRY_ENTRY_AT: dict[tuple[str, str], float] = {}
+ARM_EVERY_SECONDS = 3.0
+ARM_VALID_SECONDS = 12.0
+_ARMED: dict[tuple[str, str], tuple[str, float, Optional[str]]] = {}  # (user, side) -> (setup, when, block)
 AUTO_RECONCILE = True  # tests switch the background loop off and call reconcile_once() themselves
 
 
@@ -109,6 +121,7 @@ def reset() -> None:
     with _STATE_LOCK:
         _WATCH.clear()
         _RETRY_ENTRY_AT.clear()
+        _ARMED.clear()
         _SUSPENDED.clear()
         _ORDERS.clear()
         _FAILED_ENTRY.clear()
@@ -251,6 +264,49 @@ def _record(user_id: str, event: str, message: str, severity: str = "INFO", symb
 # ----------------------------------------------------------------- entry (stop-limit BUY)
 
 
+def market_orders() -> bool:
+    """BUY, target and stop loss are MARKET orders (nothing rests at the exchange)."""
+    from app.core.config import get_settings
+
+    return str(get_settings().live_order_type).strip().upper() != "LIMIT"
+
+
+def _entry_block(user_id: str, symbol: str, side: str) -> Optional[str]:
+    """No new LIVE risk after daily max loss / square-off / emergency, nor on a wrong contract."""
+    try:
+        from app import db as app_db
+        from app.risk.guard import live_contract_block_reason, new_entry_block_reason
+
+        with app_db.SessionLocal() as session:
+            session.info["user_id"] = user_id
+            return new_entry_block_reason(session, user_id) or live_contract_block_reason(user_id, symbol, side)
+    except Exception as exc:
+        return f"risk check failed: {exc}"
+
+
+def _arm_entry(user_id: str, side: str, setup: Any) -> None:
+    """MARKET style: keep the entry checks of a waiting setup fresh, for armed_check()."""
+    from app.risk.guard import is_temporary_block
+
+    known = _ARMED.get((user_id, side))
+    if known is not None and known[0] == setup.setup_id and time.monotonic() - known[1] < ARM_EVERY_SECONDS:
+        return
+    block = _entry_block(user_id, setup.selected_contract_id, side)
+    if is_temporary_block(block):
+        return  # could not be checked right now: the last good answer stays valid until it is too old
+    with _STATE_LOCK:
+        _ARMED[(user_id, side)] = (setup.setup_id, time.monotonic(), block)
+
+
+def armed_check(user_id: Optional[str], side: str, setup_id: str) -> tuple[bool, Optional[str]]:
+    """(known, block reason) of the checks made moments ago for this setup."""
+    with _STATE_LOCK:
+        known = _ARMED.get((user_id or "", side))
+    if known is None or known[0] != setup_id or time.monotonic() - known[1] > ARM_VALID_SECONDS:
+        return False, None
+    return True, known[2]
+
+
 def _place_entry(user_id: str, side: str, engine: Any, reg: Any, adapter: Any) -> None:
     from app.execution.paper_bridge import _live_binding, _symbol_token
     from app.risk.guard import is_temporary_block
@@ -259,16 +315,7 @@ def _place_entry(user_id: str, side: str, engine: Any, reg: Any, adapter: Any) -
     symbol = setup.selected_contract_id
     if not symbol or setup.entry_trigger_level is None or user_id in _SUSPENDED:
         return
-    # Same rule as the entry path: no new LIVE risk after daily max loss / square-off / emergency.
-    try:
-        from app import db as app_db
-        from app.risk.guard import live_contract_block_reason, new_entry_block_reason
-
-        with app_db.SessionLocal() as session:
-            session.info["user_id"] = user_id
-            block = new_entry_block_reason(session, user_id) or live_contract_block_reason(user_id, symbol, side)
-    except Exception as exc:
-        block = f"risk check failed: {exc}"
+    block = _entry_block(user_id, symbol, side)
     if is_temporary_block(block):
         # e.g. the demat could not be read for a moment: ask again, the setup is still good.
         _RETRY_ENTRY_AT[(user_id, side)] = time.monotonic() + ENTRY_RETRY_SECONDS
@@ -389,7 +436,10 @@ def _cancel_entry(user_id: str, side: str, order: RestingOrder, reg: Any, adapte
 
 
 def place_target(user_id: str, side: str, setup: Any, symbol: str, quantity: int) -> Optional[RestingOrder]:
-    """Rest a LIMIT SELL at the target right after the BUY fills. Returns it, or None if not placed."""
+    """LIMIT style: rest a LIMIT SELL at the target right after the BUY fills. Returns it, or None if not
+    placed. MARKET style: nothing rests, a tick at the target sells at market."""
+    if market_orders():
+        return None
     reg, adapter = _live_route(user_id)
     if reg is None or setup.target_level is None or quantity <= 0:
         return None
@@ -459,8 +509,9 @@ def forget_user(user_id: str) -> None:
     live_safety.forget_user(user_id)
     with _STATE_LOCK:
         _SCANNED.discard(user_id)
-        for key in [k for k in _ORDERS if k[0] == user_id]:
-            _ORDERS.pop(key, None)
+        for store in (_ORDERS, _ARMED):
+            for key in [k for k in store if k[0] == user_id]:
+                store.pop(key, None)
         for oid in [o.order_id for o in _WATCH.values() if o.user_id == user_id]:
             _WATCH.pop(oid, None)
 
@@ -598,7 +649,9 @@ def _reconcile_entry(user_id: str, side: str, engine: Any, side_on: bool, reg: A
                                 f"Stop-limit BUY {order.symbol} @ ₹{order.price} {st.order_status.value.lower()}: "
                                 f"{st.status_message}", "WARNING", order.symbol)
                         order = None
-        if wants and order is None and user_id in _SCANNED:
+        if wants and order is None and market_orders():
+            _arm_entry(user_id, side, engine.setup)
+        elif wants and order is None and user_id in _SCANNED:
             with _STATE_LOCK:
                 failed = _FAILED_ENTRY.get((user_id, side)) == engine.setup.setup_id
             if not failed and time.monotonic() >= _RETRY_ENTRY_AT.get((user_id, side), 0.0):
