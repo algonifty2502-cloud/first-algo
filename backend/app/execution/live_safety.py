@@ -33,6 +33,10 @@ DEMAT_CHECK_SECONDS = 10.0      # demat quantity of an open position
 YOUNG_FILL_SECONDS = 20.0       # Angel One's position book can lag this long behind a fill
 STALE_TICK_SECONDS = 4.0        # no tick of the held strike for this long: ask REST
 REST_PRICE_SECONDS = 1.0
+QUANTITY_EVERY_SECONDS = 2.0    # near the target / stop loss: how often the demat quantity is read ahead
+QUANTITY_VALID_SECONDS = 3.0    # a SELL trusts that reading this long, counted from when it was asked
+QUANTITY_WAIT_SECONDS = 1.0     # a reading still on its way: a new one would have to wait as long
+NEAR_LEVEL = Decimal("0.03")    # "near" = within 3% of the price (at least 1 rupee)
 
 _TAG = re.compile(r"^(ALGOE|ALGOT|ALGO|EXIT)(CE|PE)([0-9a-fA-F-]{4,8})")
 _DONE = {"complete", "rejected", "cancelled"}
@@ -47,12 +51,13 @@ _DEMAT_SHORT: dict[tuple[str, str], int] = {}   # checks in a row that saw less 
 _REST_AT: dict[tuple[str, str], float] = {}
 _REST_BUSY: set[tuple[str, str]] = set()
 _EVENT_AT: dict[str, float] = {}
+_QUANTITY: dict[tuple[str, str], "QuantityRead"] = {}
 
 
 def reset() -> None:
     """Tests only."""
     with _LOCK:
-        for store in (_NEXT_AUDIT, _FILLED_AT, _DEMAT_AT, _DEMAT_SHORT, _REST_AT, _EVENT_AT):
+        for store in (_NEXT_AUDIT, _FILLED_AT, _DEMAT_AT, _DEMAT_SHORT, _REST_AT, _EVENT_AT, _QUANTITY):
             store.clear()
         for s in (_UNKNOWN_SELL, _REJECTED_SELL, _REST_BUSY):
             s.clear()
@@ -61,7 +66,7 @@ def reset() -> None:
 def forget_user(user_id: str) -> None:
     with _LOCK:
         _NEXT_AUDIT.pop(user_id, None)
-        for store in (_DEMAT_AT, _DEMAT_SHORT, _REST_AT):
+        for store in (_DEMAT_AT, _DEMAT_SHORT, _REST_AT, _QUANTITY):
             for key in [k for k in store if k[0] == user_id]:
                 store.pop(key, None)
 
@@ -586,6 +591,79 @@ def check_demat(user_id: str, leg: str, engine: Any, adapter: Any) -> None:
         lock.release()
     if resize:
         live_resting.place_target(user_id, leg, s, symbol, resize)
+
+
+@dataclass
+class QuantityRead:
+    """The demat quantity of an open position, asked before its target / stop loss is hit."""
+    setup_id: str
+    symbol: str
+    asked_at: float
+    done: threading.Event
+    held: Optional[int] = None
+
+
+def _near_exit_level(s: Any) -> bool:
+    price = s.last_tick_price or s.option_live_premium
+    if not price:
+        return False
+    near = max(Decimal("1"), Decimal(str(price)) * NEAR_LEVEL)
+    return bool(
+        (s.stop_loss_level is not None and price - s.stop_loss_level <= near)
+        or (s.target_level is not None and s.target_level - price <= near)
+    )
+
+
+def read_quantity_ahead(user_id: str, leg: str, engine: Any, adapter: Any) -> None:
+    """The price is near the target / stop loss: read the demat quantity now, in the background, so the
+    SELL can go out the moment the level is hit (see ready_quantity)."""
+    from app.execution import live_resting
+    from app.execution.live_state import is_real_position
+    from app.execution.paper_bridge import _broker_net_qty
+
+    s = engine.setup
+    if s.state.value != "POSITION_OPEN" or not is_real_position(s) or not s.entry_quantity or not s.selected_contract_id:
+        return
+    if not _near_exit_level(s) or live_resting.get(user_id, leg, "TARGET") is not None:
+        return
+    now = time.monotonic()
+    with _LOCK:
+        last = _QUANTITY.get((user_id, leg))
+        if last is not None and last.setup_id == s.setup_id and now - last.asked_at < QUANTITY_EVERY_SECONDS:
+            return
+        read = QuantityRead(s.setup_id, str(s.selected_contract_id), now, threading.Event())
+        _QUANTITY[(user_id, leg)] = read
+
+    def _run() -> None:
+        try:
+            read.held = _broker_net_qty(adapter, read.symbol)
+        finally:
+            read.done.set()
+
+    threading.Thread(target=_run, name=f"quantity-ahead-{leg}", daemon=True).start()
+
+
+def ready_quantity(user_id: str, leg: str, setup: Any, expected: int, adapter: Any = None) -> Optional[int]:
+    """The quantity read ahead for this position, for one target / stop loss SELL. None = ask Angel One
+    now: nothing was read, it is too old, less than the algo bought is left, or an earlier SELL of this
+    position was refused or is unknown."""
+    if sell_unknown(setup) or sell_rejected(setup):
+        return None
+    with _LOCK:
+        read = _QUANTITY.pop((user_id, leg), None)
+    if read is None or read.setup_id != setup.setup_id or read.symbol != str(setup.selected_contract_id):
+        return None
+    if time.monotonic() - read.asked_at > QUANTITY_VALID_SECONDS:
+        return None
+    if not read.done.is_set():
+        recent = getattr(adapter, "has_recent_positions", None)
+        if recent is not None and recent():
+            return None  # someone else's reply of the last second is there already: quicker than waiting
+        if not read.done.wait(QUANTITY_WAIT_SECONDS):
+            return None
+    if time.monotonic() - read.asked_at > QUANTITY_VALID_SECONDS or read.held is None or read.held < expected:
+        return None
+    return read.held
 
 
 def rest_price_guard(user_id: str, leg: str, engine: Any, meta: dict, adapter: Any) -> None:

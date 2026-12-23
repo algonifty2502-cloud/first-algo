@@ -1393,8 +1393,14 @@ def submit_live_exit(
         from app.broker.base import OrderStatus
         from app.execution import live_resting
 
-        # The demat is read while the target is being cancelled: a stop loss saves that time.
-        quantity_read = _read_in_background(lambda: _broker_net_qty(adapter, symbol, quick=True))
+        # Target / stop loss: the quantity was read moments ago, when the price came near the level.
+        ready = None
+        if exit_reason in ("TARGET", "STOP_LOSS") and uid in live_resting._SCANNED \
+                and live_resting.get(uid, option_side, "TARGET") is None:
+            ready = live_safety.ready_quantity(uid, option_side, setup, expected, adapter)
+        # Otherwise the demat is read while the target is being cancelled: a stop loss saves that time.
+        quantity_read = (lambda: ready) if ready is not None else _read_in_background(
+            lambda: _broker_net_qty(adapter, symbol, quick=True))
         tgt_order, tgt_final = live_resting.settle_target_before_exit(uid, option_side, adapter, exit_reason)
         if tgt_order is not None and tgt_final is not None and tgt_final.order_status == OrderStatus.FILLED:
             avg = tgt_final.average_fill_price or tgt_order.price

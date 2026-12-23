@@ -403,6 +403,11 @@ class AngelOneAdapter(BrokerAdapter):
             self._last_read[name] = (time.monotonic(), res)
         return res
 
+    def has_recent_positions(self) -> bool:
+        """fetch_net_quantity(quick=True) would answer at once, without a request."""
+        hit = self._last_read.get("getPosition")
+        return hit is not None and time.monotonic() - hit[0] < self._READ_GAP_SECONDS
+
     def recent_or_fetch(self, name: str, max_age_seconds: float = 2.5) -> dict[str, Any]:
         """For display only: a reply another reader just got, else a new request."""
         hit = self._last_read.get(name)
