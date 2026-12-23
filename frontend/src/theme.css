@@ -1209,3 +1209,138 @@ svg.nav-icon {
 .icon-button {
   flex-shrink: 0;
 }
+
+/* ---------------------------------------------------------------- spacing
+   One rhythm: 8px between things that belong together, 10px between buttons, 16px between form rows. */
+
+.btn-row,
+.broker-card-actions .btn-row {
+  display: flex;
+  gap: 10px;
+}
+
+.btn-row > button {
+  margin-top: 0;
+}
+
+.proxy-panel-head {
+  margin-bottom: 18px;
+}
+
+.proxy-panel-form {
+  gap: 16px;
+}
+
+.proxy-panel-form .field {
+  gap: 8px;
+}
+
+.proxy-panel-actions {
+  margin-top: 4px;
+}
+
+.proxy-panel-actions > button {
+  flex: 0 0 auto;
+  min-width: 124px;
+}
+
+.proxy-glass-panel .proxy-test-result {
+  margin-top: 16px;
+}
+
+.sidebar nav {
+  gap: 8px;
+}
+
+.desk-tabs {
+  gap: 8px;
+}
+
+.margin-desk-grid {
+  gap: 12px;
+}
+
+.overview-bento .expiry-metric-card > div {
+  margin: 10px 0 !important;
+}
+
+.overview-bento .expiry-metric-card > .metric-top {
+  margin: 0 !important;
+}
+
+.overview-bento .expiry-metric-card > small {
+  margin-top: 0 !important;
+}
+
+.stage-foot {
+  gap: 8px 12px;
+}
+
+.stage-foot p {
+  margin-right: 0;
+}
+
+.contract-control-card .icon-button {
+  margin: 0 1px;
+}
+
+@media (max-width: 760px) {
+  .topbar {
+    row-gap: 8px;
+  }
+
+  .margin-desk-grid {
+    gap: 10px;
+  }
+
+  .proxy-panel-actions > button {
+    flex: 1 1 120px;
+  }
+}
+
+@media (max-width: 340px) {
+  .stage-foot .text-action {
+    margin-top: 8px;
+  }
+}
+
+/* Position header: name, tags and the Square Off button wrap instead of leaving the card. */
+.position-title {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.position-title > div {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.position-title .danger-button {
+  margin-top: 0;
+}
+
+@media (max-width: 480px) {
+  .position-title .danger-button {
+    flex: 1 1 100%;
+    margin-left: 0 !important;
+  }
+
+  .desk-tabs {
+    flex-wrap: wrap;
+  }
+
+  .topbar .top-actions {
+    gap: 8px;
+  }
+}
+
+.position-title .danger-button {
+  border-radius: 9px !important;
+}
+
+@media (max-width: 760px) {
+  .glass-toast-close {
+    min-width: 34px;
+    min-height: 34px;
+  }
+}
