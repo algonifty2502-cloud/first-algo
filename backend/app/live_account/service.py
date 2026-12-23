@@ -282,6 +282,20 @@ def _reader(adapter: Any, name: str, fetch: Callable[[], dict[str, Any]]) -> Cal
     return (lambda: recent(name)) if recent is not None else fetch
 
 
+def _demat_funds(rms: dict[str, Any]) -> dict[str, Decimal]:
+    """The money that can be traded with now, as "Trading balance" in the Angel One app.
+
+    getRMS `availablecash` is the limit before today's trades (opening balance + funds added + pledge
+    margin). `utiliseddebits` is what today's trades changed: premium paid and charges, less premium
+    received, so it is negative after a profit. Checked on 23 Dec 2026: 10306.03 - (-30.79) = 10336.82.
+    """
+    before, changed = _dec(rms.get("availablecash")), _dec(rms.get("utiliseddebits"))
+    if rms.get("availablecash") in (None, ""):
+        before = _dec(rms.get("net")) + changed
+    available, used = before - changed, max(Decimal("0"), changed)
+    return {"available": available, "used": used, "total": available + used}
+
+
 def _positions(user_id, adapter) -> list[dict[str, Any]]:
     return list(_fetch(user_id, "positions (getPosition)", _reader(adapter, "getPosition", adapter.fetch_positions)) or [])
 
@@ -591,18 +605,16 @@ def live_portfolio_summary(user_id: Optional[str], db: Any = None) -> dict[str, 
     decided = wins + losses
     win_rate = _money(Decimal(wins) * 100 / Decimal(decided)) if decided else None
 
-    available = _dec(rms.get("availablecash"))
-    # After a profit Angel One reports a negative "utilised" amount: nothing is blocked then.
-    used = max(Decimal("0"), _dec(rms.get("utiliseddebits")))
-    net = _dec(rms.get("net"))
+    funds = _demat_funds(rms)
+    available, used, total = funds["available"], funds["used"], funds["total"]
     latest_mark = open_rows[0]["ltp"] if len(open_rows) == 1 else None
 
     return {
-        "total_capital": _money(net) if rms else None,
+        "total_capital": _money(total) if rms else None,
         "available_capital": _money(available) if rms else None,
         "used_capital": _money(used) if rms else None,
         "reserved_funds": "0.00",
-        "current_equity": _money(net) if rms else None,
+        "current_equity": _money(total) if rms else None,
         "total_charges": _money(charges),
         "open_positions": open_rows,
         "closed_positions": len(closed_rows),
@@ -627,7 +639,7 @@ def live_portfolio_summary(user_id: Optional[str], db: Any = None) -> dict[str, 
         "funds_message": funds_status["message"],
         "funds_as_of": funds_status["as_of"],
         "funds": {
-            "net": _money(net),
+            "net": _money(_dec(rms.get("net"))),
             "available_cash": _money(available),
             "available_intraday_payin": _money(_dec(rms.get("availableintradaypayin"))),
             "available_limit_margin": _money(_dec(rms.get("availablelimitmargin"))),
@@ -648,9 +660,10 @@ def live_broker_card(user_id: Optional[str], db: Any = None) -> dict[str, Any]:
     positions = _positions(user_id, adapter)
     orders = _order_book(user_id, adapter)
     open_rows, _closed = _position_rows(positions, orders)
+    funds = _demat_funds(rms)
     return {
-        "available_funds": _money(_dec(rms.get("availablecash"))) if rms else None,
-        "used_margin": _money(max(Decimal("0"), _dec(rms.get("utiliseddebits")))) if rms else None,
+        "available_funds": _money(funds["available"]) if rms else None,
+        "used_margin": _money(funds["used"]) if rms else None,
         "positions_count": len(open_rows),
         "orders_count": len(orders),
         "funds_status": funds_status["state"],

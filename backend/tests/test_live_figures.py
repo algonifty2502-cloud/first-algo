@@ -93,7 +93,25 @@ def test_dashboard_popup_orders_and_trades_show_the_same_figures(account):
     assert sum(D(t["net_realized_pnl"]) for t in trades) == D("6.19")
     assert (s["realized_gross_pnl"], s["realized_pnl"], s["unrealized_pnl"]) == ("253.50", "6.19", "0.00")
     assert (s["winning_trades"], s["losing_trades"]) == (popup["wins"], popup["losses"]) == (2, 2)
-    assert s["used_capital"] == "0.00"  # Angel One said -30.79
+    # Angel One app at the same moment: Trading balance 10,336.82
+    assert (s["available_capital"], s["used_capital"], s["total_capital"]) == ("10336.82", "0.00", "10336.82")
+
+
+@pytest.mark.parametrize("cash,debits,expected", [
+    ("10306.03", "-30.79", ("10336.82", "0.00", "10336.82")),    # the real account after closed trades
+    ("10306.03", "6446.09", ("3859.94", "6446.09", "10306.03")),  # premium of an open position is blocked
+    ("298.72", "0", ("298.72", "0.00", "298.72")),
+])
+def test_available_capital_is_the_trading_balance_of_the_angel_app(cash, debits, expected):
+    f = live._demat_funds({"net": cash, "availablecash": cash, "utiliseddebits": debits})
+    assert tuple(live._money(f[k]) for k in ("available", "used", "total")) == expected
+
+
+def test_multi_broker_card_shows_the_same_balance(account):
+    get, uid, *_ = account
+    get("/api/v1/live/portfolio/summary")
+    card = live.live_broker_card(uid)
+    assert (card["available_funds"], card["used_margin"]) == ("10336.82", "0.00")
 
 
 def test_every_filled_order_has_charges_and_a_cancelled_one_has_none(account):

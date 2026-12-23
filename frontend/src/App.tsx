@@ -2278,7 +2278,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                       <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#93c5fd', fontFamily: "'DM Mono', monospace" }}>
                         {money(liveTradingEnabled ? (portfolio?.current_equity ?? portfolio?.total_capital) : (portfolio?.current_equity ?? portfolio?.total_capital ?? '100000.00'))}
                       </strong>
-                      <small style={{ color: '#636f82', fontSize: '9.5px' }}>{liveTradingEnabled ? 'Net funds (broker RMS)' : 'Balance + Net P&L'}</small>
+                      <small style={{ color: '#636f82', fontSize: '9.5px' }}>{liveTradingEnabled ? 'Trading balance + used' : 'Balance + Net P&L'}</small>
                     </div>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">{liveTradingEnabled ? 'TOTAL FUNDS' : 'STARTING CAPITAL'}</span>

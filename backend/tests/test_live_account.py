@@ -17,7 +17,7 @@ class FakeAngelAdapter:
     def fetch_rms(self):
         self.calls += 1
         return {"status": True, "data": {
-            "net": "250000.00", "availablecash": "180500.50", "utiliseddebits": "69499.50",
+            "net": "180500.50", "availablecash": "250000.00", "utiliseddebits": "69499.50",
             "availableintradaypayin": "0", "availablelimitmargin": "0", "collateral": "0",
             "utilisedspan": "0", "utilisedoptionpremium": "69499.50", "m2mrealized": "1200", "m2munrealized": "-300",
         }}
