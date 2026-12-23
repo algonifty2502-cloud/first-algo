@@ -4,6 +4,7 @@ import ReactDOM from 'react-dom/client'
 import App from './App'
 import './style.css'
 import './theme.css'
+import './dark.css'
 
 const root = document.getElementById('root')!
 startCompat(root)

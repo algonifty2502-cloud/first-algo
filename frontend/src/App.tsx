@@ -3,6 +3,7 @@ import { CandleStage } from './components/CandleStage'
 import { GlassConfirmModal, GlassConfirmOptions } from './components/GlassConfirmModal'
 import { GlassFormModal } from './components/GlassFormModal'
 import { GlassSelect } from './components/GlassSelect'
+import { THEME_KEY, ThemeSwitch } from './components/ThemeSwitch'
 import { NavIcon, SceneCandles } from './components/Icons'
 import { GlassToastViewport, ToastItem, ToastTone, getToastDurationMs } from './components/GlassToastViewport'
 
@@ -561,12 +562,12 @@ function readOverviewSelection(key: string): OverviewSelection | null {
     return null
   }
 }
-// Sign out wipes storage but keeps the saved CE/PE strike + lot choices (no secrets in them).
+// Sign out wipes storage but keeps the saved CE/PE strike + lot choices and the theme (no secrets in them).
 function clearStorageKeepingOverviewSelection() {
   const keep: [string, string][] = []
   for (let i = 0; i < localStorage.length; i++) {
     const k = localStorage.key(i)
-    if (k && k.startsWith(OVERVIEW_SELECTION_PREFIX)) keep.push([k, localStorage.getItem(k) ?? ''])
+    if (k && (k.startsWith(OVERVIEW_SELECTION_PREFIX) || k === THEME_KEY)) keep.push([k, localStorage.getItem(k) ?? ''])
   }
   localStorage.clear()
   keep.forEach(([k, v]) => localStorage.setItem(k, v))
@@ -1797,6 +1798,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
       <div className="brand"><img className="brand-mark brand-logo" src="/logo-192.png" alt="NIFTY System Desk logo" width={34} height={34} /><span>NIFTY<span className="brand-sub">SYSTEM DESK</span></span><button type="button" className="nav-close" aria-label="Close menu" onClick={() => setNavOpen(false)}>×</button></div>
       <div className="session-label">MULTI-BROKER TRADING · INDIA</div>
       <nav aria-label="Dashboard pages">{nav.map(([key, label]) => <button key={key} title={label} aria-label={label} aria-current={page === key ? 'page' : undefined} className={`nav-item ${page === key ? 'active' : ''}`} onClick={() => { setPage(key); setError(''); setNotice(''); setNavOpen(false) }}><NavIcon name={key} />{label}</button>)}</nav>
+      <ThemeSwitch />
       <div className="side-bottom">
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '3px' }}>
           <span className={`tiny-dot ${health?.status === 'ok' ? 'on' : ''}`} />
@@ -2247,7 +2249,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                             <strong>{p.instrument_identifier}</strong>
                             <span className="tag lime">OPEN</span>
-                            <span className="tag" style={{ fontSize: '11px', background: 'rgba(31, 79, 216, 0.1)', borderColor: 'rgba(31, 79, 216, 0.28)', color: 'var(--accent-ink)' }}>{liveTradingEnabled ? 'LIVE · BROKER' : 'VIRTUAL'}</span>
+                            <span className="tag" style={{ fontSize: '11px', background: 'rgba(var(--brand-rgb), 0.1)', borderColor: 'rgba(var(--brand-rgb), 0.28)', color: 'var(--accent-ink)' }}>{liveTradingEnabled ? 'LIVE · BROKER' : 'VIRTUAL'}</span>
                           </div>
                           {liveTradingEnabled && p.algo_position && renderLiveExit(p.instrument_identifier, p.quantity)}
                           {!liveTradingEnabled && (<button
@@ -2436,7 +2438,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                       </div>
                       <div
                         className="risk-snapshot-value"
-                        style={{ color: 'var(--down-ink)', fontSize: ceSl && peSl ? '12.5px' : undefined }}
+                        style={{ color: 'var(--down-value)', fontSize: ceSl && peSl ? '12.5px' : undefined }}
                         title={slDisplay}
                       >
                         {slDisplay}
@@ -2449,7 +2451,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                       </div>
                       <div
                         className="risk-snapshot-value"
-                        style={{ color: 'var(--up-ink)', fontSize: ceTgt && peTgt ? '12.5px' : undefined }}
+                        style={{ color: 'var(--up-value)', fontSize: ceTgt && peTgt ? '12.5px' : undefined }}
                         title={tgtDisplay}
                       >
                         {tgtDisplay}
@@ -2542,7 +2544,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                   onResetToday={() => setOrderHistoryDate(getTodayDateString())}
                 />
               </div>
-              {orderHistoryError && <div className="notice-strip" style={{ borderLeftColor: 'var(--down-ink)', color: 'var(--down-ink)', marginBottom: '12px' }}>{orderHistoryError}</div>}
+              {orderHistoryError && <div className="notice-strip" style={{ borderLeftColor: 'var(--down-ink)', color: 'var(--alert-ink)', marginBottom: '12px' }}>{orderHistoryError}</div>}
               <OrdersTable
                 rows={filteredOrders}
                 broker={multiBrokers?.selected_broker}
@@ -2582,7 +2584,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                   onResetToday={() => setMarginHistoryDate(getTodayDateString())}
                 />
               </div>
-              {marginHistoryError && <div className="notice-strip" style={{ borderLeftColor: 'var(--down-ink)', color: 'var(--down-ink)', marginBottom: '12px' }}>{marginHistoryError}</div>}
+              {marginHistoryError && <div className="notice-strip" style={{ borderLeftColor: 'var(--down-ink)', color: 'var(--alert-ink)', marginBottom: '12px' }}>{marginHistoryError}</div>}
               <MarginsTable
                 rows={filteredMargins}
                 broker={multiBrokers?.selected_broker}
@@ -2602,7 +2604,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
             {/* STRICT GUARDRAIL BANNER */}
             <div className="scanner-banner">
               <div>
-                <span className="eyebrow" style={{ color: 'var(--accent-ink)' }}>INDEPENDENT SIGNAL GENERATION ENGINE · STRATEGY: {scannerSummary?.strategy_version ?? 'DAILY_THREE_CANDLE_BREAKOUT_V1'}</span>
+                <span className="eyebrow" style={{ color: 'var(--accent-primary)' }}>INDEPENDENT SIGNAL GENERATION ENGINE · STRATEGY: {scannerSummary?.strategy_version ?? 'DAILY_THREE_CANDLE_BREAKOUT_V1'}</span>
                 <h3 style={{ margin: '4px 0', fontSize: '16px', color: 'var(--text-primary)' }}>
                   NSE Equity & F&O Daily Chart Pattern Scanner
                 </h3>
@@ -2773,9 +2775,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                                   <span
                                     className="tag"
                                     style={{
-                                      background: isBuy ? 'rgba(18, 135, 90, 0.12)' : isSl ? 'rgba(214, 59, 67, 0.12)' : 'rgba(28, 58, 120, 0.05)',
+                                      background: isBuy ? 'rgba(var(--up-rgb), 0.12)' : isSl ? 'rgba(var(--down-rgb), 0.12)' : 'rgba(var(--shade-rgb), 0.05)',
                                       color: isBuy ? 'var(--up-ink)' : isSl ? 'var(--down-ink)' : 'var(--text-secondary)',
-                                      border: `1px solid ${isBuy ? 'rgba(18, 135, 90, 0.34)' : isSl ? 'rgba(214, 59, 67, 0.34)' : 'rgba(28, 58, 120, 0.12)'}`,
+                                      border: `1px solid ${isBuy ? 'rgba(var(--up-rgb), 0.34)' : isSl ? 'rgba(var(--down-rgb), 0.34)' : 'rgba(var(--shade-rgb), 0.12)'}`,
                                       fontWeight: 600,
                                     }}
                                   >
@@ -3179,7 +3181,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                 </div>
               </div>
 
-              <div className="strategy-warning" style={{ background: tc?.state === 'INVALIDATED' ? 'rgba(214, 59, 67, 0.12)' : tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? 'rgba(18, 135, 90, 0.12)' : undefined, borderColor: tc?.state === 'INVALIDATED' ? 'rgba(214, 59, 67, 0.42)' : tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? 'rgba(18, 135, 90, 0.42)' : undefined }}>
+              <div className="strategy-warning" style={{ background: tc?.state === 'INVALIDATED' ? 'rgba(var(--down-rgb), 0.12)' : tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? 'rgba(var(--up-rgb), 0.12)' : undefined, borderColor: tc?.state === 'INVALIDATED' ? 'rgba(var(--down-rgb), 0.42)' : tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? 'rgba(var(--up-rgb), 0.42)' : undefined }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                   <div>
                     <strong style={{ fontSize: '15px' }}>
@@ -3209,7 +3211,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                         className="glass-subcard strategy-candle-card"
                         style={{
                           cursor: 'pointer',
-                          borderColor: isLivePos ? 'rgba(18, 135, 90, 0.48)' : isFocused ? 'rgba(31, 79, 216, 0.48)' : undefined,
+                          borderColor: isLivePos ? 'rgba(var(--up-rgb), 0.48)' : isFocused ? 'rgba(var(--brand-rgb), 0.48)' : undefined,
                         }}
                       >
                         <div className="strategy-card-top">
@@ -3254,7 +3256,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                 </div>
 
                 {/* CARD 2: CANDLE 2 */}
-                <div className="glass-subcard strategy-candle-card" style={{ borderColor: tc?.candle_2?.c1_high_breached ? 'rgba(214, 59, 67, 0.42)' : tc?.candle_2?.validation_result === 'VALID' ? 'rgba(18, 135, 90, 0.42)' : undefined }}>
+                <div className="glass-subcard strategy-candle-card" style={{ borderColor: tc?.candle_2?.c1_high_breached ? 'rgba(var(--down-rgb), 0.42)' : tc?.candle_2?.validation_result === 'VALID' ? 'rgba(var(--up-rgb), 0.42)' : undefined }}>
                   <div className="strategy-card-top">
                     <span className="strategy-card-label" style={{ color: 'var(--accent-ink)' }}>CANDLE 2 · SETUP GREEN</span>
                     <span className={`tag ${tc?.candle_2?.validation_result === 'VALID' ? 'lime' : tc?.candle_2?.c1_high_breached ? 'red' : ''}`} style={{ fontSize: '11px' }}>
@@ -3273,9 +3275,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                 </div>
 
                 {/* CARD 3: CANDLE 3 BREAKOUT */}
-                <div className="glass-subcard strategy-candle-card" style={{ borderColor: tc?.candle_3_entry?.breakout_status === 'TRIGGERED' ? 'rgba(18, 135, 90, 0.42)' : undefined }}>
+                <div className="glass-subcard strategy-candle-card" style={{ borderColor: tc?.candle_3_entry?.breakout_status === 'TRIGGERED' ? 'rgba(var(--up-rgb), 0.42)' : undefined }}>
                   <div className="strategy-card-top">
-                    <span className="strategy-card-label" style={{ color: 'var(--accent-ink)' }}>CANDLE 3 · INTRABAR ENTRY</span>
+                    <span className="strategy-card-label" style={{ color: 'var(--accent-primary)' }}>CANDLE 3 · INTRABAR ENTRY</span>
                     <span className={`tag ${tc?.candle_3_entry?.breakout_status === 'TRIGGERED' ? 'lime' : ''}`} style={{ fontSize: '11px' }}>
                       {tc?.candle_3_entry?.breakout_status ?? 'NOT_READY'}
                     </span>

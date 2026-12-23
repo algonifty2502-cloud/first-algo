@@ -27,6 +27,9 @@
   --down: #d63b43;
   --down-ink: #b3262f;
   --down-tint: #fdebec;
+  --up-value: var(--up-ink);
+  --down-value: var(--down-ink);
+  --alert-ink: var(--down-ink);
   --ce: #1296cf;
   --ce-ink: #07629e;
   --ce-tint: #e6f4fc;
@@ -39,7 +42,7 @@
   --font-display: 'Anek Latin', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
 
   --bg-canvas: var(--canvas);
-  --bg-canvas-deep: #e2ecf8;
+  --bg-canvas-deep: var(--canvas);
   --text-primary: var(--ink);
   --text-secondary: var(--ink-2);
   --text-muted: var(--ink-3);
@@ -49,23 +52,53 @@
   --accent-emerald: var(--up-ink);
   --accent-emerald-soft: var(--up-tint);
   --accent-amber: var(--warn-ink);
-  --accent-amber-soft: #fff3d9;
+  --accent-amber-soft: var(--warn-tint);
   --accent-azure: var(--accent-ink);
   --accent-azure-soft: var(--brand-tint);
   --accent-crimson: var(--down-ink);
   --accent-crimson-soft: var(--down-tint);
   --glass-bg: var(--card);
   --glass-bg-elevated: var(--card);
-  --glass-nav: #ffffff;
-  --glass-topbar: rgba(255, 255, 255, 0.92);
-  --glass-input: #ffffff;
+  --glass-nav: var(--card);
+  --glass-topbar: rgba(var(--surface-rgb), 0.92);
+  --glass-input: var(--field);
   --glass-sub: var(--card-sub);
   --glass-border: var(--line);
   --glass-border-strong: var(--line-strong);
   --glass-border-accent: var(--brand-mid);
   --glass-specular: 0 0 0 rgba(0, 0, 0, 0);
-  --glass-shadow: 0 1px 2px rgba(28, 58, 120, 0.05), 0 8px 24px rgba(28, 58, 120, 0.05);
-  --glass-shadow-hover: 0 1px 2px rgba(28, 58, 120, 0.06), 0 10px 28px rgba(28, 58, 120, 0.08);
+  --glass-shadow: 0 1px 2px rgba(var(--shadow-rgb), 0.05), 0 8px 24px rgba(var(--shadow-rgb), 0.05);
+  --glass-shadow-hover: 0 1px 2px rgba(var(--shadow-rgb), 0.06), 0 10px 28px rgba(var(--shadow-rgb), 0.08);
+
+  /* Channels for translucent tints, so one rule works in both themes. */
+  --brand-rgb: 31, 79, 216;
+  --up-rgb: 18, 135, 90;
+  --down-rgb: 214, 59, 67;
+  --warn-rgb: 214, 138, 0;
+  --shade-rgb: 28, 58, 120;
+  --shadow-rgb: 28, 58, 120;
+  --surface-rgb: 255, 255, 255;
+
+  --field: #ffffff;
+  --head: #f0f5fc;
+  --hover: #f3f8ff;
+  --track: #d6e2f3;
+  --track-soft: #e8f0fa;
+  --dash: #9db4d6;
+  --up-line: #a9dfc6;
+  --down-line: #f3b9be;
+  --warn-line: #d68a14;
+  --warn-tint: #fff3d9;
+  --gain-from: #d5f3e4;
+  --gain-to: #f2fbf7;
+  --loss-from: #fddfe1;
+  --loss-to: #fef5f5;
+  --ce-fill: #07629e;
+  --pe-fill: #6d2fa3;
+  --sky:
+    radial-gradient(60% 48% at 24% -6%, rgba(120, 178, 255, 0.42) 0%, rgba(120, 178, 255, 0) 100%),
+    radial-gradient(46% 42% at 100% 4%, rgba(158, 226, 232, 0.5) 0%, rgba(158, 226, 232, 0) 100%),
+    radial-gradient(50% 46% at 92% 104%, rgba(203, 184, 248, 0.34) 0%, rgba(203, 184, 248, 0) 100%);
 }
 
 /* ---------------------------------------------------------------- backdrop */
@@ -86,10 +119,7 @@
   left: 0;
   z-index: 0;
   pointer-events: none;
-  background:
-    radial-gradient(60% 48% at 24% -6%, rgba(120, 178, 255, 0.42) 0%, rgba(120, 178, 255, 0) 100%),
-    radial-gradient(46% 42% at 100% 4%, rgba(158, 226, 232, 0.5) 0%, rgba(158, 226, 232, 0) 100%),
-    radial-gradient(50% 46% at 92% 104%, rgba(203, 184, 248, 0.34) 0%, rgba(203, 184, 248, 0) 100%);
+  background: var(--sky);
   -webkit-mask-image: none;
   mask-image: none;
 }
@@ -196,7 +226,7 @@ th {
   color: var(--text-secondary);
   font: 560 12.5px var(--font-display);
   letter-spacing: 0.02em;
-  background: #f0f5fc;
+  background: var(--head);
 }
 
 td {
@@ -272,7 +302,7 @@ td {
 }
 
 tbody tr:hover {
-  background: #f3f8ff;
+  background: var(--hover);
 }
 
 .risk-snapshot-tile.is-sl,
@@ -282,12 +312,12 @@ tbody tr:hover {
 
 .risk-snapshot-tile.is-sl {
   background: var(--down-tint);
-  border-color: #f5c4c8;
+  border-color: var(--down-line);
 }
 
 .risk-snapshot-tile.is-target {
   background: var(--up-tint);
-  border-color: #b4e3cd;
+  border-color: var(--up-line);
 }
 
 .notice-strip {
@@ -507,7 +537,7 @@ svg.nav-icon {
 
 .pnl-split::before {
   width: 100%;
-  background: #d3e0f2;
+  background: var(--track);
 }
 
 .pnl-split i {
@@ -612,7 +642,7 @@ svg.nav-icon {
   flex: 0 0 auto;
   padding: 3px;
   border-radius: 11px;
-  background: #e8f0fa;
+  background: var(--track-soft);
 }
 
 .stage-tabs button {
@@ -629,7 +659,7 @@ svg.nav-icon {
 .stage-tabs button.active {
   background: var(--card);
   color: var(--ink);
-  box-shadow: 0 1px 3px rgba(28, 58, 120, 0.16);
+  box-shadow: 0 1px 3px rgba(var(--shadow-rgb), 0.16);
 }
 
 .stage-tabs small {
@@ -687,11 +717,11 @@ svg.nav-icon {
 }
 
 .is-ghost > .stage-wick {
-  background: repeating-linear-gradient(180deg, #a9bcd8 0, #a9bcd8 4px, transparent 4px, transparent 8px);
+  background: repeating-linear-gradient(180deg, var(--dash) 0, var(--dash) 4px, transparent 4px, transparent 8px);
 }
 
 .is-ghost > .stage-body {
-  border: 1.5px dashed #9db4d6;
+  border: 1.5px dashed var(--dash);
   background: var(--card);
   box-shadow: none;
 }
@@ -727,7 +757,7 @@ svg.nav-icon {
   position: absolute;
   right: 124px;
   left: 0;
-  border-top: 1px dashed #a9bcd8;
+  border-top: 1px dashed var(--dash);
 }
 
 .stage-line.is-target {
@@ -756,7 +786,7 @@ svg.nav-icon {
   border: 2px solid #fff;
   border-radius: 50%;
   background: var(--brand);
-  box-shadow: 0 0 0 6px rgba(59, 116, 240, 0.36);
+  box-shadow: 0 0 0 6px rgba(var(--brand-rgb), 0.36);
   transition: top 0.35s ease;
 }
 
@@ -798,7 +828,7 @@ svg.nav-icon {
   padding: 0 6px;
   border-radius: 6px;
   background: var(--brand);
-  color: #dfe8ff;
+  color: #ffffff;
 }
 
 .stage-wait {
@@ -816,7 +846,7 @@ svg.nav-icon {
   flex: 1 1 0;
   min-width: 0;
   padding: 10px 10px 0 0;
-  border-top: 3px solid #dbe5f2;
+  border-top: 3px solid var(--track);
   color: var(--text-muted);
 }
 
@@ -883,7 +913,7 @@ svg.nav-icon {
 .empty-glyph i {
   position: absolute;
   width: 16px;
-  border: 1.5px dashed #9db4d6;
+  border: 1.5px dashed var(--dash);
   border-radius: 4px;
 }
 
@@ -931,7 +961,7 @@ svg.nav-icon {
   border-color: var(--line-strong);
   border-radius: 24px;
   background: var(--card);
-  box-shadow: 0 2px 4px rgba(28, 58, 120, 0.05), 0 24px 60px rgba(28, 58, 120, 0.1);
+  box-shadow: 0 2px 4px rgba(var(--shadow-rgb), 0.05), 0 24px 60px rgba(var(--shadow-rgb), 0.1);
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
@@ -1004,7 +1034,7 @@ svg.nav-icon {
   .scene-logo {
     display: block;
     border-radius: 34px;
-    box-shadow: 0 18px 40px rgba(28, 58, 120, 0.24);
+    box-shadow: 0 18px 40px rgba(var(--shadow-rgb), 0.24);
   }
 
   .auth-scene h2 {
@@ -1375,7 +1405,7 @@ svg.nav-icon {
 
 /* ---------------------------------------------------------------- warm light details */
 
-* {
+html:not([data-theme='dark']) * {
   text-shadow: none !important;
 }
 
@@ -1385,24 +1415,24 @@ svg.nav-icon {
 
 /* Today's result is told by the whole card, readable from across the room. */
 .overview-bento .metric-card.is-gain {
-  border-color: #a5ddc3;
-  background: linear-gradient(135deg, #d5f3e4 0%, #f2fbf7 100%);
+  border-color: var(--up-line);
+  background: linear-gradient(135deg, var(--gain-from) 0%, var(--gain-to) 100%);
 }
 
 .overview-bento .metric-card.is-loss {
-  border-color: #f3b9be;
-  background: linear-gradient(135deg, #fddfe1 0%, #fef5f5 100%);
+  border-color: var(--down-line);
+  background: linear-gradient(135deg, var(--loss-from) 0%, var(--loss-to) 100%);
 }
 
 /* CE is sky, PE is plum: on the control strip, the leg switch and the strategy cards. */
 .is-ce-row {
   border-color: var(--ce-line);
-  background: linear-gradient(90deg, var(--ce-tint) 0%, #fff 30%);
+  background: linear-gradient(90deg, var(--ce-tint) 0%, var(--card) 30%);
 }
 
 .is-pe-row {
   border-color: var(--pe-line);
-  background: linear-gradient(90deg, var(--pe-tint) 0%, #fff 30%);
+  background: linear-gradient(90deg, var(--pe-tint) 0%, var(--card) 30%);
 }
 
 .is-ce-row .option-index-display > span:first-child {
@@ -1415,23 +1445,23 @@ svg.nav-icon {
 
 .option-leg-pill.ce {
   border-color: var(--ce);
-  background: var(--ce-ink);
+  background: var(--ce-fill);
   color: #fff;
 }
 
 .option-leg-pill.pe {
   border-color: var(--pe);
-  background: var(--pe);
+  background: var(--pe-fill);
   color: #fff;
 }
 
 .stage-tabs button.active.leg-ce {
-  background: var(--ce-ink);
+  background: var(--ce-fill);
   color: #fff;
 }
 
 .stage-tabs button.active.leg-pe {
-  background: var(--pe);
+  background: var(--pe-fill);
   color: #fff;
 }
 
@@ -1451,12 +1481,12 @@ svg.nav-icon {
 
 .secondary-button:hover:not(:disabled) {
   border-color: var(--ink-3);
-  background: #f3f8ff;
+  background: var(--hover);
   color: var(--ink);
 }
 
 .danger-button {
-  border-color: #f5c4c8;
+  border-color: var(--down-line);
   background: var(--down-tint);
   color: var(--down-ink);
 }
@@ -1469,7 +1499,7 @@ svg.nav-icon {
 .contract-control-card select,
 .glass-dropdown-trigger {
   border-color: var(--line-strong);
-  background: #fff;
+  background: var(--field);
 }
 
 .field input:focus,
@@ -1478,8 +1508,8 @@ svg.nav-icon {
 .auth-field input:focus,
 .contract-control-card input:focus {
   border-color: var(--brand-mid);
-  background: #fff;
-  box-shadow: 0 0 0 3px rgba(59, 116, 240, 0.24);
+  background: var(--field);
+  box-shadow: 0 0 0 3px rgba(var(--brand-rgb), 0.24);
 }
 
 .option-index-display {
@@ -1495,19 +1525,19 @@ svg.nav-icon {
 .test-buy-round,
 .pause-algo-round,
 .emergency-stop-round {
-  background: #fff;
+  background: var(--field);
 }
 
 /* A warning about money must not look like an ordinary note. */
 .notice-strip[role='alert'] {
-  border: 1px solid #f0a3a9 !important;
+  border: 1px solid var(--down-line) !important;
   background: var(--down-tint);
-  color: var(--down-ink) !important;
+  color: var(--alert-ink) !important;
   font-size: 13.5px;
 }
 
 .state-indicator {
-  background: #d68a14;
+  background: var(--warn-line);
 }
 
 .metric-icon {
@@ -1517,7 +1547,7 @@ svg.nav-icon {
 
 .tab-pill,
 .tab-pill.lime {
-  background: #dfe9fb;
+  background: var(--track);
   color: var(--ink);
   font-size: 11px;
 }
@@ -1537,7 +1567,7 @@ svg.nav-icon {
 /* Small round buttons: tinted like the rest instead of plain grey. */
 .icon-button {
   border-color: var(--line-strong);
-  background: #f3f8ff;
+  background: var(--hover);
   color: var(--ink);
 }
 
@@ -1554,4 +1584,80 @@ svg.nav-icon {
 
 .state-indicator.active {
   background: var(--up);
+}
+
+/* ---------------------------------------------------------------- theme switch */
+
+.theme-switch {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 46px;
+  margin-top: auto;
+  padding: 0 12px;
+  flex-shrink: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card-sub);
+  color: var(--ink-2);
+  font: 560 14.5px var(--font-display);
+  text-align: left;
+}
+
+.theme-switch:hover {
+  border-color: var(--brand-line);
+  color: var(--ink);
+}
+
+.theme-switch svg {
+  width: 20px;
+  height: 20px;
+  margin-right: 10px;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.theme-switch i {
+  position: relative;
+  width: 40px;
+  height: 22px;
+  margin-left: auto;
+  flex: 0 0 auto;
+  border-radius: 11px;
+  background: var(--dash);
+  transition: background 0.18s ease;
+}
+
+.theme-switch i::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.18s ease;
+}
+
+.theme-switch[aria-checked='true'] i {
+  background: var(--brand);
+}
+
+.theme-switch[aria-checked='true'] i::after {
+  transform: translateX(18px);
+}
+
+.theme-switch + .side-bottom {
+  margin-top: 10px;
+}
+
+@media (max-height: 620px) {
+  .sidebar nav {
+    margin-bottom: 14px;
+  }
 }
