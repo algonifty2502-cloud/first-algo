@@ -79,7 +79,8 @@ def test_live_summary_uses_real_broker_funds_positions_and_pnl(fake_broker):
     assert s["available_capital"] == "180500.50"
     assert s["used_capital"] == "69499.50"
     assert s["total_capital"] == "250000.00"
-    assert s["daily_pnl"] == "903.50"
+    assert s["daily_gross_pnl"] == "903.50"
+    assert Decimal(s["daily_pnl"]) == Decimal("903.50") - Decimal(s["total_charges"]) and Decimal(s["total_charges"]) > 0
     assert [p["instrument_identifier"] for p in s["open_positions"]] == ["NIFTY08DEC2625950CE"]
     pos = s["open_positions"][0]
     assert pos["quantity"] == 65 and pos["average_entry_price"] == "30.00" and pos["ltp"] == "25.40"

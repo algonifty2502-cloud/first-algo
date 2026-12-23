@@ -21,7 +21,7 @@ def record_event(
         category=category,
         severity=severity,
         event=event,
-        message=message,
+        message=message[:300],  # column width: a long broker text must never make the save fail
         instrument_identifier=instrument_identifier,
         details=details,
     )

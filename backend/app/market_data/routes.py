@@ -129,6 +129,10 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
             return uid not in dual_user_ids or bool(eng.setup.has_active_position)
 
         if not is_opt:
+            if not simulated:
+                from app.market_data import nifty_history
+
+                nifty_history.note(tick_price, tick.exchange_timestamp or tick.received_at)
             nifty_payload = candle_aggregator.process_tick(tick, instrument_override="NIFTY 50")
             nifty_completed = _session_candle(_payload_completed_candle(nifty_payload))
             if nifty_completed is not None:

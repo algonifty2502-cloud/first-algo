@@ -288,16 +288,60 @@ def _positions(user_id, adapter) -> list[dict[str, Any]]:
 
 def _order_book(user_id, adapter) -> list[dict[str, Any]]:
     rows = list(_fetch(user_id, "orders (getOrderBook)", _reader(adapter, "getOrderBook", adapter.fetch_order_book)) or [])
+    history.add_details(user_id, rows, adapter)
     history.save_orders(user_id, rows)
     return rows
 
 
+def _day_result(positions: list[dict[str, Any]], orders: list[dict[str, Any]],
+                trades: list[dict[str, Any]]) -> dict[str, Decimal]:
+    """Today's result from the exact fill prices of the orders.
+
+    Angel One's own P&L field uses average prices rounded to 2 decimals, so after several trades it is
+    off by a rupee or two. gross = realised + unrealised; net = gross - charges of every order so far.
+    """
+    gross = Decimal("0")
+    by_symbol: dict[str, list[dict[str, Any]]] = {}
+    for o in orders:
+        if _int(o.get("filledshares")) > 0 and _dec(o.get("averageprice")) > 0:
+            by_symbol.setdefault(str(o.get("tradingsymbol") or ""), []).append(o)
+    pos_symbols: dict[str, list[dict[str, Any]]] = {}
+    for p in positions:
+        pos_symbols.setdefault(str(p.get("tradingsymbol") or ""), []).append(p)
+    realised = Decimal("0")
+    trade_gross: dict[str, Decimal] = {}
+    for t in trades:
+        trade_gross[t["instrument_identifier"]] = trade_gross.get(t["instrument_identifier"], Decimal("0")) + _dec(t["gross_realized_pnl"])
+    for symbol in dict.fromkeys([*by_symbol, *pos_symbols]):
+        rows, pos = by_symbol.get(symbol, []), pos_symbols.get(symbol, [])
+        net_qty, cash = 0, Decimal("0")
+        for o in rows:
+            q = _int(o.get("filledshares"))
+            sign = 1 if str(o.get("transactiontype") or "").upper() == "BUY" else -1
+            net_qty += sign * q
+            cash -= sign * q * _dec(o.get("averageprice"))
+        held = sum(_int(p.get("netqty")) for p in pos)
+        # The row that is still open has the current price.
+        ltp = next((_dec(p.get("ltp")) for p in sorted(pos, key=lambda p: _int(p.get("netqty")) == 0)
+                    if _dec(p.get("ltp")) > 0), Decimal("0"))
+        if rows and net_qty == held and (held == 0 or ltp > 0):
+            gross += cash + held * ltp
+            realised += trade_gross.get(symbol, Decimal("0"))
+        else:
+            # Bought on an earlier day, or no price: only Angel One knows this position's result.
+            total = sum((_dec(p.get("pnl")) for p in pos), Decimal("0"))
+            done = sum((_dec(p.get("realised")) for p in pos), Decimal("0"))
+            gross += total if total else done + sum((_dec(p.get("unrealised")) for p in pos), Decimal("0"))
+            realised += done
+    charges = sum((history.order_charges(o)["transaction_costs"] for o in orders), Decimal("0"))
+    closed_charges = sum((_dec(t.get("transaction_costs")) for t in trades), Decimal("0"))
+    return {"gross": gross, "charges": charges, "net": gross - charges, "realised": realised,
+            "unrealised": gross - realised, "realised_net": realised - closed_charges,
+            "unrealised_net": gross - realised - (charges - closed_charges)}
+
+
 def _today_trades(positions: list[dict[str, Any]], orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Today's trades from the order book; a round trip it does not explain comes from the positions."""
-    for o in orders:
-        reason = history._EXIT_REASON.get(str(o.get("orderid") or ""))
-        if reason:
-            o["exit_reason"] = reason
     trades = history.trades_from_orders(orders)
     known = {t["instrument_identifier"] for t in trades}
     _open, closed = _position_rows(positions, orders)
@@ -323,7 +367,6 @@ def _map_order(o: dict[str, Any]) -> dict[str, Any]:
         status = "PARTIALLY_FILLED" if 0 < filled < qty else "PENDING"
     avg = _dec(o.get("averageprice"))
     created = _parse_broker_time(o.get("updatetime")) or _parse_broker_time(o.get("exchtime"))
-    trigger = _dec(o.get("triggerprice"))
     return {
         "order_id": str(o.get("orderid") or ""),
         "instrument_identifier": str(o.get("tradingsymbol") or ""),
@@ -336,8 +379,10 @@ def _map_order(o: dict[str, Any]) -> dict[str, Any]:
         "status": status,
         "rejection_reason": (o.get("text") or None) if status == "REJECTED" else None,
         "order_type": str(o.get("ordertype") or "MARKET").upper(),
-        "trigger_price": _money(trigger) if trigger > 0 else None,
-        "charges": None,
+        # NIFTY at the moment of the order (the order's own trigger is in the option's price).
+        "trigger_price": _money(_dec(o.get("nifty_at"))) if o.get("nifty_at") else None,
+        "trigger_price_exact": bool(o.get("nifty_exact")),
+        "charges": _money(history.order_charges(o)["transaction_costs"]),
         "exit_reason": o.get("exit_reason"),
         "created_at": _iso(created) or datetime.now(timezone.utc).isoformat(),
         "product_type": o.get("producttype"),
@@ -536,14 +581,9 @@ def live_portfolio_summary(user_id: Optional[str], db: Any = None) -> dict[str, 
     orders = _order_book(user_id, adapter)
     open_rows, _closed = _position_rows(positions, orders)
     closed_rows = _today_trades(positions, orders)
-    charges = sum((_dec(t.get("transaction_costs")) for t in closed_rows), Decimal("0"))
+    day = _day_result(positions, orders, closed_rows)
+    charges = day["charges"]
     _mark_algo_positions(user_id, open_rows)
-
-    realised = sum((_dec(p.get("realised")) for p in positions), Decimal("0"))
-    unrealised = sum((_dec(p.get("unrealised")) for p in positions), Decimal("0"))
-    day_pnl = sum((_dec(p.get("pnl")) for p in positions), Decimal("0")) if positions else Decimal("0")
-    if positions and day_pnl == 0 and (realised or unrealised):
-        day_pnl = realised + unrealised
 
     wins = sum(1 for t in closed_rows if _dec(t["net_realized_pnl"]) > 0)
     losses = sum(1 for t in closed_rows if _dec(t["net_realized_pnl"]) < 0)
@@ -552,7 +592,8 @@ def live_portfolio_summary(user_id: Optional[str], db: Any = None) -> dict[str, 
     win_rate = _money(Decimal(wins) * 100 / Decimal(decided)) if decided else None
 
     available = _dec(rms.get("availablecash"))
-    used = _dec(rms.get("utiliseddebits"))
+    # After a profit Angel One reports a negative "utilised" amount: nothing is blocked then.
+    used = max(Decimal("0"), _dec(rms.get("utiliseddebits")))
     net = _dec(rms.get("net"))
     latest_mark = open_rows[0]["ltp"] if len(open_rows) == 1 else None
 
@@ -565,12 +606,13 @@ def live_portfolio_summary(user_id: Optional[str], db: Any = None) -> dict[str, 
         "total_charges": _money(charges),
         "open_positions": open_rows,
         "closed_positions": len(closed_rows),
-        "realized_gross_pnl": _money(realised),
-        "realized_pnl": _money(realised),
-        "unrealized_pnl": _money(unrealised),
-        "daily_realized_pnl": _money(realised),
-        "daily_unrealized_pnl": _money(unrealised),
-        "daily_pnl": _money(day_pnl),
+        "realized_gross_pnl": _money(day["realised"]),
+        "realized_pnl": _money(day["realised_net"]),
+        "unrealized_pnl": _money(day["unrealised"]),
+        "daily_realized_pnl": _money(day["realised_net"]),
+        "daily_unrealized_pnl": _money(day["unrealised_net"]),
+        "daily_gross_pnl": _money(day["gross"]),
+        "daily_pnl": _money(day["net"]),
         "winning_trades": wins,
         "losing_trades": losses,
         "break_even_trades": even,
@@ -608,7 +650,7 @@ def live_broker_card(user_id: Optional[str], db: Any = None) -> dict[str, Any]:
     open_rows, _closed = _position_rows(positions, orders)
     return {
         "available_funds": _money(_dec(rms.get("availablecash"))) if rms else None,
-        "used_margin": _money(_dec(rms.get("utiliseddebits"))) if rms else None,
+        "used_margin": _money(max(Decimal("0"), _dec(rms.get("utiliseddebits")))) if rms else None,
         "positions_count": len(open_rows),
         "orders_count": len(orders),
         "funds_status": funds_status["state"],

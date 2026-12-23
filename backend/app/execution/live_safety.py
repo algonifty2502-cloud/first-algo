@@ -154,9 +154,11 @@ def read_book(adapter: Any, user_id: Optional[str] = None) -> Optional[list[Book
         logger.warning("Order book unreadable: %s", err)
         return None
     if user_id:
-        from app.live_account.history import save_orders
+        from app.live_account import history
 
-        save_orders(user_id, (res or {}).get("data"))
+        raw = (res or {}).get("data") or []
+        history.add_details(user_id, raw, adapter)
+        history.save_orders(user_id, raw)
     rows: list[BookRow] = []
     for r in (res or {}).get("data") or []:
         m = _TAG.match(str(r.get("ordertag") or ""))
