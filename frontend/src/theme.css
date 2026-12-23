@@ -1,56 +1,81 @@
 /* ==========================================================================
    Look of the product, loaded after style.css (which holds the layout).
-   Ink-blue glass over a still aurora, taken from the logo: blue glass, a red candle, a green arrow.
-   Green and red are only ever used for market meaning; blue is for what can be clicked.
+   A desk that is open all day with real money on it: a calm sky ground, white cards, dark ink.
+   Every colour has one job. Cobalt: what you can click or have chosen. Green / red: profit / loss
+   only. Sky / plum: the CE / PE leg, so the two are never mixed up. Amber: needs attention.
    ========================================================================== */
 
 :root {
-  --ink-950: #070c18;
-  --ink-900: #0a1120;
-  --ink-850: #0d1629;
-  --ink-800: #111d35;
-  --ink-700: #182743;
-  --line: rgba(148, 180, 235, 0.14);
-  --line-strong: rgba(148, 180, 235, 0.28);
-  --blue: #3d8bfd;
-  --blue-ink: #2a6be0;
-  --blue-soft: #9cc4ff;
-  --up: #17a673;
-  --up-ink: #4fdda6;
-  --down: #ef5350;
-  --down-ink: #ff938f;
+  --canvas: #eef4fb;
+  --card: #ffffff;
+  --card-sub: #f5f9fe;
+  --line: #dbe5f2;
+  --line-strong: #bfd0e6;
+  --ink: #14213a;
+  --ink-2: #475672;
+  --ink-3: #546380;
+  --brand: #1f4fd8;
+  --brand-deep: #183fb0;
+  --brand-mid: #3b74f0;
+  --brand-tint: #e6eefe;
+  --brand-line: #b5cbfb;
+  --accent-ink: #1f4fd8;
+  --warn-ink: #8a5200;
+  --up: #12875a;
+  --up-ink: #0b6b45;
+  --up-tint: #e4f6ed;
+  --down: #d63b43;
+  --down-ink: #b3262f;
+  --down-tint: #fdebec;
+  --ce: #1296cf;
+  --ce-ink: #07629e;
+  --ce-tint: #e6f4fc;
+  --ce-line: #b3dcf2;
+  --pe: #6d2fa3;
+  --pe-ink: #64299a;
+  --pe-tint: #f4ecfb;
+  --pe-line: #dcc5ef;
 
   --font-display: 'Anek Latin', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
 
-  --bg-canvas: var(--ink-900);
-  --bg-canvas-deep: var(--ink-950);
-  --text-primary: #eef3fc;
-  --text-secondary: #a9b8d2;
-  --text-muted: #8093b3;
-  --accent-primary: #6aa8ff;
+  --bg-canvas: var(--canvas);
+  --bg-canvas-deep: #e2ecf8;
+  --text-primary: var(--ink);
+  --text-secondary: var(--ink-2);
+  --text-muted: var(--ink-3);
+  --accent-primary: var(--accent-ink);
+  --accent-primary-soft: var(--brand-tint);
+  --accent-platinum: var(--ink);
   --accent-emerald: var(--up-ink);
+  --accent-emerald-soft: var(--up-tint);
+  --accent-amber: var(--warn-ink);
+  --accent-amber-soft: #fff3d9;
+  --accent-azure: var(--accent-ink);
+  --accent-azure-soft: var(--brand-tint);
   --accent-crimson: var(--down-ink);
-  --glass-bg: linear-gradient(165deg, rgba(28, 45, 80, 0.62) 0%, rgba(15, 25, 46, 0.72) 100%);
-  --glass-bg-elevated: linear-gradient(165deg, #1a2a4a 0%, #101b32 100%);
-  --glass-nav: rgba(9, 15, 29, 0.82);
-  --glass-topbar: rgba(10, 17, 32, 0.8);
-  --glass-input: rgba(6, 12, 25, 0.62);
-  --glass-sub: rgba(9, 16, 32, 0.5);
+  --accent-crimson-soft: var(--down-tint);
+  --glass-bg: var(--card);
+  --glass-bg-elevated: var(--card);
+  --glass-nav: #ffffff;
+  --glass-topbar: rgba(255, 255, 255, 0.92);
+  --glass-input: #ffffff;
+  --glass-sub: var(--card-sub);
   --glass-border: var(--line);
   --glass-border-strong: var(--line-strong);
-  --glass-specular: inset 0 1px 0 rgba(190, 214, 255, 0.09);
-  --glass-shadow: 0 10px 30px rgba(3, 7, 17, 0.34);
-  --glass-shadow-hover: 0 14px 38px rgba(3, 7, 17, 0.46);
+  --glass-border-accent: var(--brand-mid);
+  --glass-specular: 0 0 0 rgba(0, 0, 0, 0);
+  --glass-shadow: 0 1px 2px rgba(28, 58, 120, 0.05), 0 8px 24px rgba(28, 58, 120, 0.05);
+  --glass-shadow-hover: 0 1px 2px rgba(28, 58, 120, 0.06), 0 10px 28px rgba(28, 58, 120, 0.08);
 }
 
 /* ---------------------------------------------------------------- backdrop */
 
 .app-shell,
 .auth-screen {
-  background: var(--ink-900);
+  background: var(--canvas);
 }
 
-/* The aurora is one fixed layer: nothing on the page has to be blurred again while scrolling. */
+/* One still layer of morning-sky light. It never moves and never has to be repainted. */
 .app-shell::before,
 .auth-screen::before {
   content: '';
@@ -62,16 +87,15 @@
   z-index: 0;
   pointer-events: none;
   background:
-    radial-gradient(56% 46% at 22% -4%, rgba(46, 110, 224, 0.34) 0%, rgba(46, 110, 224, 0) 100%),
-    radial-gradient(44% 40% at 96% 8%, rgba(20, 150, 118, 0.2) 0%, rgba(20, 150, 118, 0) 100%),
-    radial-gradient(60% 50% at 78% 108%, rgba(56, 74, 190, 0.24) 0%, rgba(56, 74, 190, 0) 100%),
-    linear-gradient(180deg, #0c1529 0%, #080e1c 100%);
+    radial-gradient(60% 48% at 24% -6%, rgba(120, 178, 255, 0.42) 0%, rgba(120, 178, 255, 0) 100%),
+    radial-gradient(46% 42% at 100% 4%, rgba(158, 226, 232, 0.5) 0%, rgba(158, 226, 232, 0) 100%),
+    radial-gradient(50% 46% at 92% 104%, rgba(203, 184, 248, 0.34) 0%, rgba(203, 184, 248, 0) 100%);
   -webkit-mask-image: none;
   mask-image: none;
 }
 
-/* Cards are translucent over that still layer, so they look like glass without the cost of a blur
-   per card (which made old phones stutter). Only what floats above moving content blurs. */
+/* Cards are solid: no blur per card (it made old phones stutter). Only what floats above moving
+   content blurs. */
 .metric-card,
 .panel,
 .contract-control-card,
@@ -172,13 +196,13 @@ th {
   color: var(--text-secondary);
   font: 560 12.5px var(--font-display);
   letter-spacing: 0.02em;
-  background: rgba(148, 180, 235, 0.06);
+  background: #f0f5fc;
 }
 
 td {
   padding: 13px 12px;
   font-size: 12.5px;
-  color: #cfdaed;
+  color: var(--ink);
 }
 
 .mono,
@@ -243,12 +267,12 @@ td {
 }
 
 .table-wrap {
-  background: rgba(6, 12, 25, 0.42);
+  background: var(--card);
   border-color: var(--line);
 }
 
 tbody tr:hover {
-  background: rgba(106, 168, 255, 0.07);
+  background: #f3f8ff;
 }
 
 .risk-snapshot-tile.is-sl,
@@ -257,19 +281,19 @@ tbody tr:hover {
 }
 
 .risk-snapshot-tile.is-sl {
-  background: rgba(239, 83, 80, 0.1);
-  border-color: rgba(239, 83, 80, 0.3);
+  background: var(--down-tint);
+  border-color: #f5c4c8;
 }
 
 .risk-snapshot-tile.is-target {
-  background: rgba(23, 166, 115, 0.12);
-  border-color: rgba(23, 166, 115, 0.34);
+  background: var(--up-tint);
+  border-color: #b4e3cd;
 }
 
 .notice-strip {
-  border: 1px solid rgba(106, 168, 255, 0.22);
+  border: 1px solid var(--brand-line);
   border-radius: 11px;
-  background: rgba(61, 139, 253, 0.09);
+  background: var(--brand-tint);
 }
 
 .side.buy,
@@ -290,19 +314,20 @@ tbody tr:hover {
 /* ---------------------------------------------------------------- controls */
 
 .primary-button {
-  border-color: rgba(156, 196, 255, 0.4);
-  background: var(--blue-ink);
+  border-color: var(--brand);
+  background: var(--brand);
   color: #fff;
   font-size: 14px;
   font-weight: 620;
   letter-spacing: 0.01em;
-  box-shadow: 0 8px 20px rgba(26, 82, 190, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  box-shadow: none;
 }
 
 .primary-button:hover:not(:disabled) {
   filter: none;
-  background: #3376ea;
-  box-shadow: 0 10px 24px rgba(26, 82, 190, 0.46), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  background: var(--brand-deep);
+  transform: none;
+  box-shadow: none;
 }
 
 .secondary-button,
@@ -312,7 +337,9 @@ tbody tr:hover {
 }
 
 .secondary-button {
-  background: rgba(148, 180, 235, 0.1);
+  background: var(--card);
+  border-color: var(--line-strong);
+  color: var(--ink);
 }
 
 .primary-button:active:not(:disabled),
@@ -325,7 +352,7 @@ button:focus-visible,
 a:focus-visible,
 [tabindex]:focus-visible,
 input:focus-visible {
-  outline: 2px solid var(--blue-soft);
+  outline: 2.5px solid var(--brand-mid);
   outline-offset: 2px;
 }
 
@@ -335,14 +362,14 @@ input:focus-visible {
 }
 
 .desk-tab-btn.active {
-  color: #fff;
-  border-color: rgba(106, 168, 255, 0.5);
-  background: rgba(61, 139, 253, 0.22);
+  color: var(--ink);
+  border-color: var(--brand-line);
+  background: var(--brand-tint);
 }
 
 .text-action {
   font-size: 13px;
-  color: var(--blue-soft);
+  color: var(--accent-ink);
 }
 
 /* ---------------------------------------------------------------- shell */
@@ -399,9 +426,9 @@ svg.nav-icon {
 }
 
 .nav-item.active {
-  border-color: rgba(106, 168, 255, 0.36);
-  background: rgba(61, 139, 253, 0.18);
-  color: #fff;
+  border-color: transparent;
+  background: var(--brand-tint);
+  color: var(--ink);
   box-shadow: none;
 }
 
@@ -410,7 +437,7 @@ svg.nav-icon {
 }
 
 .nav-item.active svg.nav-icon {
-  color: var(--blue-soft);
+  color: var(--accent-ink);
 }
 
 .topbar {
@@ -425,11 +452,11 @@ svg.nav-icon {
   bottom: -1px;
   left: 0;
   height: 2px;
-  background: linear-gradient(90deg, rgba(61, 139, 253, 0) 0%, rgba(61, 139, 253, 0.75) 50%, rgba(61, 139, 253, 0) 100%);
+  background: var(--brand-mid);
 }
 
 .mode-live .topbar::after {
-  background: linear-gradient(90deg, rgba(239, 83, 80, 0) 0%, rgba(239, 83, 80, 0.9) 50%, rgba(239, 83, 80, 0) 100%);
+  background: var(--down);
 }
 
 /* ---------------------------------------------------------------- overview */
@@ -480,7 +507,7 @@ svg.nav-icon {
 
 .pnl-split::before {
   width: 100%;
-  background: rgba(148, 180, 235, 0.18);
+  background: #d3e0f2;
 }
 
 .pnl-split i {
@@ -552,13 +579,13 @@ svg.nav-icon {
   flex-direction: column;
   min-width: 0;
   padding: 18px 20px 14px;
-  border: 1px solid var(--line-strong);
-  background: linear-gradient(180deg, rgba(24, 43, 82, 0.82) 0%, rgba(11, 19, 37, 0.9) 100%);
+  border: 1px solid var(--line);
+  background: var(--card);
   box-shadow: var(--glass-shadow), var(--glass-specular);
 }
 
 .candle-stage.is-open {
-  border-color: rgba(79, 221, 166, 0.5);
+  border-color: var(--up);
 }
 
 .stage-head,
@@ -585,7 +612,7 @@ svg.nav-icon {
   flex: 0 0 auto;
   padding: 3px;
   border-radius: 11px;
-  background: rgba(6, 12, 25, 0.6);
+  background: #e8f0fa;
 }
 
 .stage-tabs button {
@@ -600,8 +627,9 @@ svg.nav-icon {
 }
 
 .stage-tabs button.active {
-  background: rgba(106, 168, 255, 0.24);
-  color: #fff;
+  background: var(--card);
+  color: var(--ink);
+  box-shadow: 0 1px 3px rgba(28, 58, 120, 0.16);
 }
 
 .stage-tabs small {
@@ -646,7 +674,6 @@ svg.nav-icon {
   right: 0;
   left: 0;
   border-radius: 4px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
 }
 
 .is-up > .stage-wick,
@@ -660,12 +687,12 @@ svg.nav-icon {
 }
 
 .is-ghost > .stage-wick {
-  background: repeating-linear-gradient(180deg, rgba(156, 196, 255, 0.4) 0, rgba(156, 196, 255, 0.4) 4px, transparent 4px, transparent 8px);
+  background: repeating-linear-gradient(180deg, #a9bcd8 0, #a9bcd8 4px, transparent 4px, transparent 8px);
 }
 
 .is-ghost > .stage-body {
-  border: 1.5px dashed rgba(156, 196, 255, 0.42);
-  background: #14233f;
+  border: 1.5px dashed #9db4d6;
+  background: var(--card);
   box-shadow: none;
 }
 
@@ -680,8 +707,8 @@ svg.nav-icon {
   padding: 9px 11px;
   border: 1px solid var(--line-strong);
   border-radius: 10px;
-  background: #13203a;
-  color: #d5e0f3;
+  background: var(--brand);
+  color: #ffffff;
   font-size: 12.5px;
   line-height: 1.6;
 }
@@ -700,20 +727,20 @@ svg.nav-icon {
   position: absolute;
   right: 124px;
   left: 0;
-  border-top: 1px dashed rgba(156, 196, 255, 0.34);
+  border-top: 1px dashed #a9bcd8;
 }
 
 .stage-line.is-target {
-  border-top: 1.5px solid rgba(79, 221, 166, 0.62);
+  border-top: 1.5px solid var(--up);
 }
 
 .stage-line.is-stop {
-  border-top: 1.5px solid rgba(255, 147, 143, 0.62);
+  border-top: 1.5px solid var(--down);
 }
 
 .stage-line.is-trigger,
 .stage-line.is-entry {
-  border-top: 1.5px solid rgba(106, 168, 255, 0.8);
+  border-top: 1.5px solid var(--brand);
 }
 
 .stage-line.is-live {
@@ -728,8 +755,8 @@ svg.nav-icon {
   margin: -7px 0 0 -7px;
   border: 2px solid #fff;
   border-radius: 50%;
-  background: var(--blue);
-  box-shadow: 0 0 0 6px rgba(61, 139, 253, 0.26);
+  background: var(--brand);
+  box-shadow: 0 0 0 6px rgba(59, 116, 240, 0.36);
   transition: top 0.35s ease;
 }
 
@@ -770,8 +797,8 @@ svg.nav-icon {
   left: 2px;
   padding: 0 6px;
   border-radius: 6px;
-  background: var(--blue-ink);
-  color: #e3eeff;
+  background: var(--brand);
+  color: #dfe8ff;
 }
 
 .stage-wait {
@@ -789,7 +816,7 @@ svg.nav-icon {
   flex: 1 1 0;
   min-width: 0;
   padding: 10px 10px 0 0;
-  border-top: 3px solid rgba(148, 180, 235, 0.18);
+  border-top: 3px solid #dbe5f2;
   color: var(--text-muted);
 }
 
@@ -809,12 +836,12 @@ svg.nav-icon {
 }
 
 .stage-steps .current {
-  border-top-color: var(--blue);
+  border-top-color: var(--brand-mid);
   color: var(--text-secondary);
 }
 
 .stage-steps .current b {
-  color: #fff;
+  color: var(--ink);
 }
 
 .stage-steps .done {
@@ -856,7 +883,7 @@ svg.nav-icon {
 .empty-glyph i {
   position: absolute;
   width: 16px;
-  border: 1.5px dashed rgba(156, 196, 255, 0.75);
+  border: 1.5px dashed #9db4d6;
   border-radius: 4px;
 }
 
@@ -903,7 +930,8 @@ svg.nav-icon {
   max-width: 432px;
   border-color: var(--line-strong);
   border-radius: 24px;
-  background: linear-gradient(165deg, rgba(30, 49, 88, 0.9) 0%, rgba(14, 24, 45, 0.94) 100%);
+  background: var(--card);
+  box-shadow: 0 2px 4px rgba(28, 58, 120, 0.05), 0 24px 60px rgba(28, 58, 120, 0.1);
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
@@ -976,13 +1004,13 @@ svg.nav-icon {
   .scene-logo {
     display: block;
     border-radius: 34px;
-    box-shadow: 0 24px 60px rgba(8, 28, 74, 0.7);
+    box-shadow: 0 18px 40px rgba(28, 58, 120, 0.24);
   }
 
   .auth-scene h2 {
     max-width: 12em;
     margin: 34px 0 14px;
-    color: #fff;
+    color: var(--ink);
     font-size: 54px;
     font-weight: 660;
     font-stretch: 106%;
@@ -1343,4 +1371,187 @@ svg.nav-icon {
     min-width: 34px;
     min-height: 34px;
   }
+}
+
+/* ---------------------------------------------------------------- warm light details */
+
+* {
+  text-shadow: none !important;
+}
+
+.stage-label.is-live b {
+  color: #fff;
+}
+
+/* Today's result is told by the whole card, readable from across the room. */
+.overview-bento .metric-card.is-gain {
+  border-color: #a5ddc3;
+  background: linear-gradient(135deg, #d5f3e4 0%, #f2fbf7 100%);
+}
+
+.overview-bento .metric-card.is-loss {
+  border-color: #f3b9be;
+  background: linear-gradient(135deg, #fddfe1 0%, #fef5f5 100%);
+}
+
+/* CE is sky, PE is plum: on the control strip, the leg switch and the strategy cards. */
+.is-ce-row {
+  border-color: var(--ce-line);
+  background: linear-gradient(90deg, var(--ce-tint) 0%, #fff 30%);
+}
+
+.is-pe-row {
+  border-color: var(--pe-line);
+  background: linear-gradient(90deg, var(--pe-tint) 0%, #fff 30%);
+}
+
+.is-ce-row .option-index-display > span:first-child {
+  color: var(--ce-ink);
+}
+
+.is-pe-row .option-index-display > span:first-child {
+  color: var(--pe-ink);
+}
+
+.option-leg-pill.ce {
+  border-color: var(--ce);
+  background: var(--ce-ink);
+  color: #fff;
+}
+
+.option-leg-pill.pe {
+  border-color: var(--pe);
+  background: var(--pe);
+  color: #fff;
+}
+
+.stage-tabs button.active.leg-ce {
+  background: var(--ce-ink);
+  color: #fff;
+}
+
+.stage-tabs button.active.leg-pe {
+  background: var(--pe);
+  color: #fff;
+}
+
+.stage-tabs button.active small {
+  color: inherit;
+}
+
+.overview-bento .metric-card:first-child small,
+.overview-bento .metric-card:first-child .metric-top {
+  color: var(--ink-2);
+}
+
+.primary-button,
+.primary-button:hover:not(:disabled) {
+  color: #fff;
+}
+
+.secondary-button:hover:not(:disabled) {
+  border-color: var(--ink-3);
+  background: #f3f8ff;
+  color: var(--ink);
+}
+
+.danger-button {
+  border-color: #f5c4c8;
+  background: var(--down-tint);
+  color: var(--down-ink);
+}
+
+.field input,
+.glass-input,
+.glass-select,
+.auth-field input,
+.contract-control-card input,
+.contract-control-card select,
+.glass-dropdown-trigger {
+  border-color: var(--line-strong);
+  background: #fff;
+}
+
+.field input:focus,
+.glass-input:focus,
+.glass-select:focus,
+.auth-field input:focus,
+.contract-control-card input:focus {
+  border-color: var(--brand-mid);
+  background: #fff;
+  box-shadow: 0 0 0 3px rgba(59, 116, 240, 0.24);
+}
+
+.option-index-display {
+  border-color: transparent;
+}
+
+.brand-mark.brand-logo {
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.start-algo-round,
+.test-buy-round,
+.pause-algo-round,
+.emergency-stop-round {
+  background: #fff;
+}
+
+/* A warning about money must not look like an ordinary note. */
+.notice-strip[role='alert'] {
+  border: 1px solid #f0a3a9 !important;
+  background: var(--down-tint);
+  color: var(--down-ink) !important;
+  font-size: 13.5px;
+}
+
+.state-indicator {
+  background: #d68a14;
+}
+
+.metric-icon {
+  color: var(--ink-2);
+  opacity: 1;
+}
+
+.tab-pill,
+.tab-pill.lime {
+  background: #dfe9fb;
+  color: var(--ink);
+  font-size: 11px;
+}
+
+.pnl-history-table th {
+  font: 560 12.5px var(--font-display);
+  letter-spacing: 0.02em;
+  text-transform: none;
+}
+
+.pnl-history-summary span {
+  font: 540 12.5px var(--font-display);
+  letter-spacing: 0.02em;
+  text-transform: none;
+}
+
+/* Small round buttons: tinted like the rest instead of plain grey. */
+.icon-button {
+  border-color: var(--line-strong);
+  background: #f3f8ff;
+  color: var(--ink);
+}
+
+.icon-button:hover:not(:disabled) {
+  border-color: var(--brand-line);
+  background: var(--brand-tint);
+  color: var(--brand-deep);
+}
+
+.side-bottom {
+  border-color: var(--line);
+  background: var(--card-sub);
+}
+
+.state-indicator.active {
+  background: var(--up);
 }

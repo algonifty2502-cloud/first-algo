@@ -147,7 +147,7 @@ export function CandleStage({ ce, pe, ceName, peName, legsOn, onOpen }: {
         </div>
         <div className="stage-tabs" role="group" aria-label="Choose leg">
           {(['CE', 'PE'] as Side[]).map((s) => (
-            <button key={s} type="button" aria-pressed={side === s} className={side === s ? 'active' : ''} onClick={() => setPicked(s)}>
+            <button key={s} type="button" aria-pressed={side === s} className={side === s ? `active leg-${s.toLowerCase()}` : ''} onClick={() => setPicked(s)}>
               {s}{!legsOn[s] && <small>off</small>}
             </button>
           ))}

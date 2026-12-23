@@ -1802,7 +1802,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
           <span className={`tiny-dot ${health?.status === 'ok' ? 'on' : ''}`} />
           <span style={{ fontSize: '11px', fontWeight: 600 }}>API {health?.status === 'ok' ? 'CONNECTED' : 'CHECKING'}</span>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: feedStatus?.connected ? '#34d399' : '#fbbf24', fontSize: '11px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: feedStatus?.connected ? 'var(--up-ink)' : 'var(--warn-ink)', fontSize: '11px' }}>
           <span className={`tiny-dot ${feedStatus?.connected ? 'on' : ''}`} style={{ width: '6px', height: '6px' }} />
           <span>{feedStatus?.connected ? 'LIVE FEED ACTIVE' : feedStatus?.running ? 'CONNECTING…' : 'SMART FEED READY'}</span>
         </div>
@@ -1814,11 +1814,11 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
       <header className="topbar"><div className="topbar-title"><button type="button" className="nav-toggle" aria-label="Open menu" aria-expanded={navOpen} onClick={() => setNavOpen(true)}><span /><span /><span /></button><span className="crumb">WORKSPACE /</span> {pageTitle(page)}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(() => { try { clearStorageKeepingOverviewSelection(); sessionStorage.clear(); } catch { } document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; onSignOut() }) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
       <section className="content">
         {liveTradingEnabled && (automationStatus?.live_problems ?? []).map((p) => (
-          <div key={p.kind} role="alert" className="notice-strip" style={{ borderLeftColor: '#f87171', color: '#fecaca', marginBottom: '12px' }}>
+          <div key={p.kind} role="alert" className="notice-strip" style={{ borderLeftColor: 'var(--down-ink)', color: 'var(--down-ink)', marginBottom: '12px' }}>
             <strong>STOP LOSS AT RISK</strong> since {dateTime(p.since)}: {p.message}
           </div>
         ))}
-        <div className="page-heading"><div><h1>{pageTitle(page)}</h1><p className="subheading">{pageIntro(page)}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? '#34d399' : '#fbbf24' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}><button type="button" className="pause-algo-round" aria-label="Pause Algo" disabled={saving} onClick={() => { setAutomationStatus((prev) => (prev ? { ...prev, automation: 'stopped' } : prev)); void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.', () => syncExecutionState(false)) }} title="Pause Algo · Pause automated strategy execution"><span className="pause-algo-face"><svg className="pause-algo-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 5v14" /><path d="M15.5 5v14" /></svg><span>PAUSE</span></span></button><button type="button" className={`emergency-stop-round ${risk?.emergency_stop ? 'is-active' : ''}`} disabled={saving} onClick={() => void toggleEmergencyStop()} title={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'} aria-label={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'}><span>{risk?.emergency_stop ? 'RESET' : 'STOP'}</span></button></div>) : (<div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}><button className="start-algo-round" aria-label="Start Algo" disabled={!automationStatus?.start_enabled || saving} onClick={() => { setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)); void runAction(async () => { await request('/api/v1/strategy/automation/start', { method: 'POST', body: JSON.stringify({ ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined, ce_lots: ceLots, pe_lots: peLots, ce_enabled: legsOn.CE, pe_enabled: legsOn.PE }) }); setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)) }, legsOn.CE && legsOn.PE ? 'Dual Algo started! Monitoring NIFTY CE & PE live ticks.' : `Algo started! Monitoring only NIFTY ${legsOn.CE ? 'CE' : 'PE'} live ticks.`, () => syncExecutionState(false)) }} title={automationStatus?.reason ?? 'Checking automation readiness'}><span className="start-algo-face"><svg className="start-algo-power" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.05 6.4a7.5 7.5 0 1 0 9.9 0" /><path d="M12 2.8v8.4" /></svg><span>START</span></span></button><button type="button" className="test-buy-round" aria-label="Test Breakout BUY" disabled={saving} onClick={runTestBuy} title="Test Breakout BUY · Execute strategy buy entry on selected strike price"><span className="test-buy-face"><svg className="test-buy-bolt" viewBox="0 0 24 24" aria-hidden="true"><path d="M13.2 2 4.8 13.4h6l-1.4 8.6 9.8-12.6h-6.2L13.2 2Z" /></svg><span>TEST BUY</span></span></button><button type="button" className={`emergency-stop-round ${risk?.emergency_stop ? 'is-active' : ''}`} disabled={saving} onClick={() => void toggleEmergencyStop()} title={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'} aria-label={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'}><span>{risk?.emergency_stop ? 'RESET' : 'STOP'}</span></button></div>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
+        <div className="page-heading"><div><h1>{pageTitle(page)}</h1><p className="subheading">{pageIntro(page)}</p></div><div className="algo-state"><span className={`state-indicator ${automationStatus?.automation === 'active' ? 'active' : ''}`} /><span style={{ fontWeight: 600, color: automationStatus?.automation === 'active' ? 'var(--up-ink)' : 'var(--warn-ink)' }}>{automationStatus?.automation === 'active' ? 'ALGO ACTIVE' : 'ALGO STOPPED'}</span>{automationStatus?.automation === 'active' ? (<div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}><button type="button" className="pause-algo-round" aria-label="Pause Algo" disabled={saving} onClick={() => { setAutomationStatus((prev) => (prev ? { ...prev, automation: 'stopped' } : prev)); void runAction(() => request('/api/v1/strategy/automation/stop', { method: 'POST' }), 'Algo paused.', () => syncExecutionState(false)) }} title="Pause Algo · Pause automated strategy execution"><span className="pause-algo-face"><svg className="pause-algo-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 5v14" /><path d="M15.5 5v14" /></svg><span>PAUSE</span></span></button><button type="button" className={`emergency-stop-round ${risk?.emergency_stop ? 'is-active' : ''}`} disabled={saving} onClick={() => void toggleEmergencyStop()} title={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'} aria-label={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'}><span>{risk?.emergency_stop ? 'RESET' : 'STOP'}</span></button></div>) : (<div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}><button className="start-algo-round" aria-label="Start Algo" disabled={!automationStatus?.start_enabled || saving} onClick={() => { setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)); void runAction(async () => { await request('/api/v1/strategy/automation/start', { method: 'POST', body: JSON.stringify({ ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined, ce_lots: ceLots, pe_lots: peLots, ce_enabled: legsOn.CE, pe_enabled: legsOn.PE }) }); setAutomationStatus((prev) => (prev ? { ...prev, automation: 'active' } : prev)) }, legsOn.CE && legsOn.PE ? 'Dual Algo started! Monitoring NIFTY CE & PE live ticks.' : `Algo started! Monitoring only NIFTY ${legsOn.CE ? 'CE' : 'PE'} live ticks.`, () => syncExecutionState(false)) }} title={automationStatus?.reason ?? 'Checking automation readiness'}><span className="start-algo-face"><svg className="start-algo-power" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.05 6.4a7.5 7.5 0 1 0 9.9 0" /><path d="M12 2.8v8.4" /></svg><span>START</span></span></button><button type="button" className="test-buy-round" aria-label="Test Breakout BUY" disabled={saving} onClick={runTestBuy} title="Test Breakout BUY · Execute strategy buy entry on selected strike price"><span className="test-buy-face"><svg className="test-buy-bolt" viewBox="0 0 24 24" aria-hidden="true"><path d="M13.2 2 4.8 13.4h6l-1.4 8.6 9.8-12.6h-6.2L13.2 2Z" /></svg><span>TEST BUY</span></span></button><button type="button" className={`emergency-stop-round ${risk?.emergency_stop ? 'is-active' : ''}`} disabled={saving} onClick={() => void toggleEmergencyStop()} title={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'} aria-label={risk?.emergency_stop ? 'Reset Emergency' : 'Emergency Stop'}><span>{risk?.emergency_stop ? 'RESET' : 'STOP'}</span></button></div>)}<small>{automationStatus?.reason ?? 'Checking automation readiness'}</small></div></div>
         {page === 'overview' && <>
           <GlassFormModal
             open={pnlHistoryOpen}
@@ -1885,7 +1885,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
             )}
           </GlassFormModal>
           <section className="metric-grid overview-bento">
-            <Metric label="DAILY P&L" extra={liveTradingEnabled ? <PnlSplit gross={portfolio?.daily_gross_pnl} net={portfolio?.daily_pnl} /> : undefined} onOpen={() => void openPnlHistory()} openLabel="Show all stored P&L" value={money(portfolio?.daily_pnl ?? null)} detail={liveTradingEnabled ? (portfolio ? `Net · gross ${money(portfolio.daily_gross_pnl ?? null)} − charges ${money(portfolio.total_charges ?? null)}` : 'Demat data unavailable') : portfolio?.cost_estimate_configured ? 'Net of estimated costs' : 'Cost rates not configured'} positive={Number(portfolio?.daily_pnl ?? 0) >= 0} />
+            <Metric label="DAILY P&L" extra={liveTradingEnabled ? <PnlSplit gross={portfolio?.daily_gross_pnl} net={portfolio?.daily_pnl} /> : undefined} onOpen={() => void openPnlHistory()} openLabel="Show all stored P&L" value={money(portfolio?.daily_pnl ?? null)} detail={liveTradingEnabled ? (portfolio ? `Net · gross ${money(portfolio.daily_gross_pnl ?? null)} − charges ${money(portfolio.total_charges ?? null)}` : 'Demat data unavailable') : portfolio?.cost_estimate_configured ? 'Net of estimated costs' : 'Cost rates not configured'} positive={Number(portfolio?.daily_pnl ?? 0) === 0 ? undefined : Number(portfolio?.daily_pnl) > 0} />
             <Metric label="AVAILABLE CAPITAL" value={money(portfolio?.available_capital ?? null)} detail={liveTradingEnabled ? (portfolio?.funds_status === 'UNAVAILABLE' || !portfolio ? 'Demat funds unavailable' : `${portfolio.funds_status === 'STALE' ? 'Last known · ' : 'Demat · '}${money(portfolio.used_capital)} used`) : portfolio?.total_capital ? `₹${Number(portfolio.used_capital ?? 0).toLocaleString('en-IN')} currently used` : 'Default ₹1,00,000'} />
             {(() => {
               const activeExpObj = expiries.find((e) => e.date === selectedExpiry) || expiries[0]
@@ -1919,7 +1919,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                   </div>
                   <small style={{ color: 'var(--text-secondary)', fontSize: '11px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '2px' }}>
                     <span>{activeExpObj ? `${activeExpObj.days_to_expiry} days to expiry` : 'Live market expiry'}</span>
-                    <strong style={{ color: '#93c5fd', fontWeight: 600 }}>NSE F&O</strong>
+                    <strong style={{ color: 'var(--accent-ink)', fontWeight: 600 }}>NSE F&O</strong>
                   </small>
                 </article>
               )
@@ -2074,7 +2074,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                         placeholder="Live Rate"
                         style={{
                           flex: 1,
-                          color: '#f3f6fa',
+                          color: 'var(--text-primary)',
                           fontFamily: "'IBM Plex Mono', monospace",
                           fontSize: '15px',
                           fontWeight: 700,
@@ -2144,7 +2144,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                         placeholder="Enter lots"
                         style={{
                           flex: 1,
-                          color: '#f3f6fa',
+                          color: 'var(--text-primary)',
                           fontFamily: "'IBM Plex Mono', monospace",
                           fontSize: '15px',
                           fontWeight: 700,
@@ -2168,7 +2168,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                     </div>
                     <div className="control-footer">
                       <span>Total Qty:</span>
-                      <strong style={{ color: '#f3f6fa' }}>{lots * unitLotSize} units</strong>
+                      <strong style={{ color: 'var(--text-primary)' }}>{lots * unitLotSize} units</strong>
                     </div>
                     <small style={{ color: 'var(--text-muted)', fontSize: '11px', marginTop: '4px', display: 'block' }}>{liveTradingEnabled ? `1 Lot = ${unitLotSize} units · Angel One scrip master` : '1 Lot = 65 units · Manually editable'}</small>
                   </article>
@@ -2247,7 +2247,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                             <strong>{p.instrument_identifier}</strong>
                             <span className="tag lime">OPEN</span>
-                            <span className="tag" style={{ fontSize: '11px', background: 'rgba(96, 165, 250, 0.1)', borderColor: 'rgba(96, 165, 250, 0.28)', color: '#93c5fd' }}>{liveTradingEnabled ? 'LIVE · BROKER' : 'VIRTUAL'}</span>
+                            <span className="tag" style={{ fontSize: '11px', background: 'rgba(31, 79, 216, 0.1)', borderColor: 'rgba(31, 79, 216, 0.28)', color: 'var(--accent-ink)' }}>{liveTradingEnabled ? 'LIVE · BROKER' : 'VIRTUAL'}</span>
                           </div>
                           {liveTradingEnabled && p.algo_position && renderLiveExit(p.instrument_identifier, p.quantity)}
                           {!liveTradingEnabled && (<button
@@ -2293,42 +2293,42 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                   <div className="margin-desk-grid">
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">AVAILABLE MARGIN</span>
-                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#f3f6fa', fontFamily: "'IBM Plex Mono', monospace" }}>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: 'var(--text-primary)', fontFamily: "'IBM Plex Mono', monospace" }}>
                         {money(liveTradingEnabled ? portfolio?.available_capital : (portfolio?.available_capital ?? '100000.00'))}
                       </strong>
                       <small style={{ color: 'var(--text-muted)', fontSize: '11px' }}>{liveTradingEnabled ? 'Available cash in demat' : 'Free trading cash'}</small>
                     </div>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">USED MARGIN</span>
-                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: Number(portfolio?.used_capital ?? 0) > 0 ? '#fbbf24' : '#f3f6fa', fontFamily: "'IBM Plex Mono', monospace" }}>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: Number(portfolio?.used_capital ?? 0) > 0 ? 'var(--warn-ink)' : 'var(--text-primary)', fontFamily: "'IBM Plex Mono', monospace" }}>
                         {money(liveTradingEnabled ? portfolio?.used_capital : (portfolio?.used_capital ?? '0.00'))}
                       </strong>
                       <small style={{ color: 'var(--text-muted)', fontSize: '11px' }}>{liveTradingEnabled ? 'Utilised debits (broker)' : 'Blocked in open position'}</small>
                     </div>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">CURRENT EQUITY</span>
-                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#93c5fd', fontFamily: "'IBM Plex Mono', monospace" }}>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: 'var(--accent-ink)', fontFamily: "'IBM Plex Mono', monospace" }}>
                         {money(liveTradingEnabled ? (portfolio?.current_equity ?? portfolio?.total_capital) : (portfolio?.current_equity ?? portfolio?.total_capital ?? '100000.00'))}
                       </strong>
                       <small style={{ color: 'var(--text-muted)', fontSize: '11px' }}>{liveTradingEnabled ? 'Trading balance + used' : 'Balance + Net P&L'}</small>
                     </div>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">{liveTradingEnabled ? 'TOTAL FUNDS' : 'STARTING CAPITAL'}</span>
-                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#f3f6fa', fontFamily: "'IBM Plex Mono', monospace" }}>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: 'var(--text-primary)', fontFamily: "'IBM Plex Mono', monospace" }}>
                         {money(liveTradingEnabled ? portfolio?.total_capital : (portfolio?.total_capital ?? '100000.00'))}
                       </strong>
                       <small style={{ color: 'var(--text-muted)', fontSize: '11px' }}>{liveTradingEnabled ? 'Connected demat account' : 'Allocated virtual fund'}</small>
                     </div>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">TOTAL CHARGES</span>
-                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: '#f87171', fontFamily: "'IBM Plex Mono', monospace" }}>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: 'var(--down-ink)', fontFamily: "'IBM Plex Mono', monospace" }}>
                         {money(portfolio?.total_charges ?? portfolio?.brokerage_and_cost_estimate ?? '0.00')}
                       </strong>
                       <small style={{ color: 'var(--text-muted)', fontSize: '11px' }}>Statutory F&amp;O taxes + fees</small>
                     </div>
                     <div className="metric-card" style={{ padding: '14px 16px', minHeight: 'auto' }}>
                       <span className="eyebrow">REALIZED P&amp;L</span>
-                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: Number(portfolio?.realized_pnl ?? 0) >= 0 ? '#34d399' : '#f87171', fontFamily: "'IBM Plex Mono', monospace" }}>
+                      <strong style={{ fontSize: '18px', margin: '8px 0 4px', color: Number(portfolio?.realized_pnl ?? 0) >= 0 ? 'var(--up-ink)' : 'var(--down-ink)', fontFamily: "'IBM Plex Mono', monospace" }}>
                         {money(liveTradingEnabled ? portfolio?.realized_pnl : (portfolio?.realized_pnl ?? '0.00'))}
                       </strong>
                       <small style={{ color: 'var(--text-muted)', fontSize: '11px' }}>Net of brokerage &amp; taxes</small>
@@ -2336,12 +2336,12 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                   </div>
                   <div className="margin-footer-strip">
                     <div style={{ display: 'flex', gap: '18px', flexWrap: 'wrap' }}>
-                      <span>Mode: {liveTradingEnabled ? <strong style={{ color: '#f87171' }}>LIVE TRADING (Demat Funds{portfolio?.funds_status === 'STALE' ? ' · last known' : ''})</strong> : <strong style={{ color: '#93c5fd' }}>PAPER TRADING (Virtual Funds)</strong>}</span>
-                      <span>Execution Route: <strong style={{ color: '#f3f6fa' }}>{(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</strong></span>
-                      <span>Margin Utilization: <strong style={{ color: '#f3f6fa' }}>{portfolio?.total_capital && Number(portfolio.total_capital) > 0 ? `${((Number(portfolio.used_capital ?? 0) / Number(portfolio.total_capital)) * 100).toFixed(1)}%` : liveTradingEnabled ? '—' : '0.0%'}</strong></span>
-                      <span>Win Rate: <strong style={{ color: '#f3f6fa' }}>{portfolio?.win_rate_pct ? `${portfolio.win_rate_pct}%` : '—'}</strong></span>
+                      <span>Mode: {liveTradingEnabled ? <strong style={{ color: 'var(--down-ink)' }}>LIVE TRADING (Demat Funds{portfolio?.funds_status === 'STALE' ? ' · last known' : ''})</strong> : <strong style={{ color: 'var(--accent-ink)' }}>PAPER TRADING (Virtual Funds)</strong>}</span>
+                      <span>Execution Route: <strong style={{ color: 'var(--text-primary)' }}>{(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</strong></span>
+                      <span>Margin Utilization: <strong style={{ color: 'var(--text-primary)' }}>{portfolio?.total_capital && Number(portfolio.total_capital) > 0 ? `${((Number(portfolio.used_capital ?? 0) / Number(portfolio.total_capital)) * 100).toFixed(1)}%` : liveTradingEnabled ? '—' : '0.0%'}</strong></span>
+                      <span>Win Rate: <strong style={{ color: 'var(--text-primary)' }}>{portfolio?.win_rate_pct ? `${portfolio.win_rate_pct}%` : '—'}</strong></span>
                     </div>
-                    {liveTradingEnabled ? (portfolio?.funds_message ? <small style={{ color: '#fbbf24', fontSize: '11px' }}>{portfolio.funds_message}</small> : null) : (<div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}><button
+                    {liveTradingEnabled ? (portfolio?.funds_message ? <small style={{ color: 'var(--warn-ink)', fontSize: '11px' }}>{portfolio.funds_message}</small> : null) : (<div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}><button
                       type="button"
                       className="secondary-button"
                       style={{ padding: '5px 11px', fontSize: '11px', marginTop: 0 }}
@@ -2432,11 +2432,11 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                     <div className="risk-snapshot-tile is-sl">
                       <div className="risk-snapshot-head">
                         <span>Stop loss</span>
-                        <span className="risk-snapshot-tag" style={{ color: '#f87171' }}>C2 LOW − 0.50</span>
+                        <span className="risk-snapshot-tag" style={{ color: 'var(--down-ink)' }}>C2 LOW − 0.50</span>
                       </div>
                       <div
                         className="risk-snapshot-value"
-                        style={{ color: '#fca5a5', fontSize: ceSl && peSl ? '12.5px' : undefined }}
+                        style={{ color: 'var(--down-ink)', fontSize: ceSl && peSl ? '12.5px' : undefined }}
                         title={slDisplay}
                       >
                         {slDisplay}
@@ -2445,11 +2445,11 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                     <div className="risk-snapshot-tile is-target">
                       <div className="risk-snapshot-head">
                         <span>Profit target</span>
-                        <span className="risk-snapshot-tag" style={{ color: '#34d399' }}>80% C2 RANGE</span>
+                        <span className="risk-snapshot-tag" style={{ color: 'var(--up-ink)' }}>80% C2 RANGE</span>
                       </div>
                       <div
                         className="risk-snapshot-value"
-                        style={{ color: '#6ee7b7', fontSize: ceTgt && peTgt ? '12.5px' : undefined }}
+                        style={{ color: 'var(--up-ink)', fontSize: ceTgt && peTgt ? '12.5px' : undefined }}
                         title={tgtDisplay}
                       >
                         {tgtDisplay}
@@ -2542,7 +2542,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                   onResetToday={() => setOrderHistoryDate(getTodayDateString())}
                 />
               </div>
-              {orderHistoryError && <div className="notice-strip" style={{ borderLeftColor: '#f87171', color: '#fecaca', marginBottom: '12px' }}>{orderHistoryError}</div>}
+              {orderHistoryError && <div className="notice-strip" style={{ borderLeftColor: 'var(--down-ink)', color: 'var(--down-ink)', marginBottom: '12px' }}>{orderHistoryError}</div>}
               <OrdersTable
                 rows={filteredOrders}
                 broker={multiBrokers?.selected_broker}
@@ -2582,7 +2582,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                   onResetToday={() => setMarginHistoryDate(getTodayDateString())}
                 />
               </div>
-              {marginHistoryError && <div className="notice-strip" style={{ borderLeftColor: '#f87171', color: '#fecaca', marginBottom: '12px' }}>{marginHistoryError}</div>}
+              {marginHistoryError && <div className="notice-strip" style={{ borderLeftColor: 'var(--down-ink)', color: 'var(--down-ink)', marginBottom: '12px' }}>{marginHistoryError}</div>}
               <MarginsTable
                 rows={filteredMargins}
                 broker={multiBrokers?.selected_broker}
@@ -2602,8 +2602,8 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
             {/* STRICT GUARDRAIL BANNER */}
             <div className="scanner-banner">
               <div>
-                <span className="eyebrow" style={{ color: '#60a5fa' }}>INDEPENDENT SIGNAL GENERATION ENGINE · STRATEGY: {scannerSummary?.strategy_version ?? 'DAILY_THREE_CANDLE_BREAKOUT_V1'}</span>
-                <h3 style={{ margin: '4px 0', fontSize: '16px', color: '#f3f6fa' }}>
+                <span className="eyebrow" style={{ color: 'var(--accent-ink)' }}>INDEPENDENT SIGNAL GENERATION ENGINE · STRATEGY: {scannerSummary?.strategy_version ?? 'DAILY_THREE_CANDLE_BREAKOUT_V1'}</span>
+                <h3 style={{ margin: '4px 0', fontSize: '16px', color: 'var(--text-primary)' }}>
                   NSE Equity & F&O Daily Chart Pattern Scanner
                 </h3>
                 <p className="subheading" style={{ margin: 0, fontSize: '11.5px', color: 'var(--text-secondary)' }}>
@@ -2648,7 +2648,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
               </div>
               <div className="metric-card">
                 <span className="eyebrow">BUY SIGNALS</span>
-                <strong style={{ color: '#34d399' }}>{scannerSummary?.buy_signals_count ?? 0}</strong>
+                <strong style={{ color: 'var(--up-ink)' }}>{scannerSummary?.buy_signals_count ?? 0}</strong>
                 <small>Day 3 Breakout · Latest Session</small>
               </div>
             </div>
@@ -2773,9 +2773,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                                   <span
                                     className="tag"
                                     style={{
-                                      background: isBuy ? 'rgba(52, 211, 153, 0.12)' : isSl ? 'rgba(248, 113, 113, 0.12)' : 'rgba(255, 255, 255, 0.05)',
-                                      color: isBuy ? '#34d399' : isSl ? '#f87171' : 'var(--text-secondary)',
-                                      border: `1px solid ${isBuy ? 'rgba(52, 211, 153, 0.34)' : isSl ? 'rgba(248, 113, 113, 0.34)' : 'rgba(255, 255, 255, 0.12)'}`,
+                                      background: isBuy ? 'rgba(18, 135, 90, 0.12)' : isSl ? 'rgba(214, 59, 67, 0.12)' : 'rgba(28, 58, 120, 0.05)',
+                                      color: isBuy ? 'var(--up-ink)' : isSl ? 'var(--down-ink)' : 'var(--text-secondary)',
+                                      border: `1px solid ${isBuy ? 'rgba(18, 135, 90, 0.34)' : isSl ? 'rgba(214, 59, 67, 0.34)' : 'rgba(28, 58, 120, 0.12)'}`,
                                       fontWeight: 600,
                                     }}
                                   >
@@ -2784,25 +2784,25 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                                 </td>
                                 <td style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>{dateTime(sig.signal_timestamp)}</td>
                                 <td style={{ fontSize: '11px' }}>
-                                  <span style={{ color: '#f87171' }}>{sig.d1_date}</span>
+                                  <span style={{ color: 'var(--down-ink)' }}>{sig.d1_date}</span>
                                   <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>H: {money(sig.d1_high)} · L: {money(sig.d1_low)}</div>
                                 </td>
                                 <td style={{ fontSize: '11px' }}>
-                                  <span style={{ color: '#34d399' }}>{sig.d2_date}</span>
+                                  <span style={{ color: 'var(--up-ink)' }}>{sig.d2_date}</span>
                                   <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>H: {money(sig.d2_high)} · L: {money(sig.d2_low)}</div>
                                 </td>
                                 <td>
-                                  <strong style={{ color: '#34d399' }}>≥ {money(sig.entry_trigger_price)}</strong>
+                                  <strong style={{ color: 'var(--up-ink)' }}>≥ {money(sig.entry_trigger_price)}</strong>
                                 </td>
                                 <td>
-                                  <strong style={{ color: '#f87171' }}>&lt; {money(sig.stop_loss_reference)}</strong>
+                                  <strong style={{ color: 'var(--down-ink)' }}>&lt; {money(sig.stop_loss_reference)}</strong>
                                 </td>
                                 <td>
                                   {sig.current_price ? money(sig.current_price) : '—'}
                                 </td>
                                 <td>
                                   {sig.distance_from_trigger_pct ? (
-                                    <span style={{ color: Number(sig.distance_from_trigger_pct) >= 0 ? '#34d399' : '#fbbf24' }}>
+                                    <span style={{ color: Number(sig.distance_from_trigger_pct) >= 0 ? 'var(--up-ink)' : 'var(--warn-ink)' }}>
                                       {sig.distance_from_trigger_pct}%
                                     </span>
                                   ) : '—'}
@@ -2907,7 +2907,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                       <div className="broker-meta-item"><span>Open Positions:</span><strong>{b.positions_count}</strong></div>
                       <div className="broker-meta-item"><span>Orders Today:</span><strong>{b.orders_count}</strong></div>
                       {b.outbound_proxy && <div className="broker-meta-item"><span>Static IP Proxy:</span><strong>{b.outbound_proxy}</strong></div>}
-                      <div className="broker-meta-item"><span>Session Valid:</span><strong>{b.connected && b.broker !== 'ANGEL_ONE' ? 'Persistent (Until Disconnected)' : b.token_expiry && new Date(b.token_expiry).getTime() < Date.now() ? <span style={{ color: '#f87171' }}>Expired · connect again</span> : b.connected && b.token_expiry && new Date(b.token_expiry).getTime() - Date.now() > 172800000 ? 'Persistent (Until Disconnected)' : b.token_expiry ? dateTime(b.token_expiry) : 'No active token'}</strong></div>
+                      <div className="broker-meta-item"><span>Session Valid:</span><strong>{b.connected && b.broker !== 'ANGEL_ONE' ? 'Persistent (Until Disconnected)' : b.token_expiry && new Date(b.token_expiry).getTime() < Date.now() ? <span style={{ color: 'var(--down-ink)' }}>Expired · connect again</span> : b.connected && b.token_expiry && new Date(b.token_expiry).getTime() - Date.now() > 172800000 ? 'Persistent (Until Disconnected)' : b.token_expiry ? dateTime(b.token_expiry) : 'No active token'}</strong></div>
                     </div>
                     <div className="notice-strip" style={{ fontSize: 10, marginTop: 8 }}>{b.message}</div>
                   </div>
@@ -2925,7 +2925,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                     {b.broker !== multiBrokers?.selected_broker ? (
                       <button className="secondary-button" style={{ width: '100%' }} onClick={() => void handleSetActiveBroker(b.broker)}>Route Signals to {b.display_name.split(' ')[0]}</button>
                     ) : (
-                      <small style={{ textAlign: 'center', color: '#93c5fd', display: 'block', marginTop: 4 }}>✓ Signals route exclusively to this broker</small>
+                      <small style={{ textAlign: 'center', color: 'var(--accent-ink)', display: 'block', marginTop: 4 }}>✓ Signals route exclusively to this broker</small>
                     )}
                   </div>
                   <GlassFormModal
@@ -2941,7 +2941,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                       {b.broker === 'ZERODHA' && <>
                         <Field label="API Secret" value={brokerCreds.api_secret} onChange={(v) => setBrokerCreds({ ...brokerCreds, api_secret: v })} placeholder="Enter API Secret" required type="password" />
                         <Field label="Request Token" value={brokerCreds.request_token} onChange={(v) => setBrokerCreds({ ...brokerCreds, request_token: v })} placeholder="From Kite Login Redirect" type="text" />
-                        {brokerCreds.api_key && <div style={{ margin: '8px 0', fontSize: 10 }}><a href={`https://kite.zerodha.com/connect/login?v=3&api_key=${brokerCreds.api_key}`} target="_blank" rel="noreferrer" style={{ color: '#93c5fd' }}>🔗 Open Kite Login Page to get Request Token</a></div>}
+                        {brokerCreds.api_key && <div style={{ margin: '8px 0', fontSize: 10 }}><a href={`https://kite.zerodha.com/connect/login?v=3&api_key=${brokerCreds.api_key}`} target="_blank" rel="noreferrer" style={{ color: 'var(--accent-ink)' }}>🔗 Open Kite Login Page to get Request Token</a></div>}
                       </>}
                       {b.broker !== 'ZERODHA' && <>
                         <Field label="Trading PIN (4-digit)" value={brokerCreds.password} onChange={(v) => setBrokerCreds({ ...brokerCreds, password: v })} placeholder="Enter 4-digit Angel One MPIN" required type="password" />
@@ -2971,7 +2971,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
             <div className="proxy-glass-panel">
               <div className="proxy-panel-head">
                 <div>
-                  <span className="eyebrow" style={{ color: savedProxy?.configured ? '#34d399' : 'var(--text-secondary)' }}>STATIC IP PROXY</span>
+                  <span className="eyebrow" style={{ color: savedProxy?.configured ? 'var(--up-ink)' : 'var(--text-secondary)' }}>STATIC IP PROXY</span>
                   <h3>VPS Static IP for Broker API</h3>
                   <p>Save it once. Every broker connect uses it, and Disconnect keeps it.</p>
                 </div>
@@ -3020,17 +3020,17 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
             <div className={`feed-glass-panel ${feedStatus?.connected ? 'is-connected' : ''}`}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
                 <div>
-                  <span className="eyebrow" style={{ color: feedStatus?.connected ? '#34d399' : 'var(--text-secondary)' }}>LIVE MARKET DATA</span>
-                  <h3 style={{ margin: '4px 0 0', fontSize: 15, color: '#f3f6fa' }}>Angel One WebSocket Feed</h3>
+                  <span className="eyebrow" style={{ color: feedStatus?.connected ? 'var(--up-ink)' : 'var(--text-secondary)' }}>LIVE MARKET DATA</span>
+                  <h3 style={{ margin: '4px 0 0', fontSize: 15, color: 'var(--text-primary)' }}>Angel One WebSocket Feed</h3>
                 </div>
                 <span className={`status-badge ${feedStatus?.connected ? 'filled' : 'cancelled'}`}>
                   {feedStatus?.connected ? '● LIVE CONNECTED' : feedStatus?.running ? '◌ CONNECTING…' : 'FEED STOPPED'}
                 </span>
               </div>
               <div className="broker-meta-list" style={{ marginBottom: 12 }}>
-                <div className="broker-meta-item"><span>NIFTY LTP:</span><strong style={{ color: feedStatus?.nifty_ltp ? '#f3f6fa' : 'var(--text-muted)', fontSize: 15 }}>{feedStatus?.nifty_ltp ? `₹ ${feedStatus.nifty_ltp}` : '—'}</strong></div>
+                <div className="broker-meta-item"><span>NIFTY LTP:</span><strong style={{ color: feedStatus?.nifty_ltp ? 'var(--text-primary)' : 'var(--text-muted)', fontSize: 15 }}>{feedStatus?.nifty_ltp ? `₹ ${feedStatus.nifty_ltp}` : '—'}</strong></div>
                 <div className="broker-meta-item"><span>Ticks Received:</span><strong>{feedStatus?.total_ticks ?? 0}</strong></div>
-                <div className="broker-meta-item"><span>Last Error:</span><strong style={{ color: feedStatus?.last_error ? '#f87171' : '#34d399' }}>{feedStatus?.last_error ?? 'None'}</strong></div>
+                <div className="broker-meta-item"><span>Last Error:</span><strong style={{ color: feedStatus?.last_error ? 'var(--down-ink)' : 'var(--up-ink)' }}>{feedStatus?.last_error ?? 'None'}</strong></div>
               </div>
               {!feedStatus?.running ? (
                 <button
@@ -3044,7 +3044,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                 </button>
               ) : (
                 <div style={{ display: 'flex', gap: 8 }}>
-                  <div style={{ flex: 1, fontSize: 11, color: '#34d399', display: 'flex', alignItems: 'center' }}>
+                  <div style={{ flex: 1, fontSize: 11, color: 'var(--up-ink)', display: 'flex', alignItems: 'center' }}>
                     {feedStatus.connected ? '✓ Receiving live NIFTY ticks — strategy engine active' : '⏳ Connecting to Angel One WebSocket…'}
                   </div>
                   <button className="secondary-button" style={{ flexShrink: 0, marginTop: 0 }} onClick={() => void handleStopLiveFeed()}>■ Stop Feed</button>
@@ -3054,7 +3054,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                 <small style={{ display: 'block', marginTop: 8, color: 'var(--text-muted)' }}>⚠ Connect Angel One broker first, then start the live feed.</small>
               )}
               {(multiBrokers?.brokers ?? []).some(b => b.broker === 'ANGEL_ONE' && b.connected && b.execution_mode !== 'LIVE') && (
-                <small style={{ display: 'block', marginTop: 8, color: '#fbbf24' }}>
+                <small style={{ display: 'block', marginTop: 8, color: 'var(--warn-ink)' }}>
                   ℹ Angel One is in Paper mode. Live market data requires real Angel One authentication: click Disconnect above, then enter your 4-digit Trading PIN &amp; 6-digit TOTP.
                 </small>
               )}
@@ -3089,7 +3089,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                     <span style={{ fontSize: '11px', color: 'var(--text-secondary)', fontWeight: 600 }}>STOP LOSS (STRATEGY RULE)</span>
                     <span className="tag red">C2 LOW − 0.50</span>
                   </div>
-                  <div style={{ fontSize: '15px', fontWeight: 700, color: '#f87171' }}>
+                  <div style={{ fontSize: '15px', fontWeight: 700, color: 'var(--down-ink)' }}>
                     {(() => {
                       const ceSl = automationStatus?.ce_setup?.levels?.c2_low_sl
                       const peSl = automationStatus?.pe_setup?.levels?.c2_low_sl
@@ -3106,7 +3106,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                     <span style={{ fontSize: '11px', color: 'var(--text-secondary)', fontWeight: 600 }}>PROFIT TARGET (STRATEGY RULE)</span>
                     <span className="tag lime">80% C2 RANGE</span>
                   </div>
-                  <div style={{ fontSize: '15px', fontWeight: 700, color: '#34d399' }}>
+                  <div style={{ fontSize: '15px', fontWeight: 700, color: 'var(--up-ink)' }}>
                     {(() => {
                       const ceT = automationStatus?.ce_setup?.levels
                       const peT = automationStatus?.pe_setup?.levels
@@ -3179,7 +3179,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                 </div>
               </div>
 
-              <div className="strategy-warning" style={{ background: tc?.state === 'INVALIDATED' ? 'rgba(248, 113, 113, 0.12)' : tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? 'rgba(52, 211, 153, 0.12)' : undefined, borderColor: tc?.state === 'INVALIDATED' ? 'rgba(248, 113, 113, 0.42)' : tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? 'rgba(52, 211, 153, 0.42)' : undefined }}>
+              <div className="strategy-warning" style={{ background: tc?.state === 'INVALIDATED' ? 'rgba(214, 59, 67, 0.12)' : tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? 'rgba(18, 135, 90, 0.12)' : undefined, borderColor: tc?.state === 'INVALIDATED' ? 'rgba(214, 59, 67, 0.42)' : tc?.state === 'ENTRY_TRIGGERED' || tc?.state === 'POSITION_OPEN' ? 'rgba(18, 135, 90, 0.42)' : undefined }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                   <div>
                     <strong style={{ fontSize: '15px' }}>
@@ -3209,11 +3209,11 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                         className="glass-subcard strategy-candle-card"
                         style={{
                           cursor: 'pointer',
-                          borderColor: isLivePos ? 'rgba(52, 211, 153, 0.48)' : isFocused ? 'rgba(96, 165, 250, 0.48)' : undefined,
+                          borderColor: isLivePos ? 'rgba(18, 135, 90, 0.48)' : isFocused ? 'rgba(31, 79, 216, 0.48)' : undefined,
                         }}
                       >
                         <div className="strategy-card-top">
-                          <span className="strategy-card-label" style={{ color: side === 'CE' ? '#6ee7b7' : '#f87171' }}>
+                          <span className="strategy-card-label" style={{ color: side === 'CE' ? 'var(--ce-ink)' : 'var(--pe-ink)' }}>
                             NIFTY {side} · {sideSetup.position?.selected_contract ?? sideSetup.position?.selected_ce_contract ?? sideSetup.instrument_id}
                           </span>
                           <span className={`tag ${isLivePos ? 'lime' : sideSetup.state === 'INVALIDATED' ? 'red' : ''}`} style={{ fontSize: '11px' }}>
@@ -3239,7 +3239,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                 {/* CARD 1: CANDLE 1 */}
                 <div className="glass-subcard strategy-candle-card">
                   <div className="strategy-card-top">
-                    <span className="strategy-card-label" style={{ color: '#f87171' }}>CANDLE 1 · BEARISH</span>
+                    <span className="strategy-card-label" style={{ color: 'var(--down-ink)' }}>CANDLE 1 · BEARISH</span>
                     <span className="tag" style={{ fontSize: '11px' }}>{tc?.candle_1 ? 'CONFIRMED' : 'WAITING'}</span>
                   </div>
                   <div className="strategy-card-headline">
@@ -3254,9 +3254,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                 </div>
 
                 {/* CARD 2: CANDLE 2 */}
-                <div className="glass-subcard strategy-candle-card" style={{ borderColor: tc?.candle_2?.c1_high_breached ? 'rgba(248, 113, 113, 0.42)' : tc?.candle_2?.validation_result === 'VALID' ? 'rgba(52, 211, 153, 0.42)' : undefined }}>
+                <div className="glass-subcard strategy-candle-card" style={{ borderColor: tc?.candle_2?.c1_high_breached ? 'rgba(214, 59, 67, 0.42)' : tc?.candle_2?.validation_result === 'VALID' ? 'rgba(18, 135, 90, 0.42)' : undefined }}>
                   <div className="strategy-card-top">
-                    <span className="strategy-card-label" style={{ color: '#93c5fd' }}>CANDLE 2 · SETUP GREEN</span>
+                    <span className="strategy-card-label" style={{ color: 'var(--accent-ink)' }}>CANDLE 2 · SETUP GREEN</span>
                     <span className={`tag ${tc?.candle_2?.validation_result === 'VALID' ? 'lime' : tc?.candle_2?.c1_high_breached ? 'red' : ''}`} style={{ fontSize: '11px' }}>
                       {tc?.candle_2?.validation_result ?? 'MONITORING'}
                     </span>
@@ -3273,9 +3273,9 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                 </div>
 
                 {/* CARD 3: CANDLE 3 BREAKOUT */}
-                <div className="glass-subcard strategy-candle-card" style={{ borderColor: tc?.candle_3_entry?.breakout_status === 'TRIGGERED' ? 'rgba(52, 211, 153, 0.42)' : undefined }}>
+                <div className="glass-subcard strategy-candle-card" style={{ borderColor: tc?.candle_3_entry?.breakout_status === 'TRIGGERED' ? 'rgba(18, 135, 90, 0.42)' : undefined }}>
                   <div className="strategy-card-top">
-                    <span className="strategy-card-label" style={{ color: '#60a5fa' }}>CANDLE 3 · INTRABAR ENTRY</span>
+                    <span className="strategy-card-label" style={{ color: 'var(--accent-ink)' }}>CANDLE 3 · INTRABAR ENTRY</span>
                     <span className={`tag ${tc?.candle_3_entry?.breakout_status === 'TRIGGERED' ? 'lime' : ''}`} style={{ fontSize: '11px' }}>
                       {tc?.candle_3_entry?.breakout_status ?? 'NOT_READY'}
                     </span>
@@ -3298,10 +3298,10 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                     <span className="tag" style={{ fontSize: '11px' }}>{tc?.position?.exit_status ?? 'STANDBY'}</span>
                   </div>
                   <div className="strategy-sl-target-row">
-                    <span style={{ color: '#f87171' }}>
+                    <span style={{ color: 'var(--down-ink)' }}>
                       {tc?.levels?.c2_low_sl ?? tc?.stop_loss_level ? `SL: < ${money(tc?.levels?.c2_low_sl ?? tc?.stop_loss_level)}` : 'SL: < C2 low − 0.50'}
                     </span>
-                    <span style={{ color: '#34d399' }}>
+                    <span style={{ color: 'var(--up-ink)' }}>
                       {tc?.levels?.target_level ? `Target: ≥ ${money(tc.levels.target_level)}` : 'Target: +80% Range'}
                     </span>
                   </div>
@@ -3341,7 +3341,7 @@ function PnlSplit({ gross, net }: { gross?: string; net?: string }) {
   const kept = Math.max(0, Math.min(100, (n / g) * 100))
   return <div className="pnl-split" role="img" aria-label={`${kept.toFixed(0)}% of the gross profit is left after charges`}><i style={{ width: `${kept}%` }} /><span>{kept.toFixed(0)}% of gross kept after charges</span></div>
 }
-function Metric({ label, value, detail, positive, onOpen, openLabel, extra }: { label: string; value: string; detail: string; positive?: boolean; onOpen?: () => void; openLabel?: string; extra?: ReactNode }) { return <article className="metric-card"><div className="metric-top"><span>{label}</span>{onOpen ? <button type="button" className="metric-icon metric-icon-button" onClick={onOpen} aria-label={openLabel ?? `Open ${label}`} title={openLabel ?? `Open ${label}`}>↗</button> : null}</div><strong className={positive == null ? '' : positive ? 'positive' : 'negative'}>{value}</strong><small>{detail}</small>{extra}</article> }
+function Metric({ label, value, detail, positive, onOpen, openLabel, extra }: { label: string; value: string; detail: string; positive?: boolean; onOpen?: () => void; openLabel?: string; extra?: ReactNode }) { return <article className={`metric-card ${positive == null ? '' : positive ? 'is-gain' : 'is-loss'}`}><div className="metric-top"><span>{label}</span>{onOpen ? <button type="button" className="metric-icon metric-icon-button" onClick={onOpen} aria-label={openLabel ?? `Open ${label}`} title={openLabel ?? `Open ${label}`}>↗</button> : null}</div><strong className={positive == null ? '' : positive ? 'positive' : 'negative'}>{value}</strong><small>{detail}</small>{extra}</article> }
 function Guard({ label, value }: { label: string; value: string }) { return <div className="guard-row"><span>{label}</span><strong>{value}</strong></div> }
 function Field({ label, value, onChange, placeholder, type = 'number', required = false }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; type?: string; required?: boolean }) { return <label className="field"><span>{label}</span><input type={type} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} required={required} min={type === 'number' ? '0' : undefined} step={type === 'number' ? 'any' : undefined} /></label> }
 function Status({ value, title }: { value: string; title?: string }) { return <span className={`status-badge ${value.toLowerCase()}`} title={title}>{value.replace('_', ' ')}</span> }
@@ -3385,7 +3385,7 @@ function OrdersTable({
               <td><span className="tag" style={{ fontSize: '11px' }}>{r.order_type ?? 'MARKET'}</span></td>
               <td><span className={`side ${r.side.toLowerCase()}`}>{r.side}</span></td>
               <td>{r.filled_quantity > 0 ? `${r.filled_quantity} / ${r.requested_quantity}` : r.requested_quantity}</td>
-              <td style={{ fontWeight: 600, color: '#f3f6fa' }}>{money(r.average_fill_price ?? r.reference_price)}</td>
+              <td style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{money(r.average_fill_price ?? r.reference_price)}</td>
               <td><Status value={r.status} title={r.rejection_reason ?? undefined} /></td>
               {expanded && <td title={r.trigger_price_exact === false && r.trigger_price ? 'Approximate: read from the NIFTY candle of that minute' : undefined}>{r.trigger_price ? `${r.trigger_price_exact === false ? '≈ ' : ''}₹${r.trigger_price}` : '—'}</td>}
               {expanded && <td>{money(r.charges ?? '0.00')}</td>}
@@ -3484,7 +3484,7 @@ function MarginsTable({
                 <td><span className="tag lime" style={{ fontSize: '11px' }}>{broker.replace('_', ' ')}</span></td>
                 <td>{t.status === 'CLOSED' ? `${t.exit_quantity}/${t.entry_quantity}` : t.entry_quantity}</td>
                 <td>{money(t.average_entry_price)}</td>
-                <td style={{ fontWeight: 600, color: t.status === 'OPEN' ? '#fbbf24' : '#f3f6fa' }}>{money(marginUsed)}</td>
+                <td style={{ fontWeight: 600, color: t.status === 'OPEN' ? 'var(--warn-ink)' : 'var(--text-primary)' }}>{money(marginUsed)}</td>
                 <td>{releasedValue != null ? money(releasedValue) : '—'}</td>
                 <td>{money(t.transaction_costs)}</td>
                 <td className={t.status === 'CLOSED' ? (Number(t.net_realized_pnl) >= 0 ? 'positive' : 'negative') : ''}>
