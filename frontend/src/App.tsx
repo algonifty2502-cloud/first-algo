@@ -3161,7 +3161,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
               </div>
 
               {(automationStatus?.ce_setup || automationStatus?.pe_setup) && (
-                <div className="strategy-cards-grid" style={{ marginBottom: '16px', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))' }}>
+                <div className="strategy-cards-grid" style={{ marginBottom: '16px' }}>
                   {(['CE', 'PE'] as const).map((side) => {
                     const sideSetup = side === 'CE' ? automationStatus?.ce_setup : automationStatus?.pe_setup
                     if (!sideSetup) return null

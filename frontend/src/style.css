@@ -3909,3 +3909,369 @@ canvas {
   .proxy-panel-form { grid-template-columns: 1fr; }
   .proxy-panel-head { flex-direction: column; }
 }
+
+/* ==========================================================================
+   Every screen and browser: fold phones, phones (both ways up), tablets, touch screens, old browsers.
+   Kept at the end so it only adds to the layout above; desktops with a mouse are unchanged.
+   ========================================================================== */
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+/* Phones narrower than 320px (fold phones, zoomed text) no longer cut the page off. */
+body {
+  min-width: 0;
+}
+
+button,
+a,
+[role='button'] {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+/* Grid and flex children may shrink below their content instead of pushing the page wider. */
+.settings-grid > *,
+.bottom-grid > *,
+.overview-grid > *,
+.strategy-cards-grid > *,
+.multi-broker-grid > *,
+.risk-rule-box > *,
+.form-grid > *,
+.metric-grid > *,
+.contract-control-grid > * {
+  min-width: 0;
+}
+
+.strategy-card-top,
+.guard-row,
+.risk-rule-box > div > div:first-child {
+  flex-wrap: wrap;
+}
+
+.guard-row {
+  row-gap: 2px;
+}
+
+.guard-row strong,
+.strategy-card-label,
+.strategy-card-headline,
+.notice-strip,
+.glass-modal-card,
+.glass-toast {
+  overflow-wrap: break-word;
+  word-wrap: break-word;
+}
+
+.table-wrap {
+  -webkit-overflow-scrolling: touch;
+}
+
+/* The menu scrolls when the screen is low (phone held sideways, small window). */
+.sidebar {
+  overflow-y: auto;
+}
+
+.glass-modal-card {
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Tablets, phones held sideways: the menu takes 205px, so two-column forms get one column. */
+@media (max-width: 1100px) {
+  .settings-grid,
+  .strategy-cards-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .form-grid,
+  .settings-grid .form-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* Top bar beside the 205px menu: keep it on one line. The route is also on the Multi-Broker page and
+   the date on every device's own clock. */
+@media (max-width: 1180px) {
+  .topbar .route-tag,
+  .topbar .date-label {
+    display: none;
+  }
+
+  .topbar-title,
+  .topbar-title > * {
+    white-space: nowrap;
+  }
+
+  .top-actions {
+    flex-wrap: nowrap;
+  }
+
+  .account-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 190px;
+  }
+}
+
+@media (max-width: 860px) {
+  .topbar .account-label {
+    display: none;
+  }
+}
+
+/* Phones and narrow windows: title on the first line, buttons on the second. */
+@media (max-width: 540px) {
+  .topbar {
+    height: auto;
+    min-height: 54px;
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    row-gap: 6px;
+  }
+
+  .topbar > div:first-child {
+    flex: 1 1 100%;
+  }
+
+  .topbar > .top-actions {
+    flex: 1 1 100%;
+    justify-content: flex-end;
+  }
+}
+
+/* Low screens (phone held sideways): the menu scrolls as one piece. */
+@media (max-height: 520px) {
+  .sidebar nav {
+    flex: 0 0 auto;
+  }
+
+  .side-bottom {
+    margin-top: 14px;
+    flex-shrink: 0;
+  }
+}
+
+@media (max-width: 760px) {
+  .settings-grid,
+  .contract-control-grid,
+  .risk-rule-box,
+  .risk-snapshot-grid,
+  .risk-form-grid,
+  .scanner-metrics-bottom {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .strategy-card-label {
+    white-space: normal;
+  }
+
+  /* Readable sizes: labels were 6.5 - 8.5px. */
+  th,
+  .tag,
+  .status-badge,
+  .log-level,
+  .log-copy > div > span,
+  .metric-card .eyebrow {
+    font-size: 10px !important;
+  }
+
+  .side-bottom small {
+    font-size: 9.5px;
+  }
+
+  .mode-toggle-btn {
+    font-size: 10.5px;
+    min-height: 34px;
+    padding: 0 6px;
+  }
+
+  .signout-button {
+    min-height: 36px;
+    padding: 6px 11px;
+    font-size: 11px;
+  }
+
+  .start-algo-round,
+  .test-buy-round,
+  .pause-algo-round,
+  .emergency-stop-round {
+    width: 62px;
+    height: 62px;
+  }
+
+  .start-algo-face > span,
+  .pause-algo-face > span {
+    font-size: 10px;
+  }
+
+  .test-buy-face > span {
+    font-size: 9px;
+    line-height: 1;
+    letter-spacing: 0;
+    white-space: normal;
+    text-align: center;
+    width: 32px;
+  }
+
+  .emergency-stop-round span {
+    font-size: 13px;
+  }
+
+  .emergency-stop-round.is-active span {
+    font-size: 11.5px;
+  }
+}
+
+/* Fingers need bigger targets than a mouse, on phones and on touch tablets / laptops. */
+@media (max-width: 760px), (pointer: coarse) {
+  .desk-tab-btn,
+  .text-action,
+  .nav-toggle,
+  .nav-close,
+  .glass-modal-close,
+  .metric-icon.metric-icon-button {
+    min-height: 36px;
+  }
+
+  .nav-toggle,
+  .nav-close,
+  .glass-modal-close,
+  .metric-icon.metric-icon-button {
+    min-width: 36px;
+    flex-shrink: 0;
+  }
+
+  .metric-icon.metric-icon-button {
+    margin: -8px -8px -8px 0;
+  }
+
+  .danger-button,
+  .secondary-button,
+  .primary-button,
+  .auth-card button {
+    min-height: 36px;
+  }
+
+  /* An iPhone zooms the whole page into any field whose text is smaller than 16px. */
+  input:not([type='checkbox']):not([type='radio']),
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+}
+
+/* The smallest phones (240px) and very large text settings */
+@media (max-width: 300px) {
+  .top-actions,
+  .desk-tabs,
+  .order-date-control,
+  .panel-head,
+  .broker-card-head {
+    flex-wrap: wrap;
+  }
+
+  .content *:not(button) {
+    min-width: 0 !important;
+    overflow-wrap: anywhere;
+  }
+
+  .content .table-wrap table {
+    min-width: max-content !important;
+  }
+
+  .content h2,
+  .content h3 {
+    font-size: 15px;
+  }
+}
+
+/* Fold phones and the smallest phones */
+@media (max-width: 359px) {
+  .top-actions {
+    justify-content: space-between;
+  }
+
+  .mode-switch-control {
+    padding: 2px 4px;
+    gap: 3px;
+  }
+
+  .mode-toggle-btn {
+    padding: 0 3px;
+    letter-spacing: 0.02em;
+  }
+
+  .form-grid,
+  .settings-grid .form-grid,
+  .position-stats,
+  .margin-desk-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .algo-state > div {
+    gap: 12px !important;
+  }
+
+  .panel,
+  .broker-card,
+  .strategy-candle-card {
+    padding: 11px;
+  }
+
+  .auth-card {
+    padding: 20px 14px;
+  }
+
+  .glass-modal-backdrop {
+    padding: 8px;
+  }
+}
+
+/* 100vh on phones includes the address bar; dvh is the part that is really visible. */
+@supports (height: 100dvh) {
+  .glass-modal-card,
+  .glass-modal-card.glass-form-modal {
+    max-height: calc(100dvh - 24px);
+  }
+
+  .sidebar {
+    height: 100dvh;
+  }
+}
+
+/* Browsers without `overflow: clip` */
+@supports not (overflow: clip) {
+  body {
+    overflow-x: hidden;
+  }
+}
+
+/* Browsers without the frosted-glass effect get solid surfaces, so text stays readable. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .sidebar,
+  .topbar,
+  .glass-modal-card,
+  .glass-dropdown-menu,
+  .glass-toast {
+    background: #10141c;
+  }
+
+  .glass-modal-backdrop,
+  .nav-backdrop {
+    background: rgba(3, 5, 9, 0.86);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
