@@ -285,14 +285,15 @@ def _reader(adapter: Any, name: str, fetch: Callable[[], dict[str, Any]]) -> Cal
 def _demat_funds(rms: dict[str, Any]) -> dict[str, Decimal]:
     """The money that can be traded with now, as "Trading balance" in the Angel One app.
 
-    getRMS `availablecash` is the limit before today's trades (opening balance + funds added + pledge
-    margin). `utiliseddebits` is what today's trades changed: premium paid and charges, less premium
-    received, so it is negative after a profit. Checked on 23 Dec 2026: 10306.03 - (-30.79) = 10336.82.
+    `utiliseddebits` is what today's trades changed: premium paid and charges, less premium received.
+    While it is positive (a position is open, or the day is in loss) getRMS has already taken it out of
+    `availablecash`; a profit (negative) is not in `availablecash` yet and is added here.
+    Checked on the real account: 23 Dec 2026, all closed, 10306.03 - (-30.79) = 10336.82; 24 Dec 2026,
+    position open, cash 4395.48 and used 5908.56, together the day's opening balance 10304.04.
     """
-    before, changed = _dec(rms.get("availablecash")), _dec(rms.get("utiliseddebits"))
-    if rms.get("availablecash") in (None, ""):
-        before = _dec(rms.get("net")) + changed
-    available, used = before - changed, max(Decimal("0"), changed)
+    cash = rms.get("availablecash")
+    cash, changed = _dec(rms.get("net") if cash in (None, "") else cash), _dec(rms.get("utiliseddebits"))
+    available, used = cash - min(Decimal("0"), changed), max(Decimal("0"), changed)
     return {"available": available, "used": used, "total": available + used}
 
 
@@ -416,6 +417,39 @@ def _symbol_times(orders: list[dict[str, Any]]) -> dict[str, tuple[Optional[date
     return {sym: (min(ts), max(ts)) for sym, ts in times.items()}
 
 
+def _open_lot(orders: list[dict[str, Any]], net_qty: int) -> Optional[tuple[Decimal, datetime]]:
+    """(entry price, opened at) of the quantity held now, from the fills of today's orders.
+
+    Angel One's `netprice` and `unrealised` mix in every earlier trade of the day on the same contract
+    (bought 70, sold 74.25, bought again at 51.65: netprice 47.40), so they are not the entry price of
+    the open position. None when today's orders do not explain it (bought on an earlier day).
+    """
+    held = [t for t in history._pair(orders) if t.open_quantity != 0]
+    if not held or sum(t.open_quantity for t in held) != net_qty or any(t.open_quantity * net_qty < 0 for t in held):
+        return None
+    fills = [(t.open_quantity, t.buys if net_qty > 0 else t.sells) for t in held]
+    entry = sum((q * history._average(f) for q, f in fills), Decimal("0")) / net_qty
+    return entry, min(f[0][2] for _q, f in fills)
+
+
+def _exit_orders(orders: list[dict[str, Any]], long: bool) -> tuple[Optional[Decimal], Optional[Decimal]]:
+    """(stop loss, target) from the orders waiting at Angel One to close this position."""
+    stops, targets = [], []
+    for o in orders:
+        if (str(o.get("transactiontype") or "").upper() == "SELL") != long:
+            continue
+        if _map_order(o)["status"] not in ("PENDING", "PARTIALLY_FILLED"):
+            continue
+        kind = str(o.get("ordertype") or "").upper()
+        if kind.startswith("STOPLOSS") and _dec(o.get("triggerprice")) > 0:
+            stops.append(_dec(o.get("triggerprice")))
+        elif kind == "LIMIT" and _dec(o.get("price")) > 0:
+            targets.append(_dec(o.get("price")))
+    # Several orders: the one the price reaches first.
+    first_stop, first_target = (max, min) if long else (min, max)
+    return first_stop(stops) if stops else None, first_target(targets) if targets else None
+
+
 def _position_rows(positions: list[dict[str, Any]], orders: list[dict[str, Any]]) -> tuple[list[dict], list[dict]]:
     """Split broker day positions into open positions and closed round-trip 'trades'."""
     times = _symbol_times(orders)
@@ -435,14 +469,23 @@ def _position_rows(positions: list[dict[str, Any]], orders: list[dict[str, Any]]
         pid = _stable_id(sym, p.get("symboltoken"), p.get("producttype"))
         if net_qty != 0:
             entry = _dec(p.get("netprice") or p.get("avgnetprice")) or (buy_avg if net_qty > 0 else sell_avg)
+            opened_at, product = first_at, p.get("producttype")
+            own = [o for o in orders if str(o.get("tradingsymbol") or "") == sym
+                   and (not product or o.get("producttype") in (None, "", product))]
+            lot = _open_lot(own, net_qty)
+            if lot is not None:
+                entry, opened_at = lot
+                if ltp > 0:
+                    unrealised = (ltp - entry) * net_qty
+            stop, target = _exit_orders(own, net_qty > 0)
             open_rows.append({
                 "id": pid,
                 "instrument_identifier": sym,
                 "quantity": net_qty,
                 "average_entry_price": _money(entry),
-                "stop_loss_price": None,
-                "target_price": None,
-                "opened_at": _iso(first_at) or datetime.now(timezone.utc).isoformat(),
+                "stop_loss_price": _money(stop) if stop is not None else None,
+                "target_price": _money(target) if target is not None else None,
+                "opened_at": _iso(opened_at) or datetime.now(timezone.utc).isoformat(),
                 "ltp": _money(ltp) if ltp > 0 else None,
                 "unrealized_pnl": _money(unrealised),
                 "product_type": p.get("producttype"),
@@ -542,14 +585,16 @@ def _algo_engine(user_id: Optional[str], symbol: str):
 
 
 def _mark_algo_positions(user_id: Optional[str], rows: list[dict]) -> None:
-    """Show the algo's own SL / target on its position; other demat positions stay as they are."""
+    """Show the algo's own SL / target on its position; others keep those of their Angel One orders."""
     for row in rows:
         _side, eng = _algo_engine(user_id, row["instrument_identifier"])
         row["algo_position"] = eng is not None
         if eng is not None:
             s = eng.setup
-            row["stop_loss_price"] = _money(s.stop_loss_level) if s.stop_loss_level is not None else None
-            row["target_price"] = _money(s.target_level) if s.target_level is not None else None
+            if s.stop_loss_level is not None:
+                row["stop_loss_price"] = _money(s.stop_loss_level)
+            if s.target_level is not None:
+                row["target_price"] = _money(s.target_level)
 
 
 def close_algo_position(user_id: Optional[str], symbol: str, db: Any) -> dict[str, Any]:

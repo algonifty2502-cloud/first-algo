@@ -99,21 +99,122 @@ def test_protected_route_and_logout_revoke_session(database):
         get_coro_result(auth_routes.require_authenticated_user(make_request(cookies), db))
 
 
-def test_refresh_rotates_token_and_reuse_revokes_all_sessions(database):
+def do_refresh(db, cookies):
+    response = Response()
+    auth_routes.refresh(make_request(cookies), response, db)
+    return read_cookies(response)
+
+
+def signed_in(db, cookies):
+    try:
+        get_coro_result(auth_routes.require_authenticated_user(make_request(cookies), db))
+        return True
+    except HTTPException as exc:
+        assert exc.status_code == 401
+        return False
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Moves the login code's clock; signing in is at a fixed daytime moment, far from midnight."""
+    class Clock:
+        now = datetime.now(UTC).replace(hour=5, minute=0, second=0, microsecond=0)
+
+        def forward(self, **kw):
+            self.now += timedelta(**kw)
+
+    c = Clock()
+    # The token library checks expiry against the real clock, so it is told not to here.
+    real = auth_routes.jwt.decode
+    monkeypatch.setattr(auth_routes.jwt, "decode", lambda *a, **kw: real(
+        *a, **{**kw, "options": {**kw["options"], "verify_exp": False, "verify_nbf": False, "verify_iat": False}}))
+    monkeypatch.setattr(auth_routes, "_now", lambda: c.now)
+    monkeypatch.setattr(auth_routes, "_same_ist_day", lambda *_a: True)
+    return c
+
+
+def test_stolen_old_refresh_token_ends_that_device_only(database, clock):
+    db, _ = database
+    signup(db)
+    _, phone = login(db)
+    _, laptop = login(db)
+    first = dict(phone)
+    for _ in range(2):
+        clock.forward(minutes=15)
+        phone = do_refresh(db, phone)
+    assert phone["nifty_refresh"] != first["nifty_refresh"]
+    with pytest.raises(HTTPException) as reused:
+        do_refresh(db, first)
+    assert reused.value.status_code == 401
+    assert not signed_in(db, phone)
+    assert signed_in(db, laptop) and signed_in(db, do_refresh(db, laptop))
+
+
+def test_signed_out_device_opened_again_never_signs_out_the_others(database, clock):
+    db, _ = database
+    signup(db)
+    _, laptop = login(db)
+    auth_routes.logout(make_request(laptop), Response(), db)
+    _, phone = login(db)
+    for _ in range(3):  # the laptop still has its ended session and keeps trying
+        with pytest.raises(HTTPException):
+            do_refresh(db, laptop)
+    assert signed_in(db, phone) and signed_in(db, do_refresh(db, phone))
+
+
+def test_many_devices_and_users_stay_signed_in_all_day(database, clock):
+    db, _ = database
+    signup(db)
+    signup(db, client_id="BETA", email="beta@example.com")
+    devices = [login(db)[1] for _ in range(5)] + [login(db, client_id="BETA")[1] for _ in range(3)]
+    for _ in range(20):
+        clock.forward(minutes=15)
+        devices = [do_refresh(db, d) for d in devices]
+    assert all(signed_in(db, d) for d in devices)
+    assert db.query(auth_routes.AuthSessionRecord).count() == 8  # one row per device, not one per refresh
+
+
+def test_tabs_refreshing_together_get_the_same_token(database, clock):
     db, _ = database
     signup(db)
     _, cookies = login(db)
-    old = dict(cookies)
-    response = Response()
-    auth_routes.refresh(make_request(cookies), response, db)
-    rotated = read_cookies(response)
-    assert rotated["nifty_refresh"] != old["nifty_refresh"]
-    response = Response()
-    with pytest.raises(HTTPException) as reused:
-        auth_routes.refresh(make_request(old), response, db)
-    assert reused.value.status_code == 401
-    with pytest.raises(HTTPException):
-        get_coro_result(auth_routes.require_authenticated_user(make_request(rotated), db))
+    for _ in range(4):
+        clock.forward(minutes=15)
+        tabs = [do_refresh(db, cookies) for _ in range(6)]  # all still send the cookie from before
+        clock.forward(seconds=2)
+        tabs.append(do_refresh(db, tabs[0]))  # a slow tab that already sends the new one
+        tabs.append(do_refresh(db, cookies))
+        assert len({t["nifty_refresh"] for t in tabs}) == 1 and all(signed_in(db, t) for t in tabs)
+        cookies = tabs[-1]
+
+
+def test_answer_lost_on_the_way_to_the_phone_keeps_it_signed_in(database, clock):
+    db, _ = database
+    signup(db)
+    _, cookies = login(db)
+    clock.forward(minutes=15)
+    do_refresh(db, cookies)  # the phone lost its connection: it still has the old cookie
+    clock.forward(hours=2)
+    cookies = do_refresh(db, cookies)
+    assert signed_in(db, cookies)
+    clock.forward(minutes=15)
+    assert signed_in(db, do_refresh(db, cookies))
+
+
+def test_session_made_before_this_version_goes_on(database, clock):
+    db, _ = database
+    signup(db)
+    _, cookies = login(db)
+    row = db.query(auth_routes.AuthSessionRecord).one()
+    user = db.scalar(select(UserRecord))
+    row.jti = "0b6c1f0e-5d5e-4a55-9b0c-3f1f3f1b7c11"
+    old = auth_routes._jwt(user, row.id, "refresh", timedelta(hours=5), row.jti)
+    row.hashed_refresh_token = auth_routes._digest(old)
+    db.commit()
+    cookies["nifty_refresh"] = old
+    first, second = do_refresh(db, cookies), do_refresh(db, cookies)
+    assert first["nifty_refresh"] == second["nifty_refresh"] != old
+    assert signed_in(db, second)
 
 
 def test_access_expiry_uses_valid_refresh_and_cookie_attributes_are_correct(database):

@@ -2281,7 +2281,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                           <span>Latest mark<strong>{money(p.ltp ?? portfolio.latest_mark_price)}</strong></span>
                           <span>Unrealized P&L<strong className={Number(p.unrealized_pnl ?? portfolio.unrealized_pnl ?? 0) >= 0 ? 'positive' : 'negative'}>{money(p.unrealized_pnl ?? portfolio.unrealized_pnl)}</strong></span>
                         </div>
-                        <p className="muted-text" style={{ marginTop: '10px' }}>Opened {dateTime(p.opened_at)} · Monitored by Strategy SL &amp; Target rules.</p>
+                        <p className="muted-text" style={{ marginTop: '10px' }}>Opened {dateTime(p.opened_at)} · {liveTradingEnabled && !p.algo_position ? 'Not opened by the algo: stop loss and target are your pending Angel One orders.' : 'Monitored by Strategy SL & Target rules.'}</p>
                       </div>
                     ))}
                   </div>
@@ -2415,14 +2415,19 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                 const cePts = automationStatus?.ce_setup?.levels?.target_points
                 const peTgt = automationStatus?.pe_setup?.levels?.target_level
                 const pePts = automationStatus?.pe_setup?.levels?.target_points
-                const slDisplay = ceSl && peSl
+                // While a LIVE position is open: its own stop loss and target.
+                const held = liveTradingEnabled ? (portfolio?.open_positions ?? []).filter((p) => /(CE|PE)$/.test(p.instrument_identifier)) : []
+                const heldPrices = (price: (p: Position) => string | null) =>
+                  held.map((p) => `${p.instrument_identifier.slice(-2)} ${price(p) ? money(price(p)) : 'Not set'}`).join(' · ')
+                const byHand = held.some((p) => !p.algo_position)
+                const slDisplay = held.length ? heldPrices((p) => p.stop_loss_price) : ceSl && peSl
                   ? `CE ₹${ceSl} · PE ₹${peSl}`
                   : ceSl
                     ? `CE ₹${ceSl}`
                     : peSl
                       ? `PE ₹${peSl}`
                       : 'C2 Low − 0.50'
-                const tgtDisplay = ceTgt && peTgt
+                const tgtDisplay = held.length ? heldPrices((p) => p.target_price) : ceTgt && peTgt
                   ? `CE ₹${ceTgt} · PE ₹${peTgt}`
                   : ceTgt
                     ? `CE ₹${ceTgt}${cePts ? ` (+${cePts})` : ''}`
@@ -2434,11 +2439,11 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                     <div className="risk-snapshot-tile is-sl">
                       <div className="risk-snapshot-head">
                         <span>Stop loss</span>
-                        <span className="risk-snapshot-tag" style={{ color: 'var(--down-ink)' }}>C2 LOW − 0.50</span>
+                        <span className="risk-snapshot-tag" style={{ color: 'var(--down-ink)' }}>{byHand ? 'ANGEL ONE ORDER' : 'C2 LOW − 0.50'}</span>
                       </div>
                       <div
                         className="risk-snapshot-value"
-                        style={{ color: 'var(--down-value)', fontSize: ceSl && peSl ? '12.5px' : undefined }}
+                        style={{ color: 'var(--down-value)', fontSize: (held.length ? held.length > 1 : ceSl && peSl) ? '12.5px' : undefined }}
                         title={slDisplay}
                       >
                         {slDisplay}
@@ -2447,11 +2452,11 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                     <div className="risk-snapshot-tile is-target">
                       <div className="risk-snapshot-head">
                         <span>Profit target</span>
-                        <span className="risk-snapshot-tag" style={{ color: 'var(--up-ink)' }}>80% C2 RANGE</span>
+                        <span className="risk-snapshot-tag" style={{ color: 'var(--up-ink)' }}>{byHand ? 'ANGEL ONE ORDER' : '80% C2 RANGE'}</span>
                       </div>
                       <div
                         className="risk-snapshot-value"
-                        style={{ color: 'var(--up-value)', fontSize: ceTgt && peTgt ? '12.5px' : undefined }}
+                        style={{ color: 'var(--up-value)', fontSize: (held.length ? held.length > 1 : ceTgt && peTgt) ? '12.5px' : undefined }}
                         title={tgtDisplay}
                       >
                         {tgtDisplay}

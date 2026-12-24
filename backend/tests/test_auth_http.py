@@ -86,6 +86,7 @@ def test_browser_cookie_login_refresh_page_reload_and_logout(monkeypatch):
 
             csrf = {"X-CSRF-Token": client.cookies.get("nifty_csrf")}
             old_refresh = client.cookies.get("nifty_refresh")
+            monkeypatch.setattr(auth_routes, "REFRESH_KEEP_SECONDS", 0)
             rotated = client.post("/api/v1/auth/refresh", headers=csrf)
             assert rotated.status_code == 200
             assert client.cookies.get("nifty_refresh") != old_refresh

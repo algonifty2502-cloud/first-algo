@@ -99,7 +99,7 @@ def test_dashboard_popup_orders_and_trades_show_the_same_figures(account):
 
 @pytest.mark.parametrize("cash,debits,expected", [
     ("10306.03", "-30.79", ("10336.82", "0.00", "10336.82")),    # the real account after closed trades
-    ("10306.03", "6446.09", ("3859.94", "6446.09", "10306.03")),  # premium of an open position is blocked
+    ("4395.48", "5908.56", ("4395.48", "5908.56", "10304.04")),   # the real account with a position open
     ("298.72", "0", ("298.72", "0.00", "298.72")),
 ])
 def test_available_capital_is_the_trading_balance_of_the_angel_app(cash, debits, expected):
@@ -131,6 +131,61 @@ def test_open_position_adds_up_too(account):
     assert D(s["daily_pnl"]) == D("903.50") - D(s["total_charges"])
     assert D(s["daily_realized_pnl"]) == D("6.19")
     assert D(s["daily_realized_pnl"]) + D(s["daily_unrealized_pnl"]) == D(s["daily_pnl"])
+
+
+# The account's real orders of 24 December 2026 at 14:10, when a hand-placed position was open.
+def _24dec(oid, side, price, at, **kw):
+    return {**_o(oid, side, price, at, qty=130, **kw), "updatetime": f"24-Dec-2026 {at}"}
+
+
+OPEN_DAY = [
+    _24dec("1", "BUY", 70.0, "10:35:20"),
+    _24dec("2", "SELL", 0.0, "10:40:03", status="cancelled", ordertype="STOPLOSS_LIMIT", triggerprice=65.0),
+    _24dec("3", "SELL", 74.25, "10:48:22"),
+    _24dec("4", "BUY", 71.85, "12:05:50", product="INTRADAY", tag="ALGOCE930a3754"),
+    _24dec("5", "SELL", 75.8, "12:07:02", product="INTRADAY", tag="EXITCE930a3754"),
+    _24dec("6", "BUY", 51.65, "14:08:30"),
+    {**_24dec("7", "SELL", 0.0, "14:09:02", status="open"), "price": 55.0},
+]
+OPEN_POSITION = {"tradingsymbol": SYM, "producttype": "CARRYFORWARD", "exchange": "NFO", "netqty": "130", "buyqty": "260",
+                 "sellqty": "130", "buyavgprice": "60.83", "sellavgprice": "74.25", "netprice": "47.40", "ltp": "52.55",
+                 "realised": "1744.60", "unrealised": "-1076.40", "pnl": "669.50"}
+
+
+def _open_position(orders, **changed):
+    rows, _closed = live._position_rows([{**OPEN_POSITION, **changed}], orders)
+    return rows[0]
+
+
+def test_open_position_shows_its_own_entry_and_not_the_days_average():
+    p = _open_position(OPEN_DAY)
+    assert (p["quantity"], p["average_entry_price"], p["unrealized_pnl"]) == (130, "51.65", "117.00")
+    assert p["opened_at"].startswith("2026-12-24T08:38:30")  # 14:08:30 IST
+    assert (p["stop_loss_price"], p["target_price"]) == (None, "55.00")
+
+
+def test_waiting_stop_loss_order_is_shown_and_an_opposite_or_finished_one_is_not():
+    stop = {**_24dec("8", "SELL", 0.0, "14:09:10", status="trigger pending", ordertype="STOPLOSS_LIMIT", triggerprice=48.0)}
+    other = {**_24dec("9", "BUY", 0.0, "14:09:20", status="open"), "price": 40.0}
+    p = _open_position([*OPEN_DAY, stop, other])
+    assert (p["stop_loss_price"], p["target_price"]) == ("48.00", "55.00")
+
+
+def test_added_and_part_sold_quantity_is_averaged():
+    more = [*OPEN_DAY, _24dec("8", "BUY", 53.65, "14:10:00")]
+    assert _open_position(more, netqty="260")["average_entry_price"] == "52.65"
+    assert _open_position([*more, _24dec("9", "SELL", 60.0, "14:11:00")])["average_entry_price"] == "52.65"
+
+
+def test_open_algo_trade_after_earlier_ones_shows_its_own_fill():
+    orders = [*OPEN_DAY, _24dec("8", "BUY", 69.45, "14:20:00", product="INTRADAY", tag="ALGOCE63ad5e00")]
+    p = _open_position(orders, producttype="INTRADAY", netprice="65.50", unrealised="1", ltp="70.45")
+    assert (p["average_entry_price"], p["unrealized_pnl"], p["target_price"]) == ("69.45", "130.00", None)
+
+
+def test_position_bought_on_an_earlier_day_keeps_angel_ones_own_figures():
+    p = _open_position([], netprice="60.00", unrealised="-968.50")
+    assert (p["average_entry_price"], p["unrealized_pnl"]) == ("60.00", "-968.50")
 
 
 def test_position_of_an_earlier_day_keeps_the_brokers_figure(account):

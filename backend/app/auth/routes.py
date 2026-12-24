@@ -35,6 +35,8 @@ hasher = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=2, type=Type
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 MARKET_TZ = ZoneInfo("Asia/Kolkata")
 _AUTH_CACHE_TTL_SECONDS = 3.0
+# A refresh token this new is kept instead of replaced, so tabs refreshing together all get the same one.
+REFRESH_KEEP_SECONDS = 60
 _AUTH_CACHE_LOCK = threading.Lock()
 # Maps (sid, sub) -> (cached_at_monotonic, expires_at, created_at, user_snapshot_dict)
 _AUTH_CACHE: dict[tuple[str, str], tuple[float, datetime, datetime, dict[str, object]]] = {}
@@ -129,8 +131,9 @@ def _secret() -> str:
     return secret
 
 
-def _jwt(user: UserRecord, session_id: str, token_type: str, lifetime: timedelta, jti: str | None = None) -> str:
-    now = _now()
+def _jwt(user: UserRecord, session_id: str, token_type: str, lifetime: timedelta, jti: str | None = None,
+         issued_at: datetime | None = None) -> str:
+    now = issued_at or _now()
     return jwt.encode({"sub": user.id, "sid": session_id, "jti": jti or str(uuid4()), "typ": token_type,
                        "iss": settings.auth_issuer, "aud": settings.auth_audience,
                        "iat": now, "nbf": now, "exp": now + lifetime}, _secret(), algorithm="HS256")
@@ -230,23 +233,34 @@ def _rate_limit(db: Session, scope: str, value: str, maximum: int, window_second
     db.commit()
 
 
-def _session_pair(
-    db: Session,
-    user: UserRecord,
-    session_expires_at: datetime | None = None,
-) -> tuple[str, str, datetime]:
-    sid, refresh_jti = str(uuid4()), str(uuid4())
-    now = _now()
-    midnight_exp = _as_utc(session_expires_at) if session_expires_at is not None else _next_ist_midnight_utc(now)
-    expires_at = min(now + timedelta(days=settings.auth_refresh_days), midnight_exp)
-    refresh_ttl = max(timedelta(seconds=1), expires_at - now)
-    access_ttl = min(timedelta(minutes=settings.auth_access_minutes), refresh_ttl)
+def _split_jti(jti: str) -> tuple[str, int, int]:
+    """(login, number, issued at) of a refresh token id "login:number:issued"; older ids are number 0."""
+    login, _, rest = jti.partition(":")
+    number, _, issued = rest.partition(":")
+    return (login, int(number), int(issued)) if number.isdigit() and issued.isdigit() else (jti, 0, 0)
 
-    refresh = _jwt(user, sid, "refresh", refresh_ttl, refresh_jti)
-    db.add(AuthSessionRecord(id=sid, user_id=user.id, jti=refresh_jti, hashed_refresh_token=_digest(refresh),
-                             expires_at=expires_at))
-    access = _jwt(user, sid, "access", access_ttl)
-    return access, refresh, expires_at
+
+def _refresh_token(user: UserRecord, row: AuthSessionRecord) -> str:
+    """The session's current refresh token; the same text every time it is asked for."""
+    issued_at = datetime.fromtimestamp(_split_jti(row.jti)[2], UTC)
+    return _jwt(user, row.id, "refresh", _as_utc(row.expires_at) - issued_at, row.jti, issued_at)
+
+
+def _access_token(user: UserRecord, row: AuthSessionRecord) -> str:
+    left = max(timedelta(seconds=1), _as_utc(row.expires_at) - _now())
+    return _jwt(user, row.id, "access", min(timedelta(minutes=settings.auth_access_minutes), left))
+
+
+def _session_pair(db: Session, user: UserRecord) -> tuple[str, str, datetime]:
+    """A new login. Every device has its own session; the user's other sessions are not touched."""
+    now = _now()
+    expires_at = min(now + timedelta(days=settings.auth_refresh_days), _next_ist_midnight_utc(now))
+    row = AuthSessionRecord(id=str(uuid4()), user_id=user.id, jti=f"{uuid4().hex}:0:{int(now.timestamp())}",
+                            hashed_refresh_token="", expires_at=expires_at)
+    refresh = _refresh_token(user, row)
+    row.hashed_refresh_token = _digest(refresh)
+    db.add(row)
+    return _access_token(user, row), refresh, expires_at
 
 
 async def require_authenticated_user(request: Request, db: Session = Depends(get_db)) -> UserRecord:
@@ -370,17 +384,13 @@ def refresh(request: Request, response: Response, db: Session = Depends(get_db))
     if not raw:
         raise HTTPException(status_code=401, detail="Authentication required")
     claims = _decode(raw, "refresh")
-    row = db.get(AuthSessionRecord, claims["sid"])
-    if row and row.revoked_at:
-        db.query(AuthSessionRecord).filter(AuthSessionRecord.user_id == row.user_id, AuthSessionRecord.revoked_at.is_(None)).update({"revoked_at": _now()})
-        db.commit()
-        _clear_cookies(response)
-        raise HTTPException(status_code=401, detail="Session has expired. Sign in again.")
+    # Locked, so two tabs refreshing at the same moment are answered one after the other.
+    row = db.get(AuthSessionRecord, claims["sid"], with_for_update=True)
     user = db.get(UserRecord, claims["sub"])
     if (
         not row
-        or row.jti != claims["jti"]
-        or row.hashed_refresh_token != _digest(raw)
+        or row.revoked_at
+        or row.user_id != claims["sub"]
         or _expired(row.expires_at)
         or not _same_ist_day(row.created_at)
         or not user
@@ -388,11 +398,28 @@ def refresh(request: Request, response: Response, db: Session = Depends(get_db))
     ):
         _clear_cookies(response)
         raise HTTPException(status_code=401, detail="Daily session expired at 12:00 AM IST. Sign in again.")
-    row.revoked_at = _now()
-    access, new_refresh, expires_at = _session_pair(db, user, session_expires_at=row.expires_at)
-    _cookies(response, access, new_refresh, secrets.token_urlsafe(32), session_expires_at=expires_at)
+    # The token before the current one is also good: another tab was a moment faster, or the answer with
+    # the new token never reached the phone. An older one was copied: that ends this device's session
+    # only, never the user's other devices.
+    login_id, number, issued = _split_jti(row.jti)
+    sent_login, sent_number, _ = _split_jti(claims["jti"])
+    current = row.jti == claims["jti"] and row.hashed_refresh_token == _digest(raw)
+    if not current and (sent_login != login_id or sent_number != number - 1):
+        row.revoked_at = _now()
+        db.commit()
+        _evict_auth_cache(sid=row.id)
+        _clear_cookies(response)
+        raise HTTPException(status_code=401, detail="Session has expired. Sign in again.")
+    new_refresh = raw
+    now = int(_now().timestamp())
+    if current and now - issued >= REFRESH_KEEP_SECONDS:
+        row.jti = f"{login_id}:{number + 1}:{now}"
+        new_refresh = _refresh_token(user, row)
+        row.hashed_refresh_token = _digest(new_refresh)
+    elif not current:
+        new_refresh = _refresh_token(user, row)
+    _cookies(response, _access_token(user, row), new_refresh, secrets.token_urlsafe(32), session_expires_at=row.expires_at)
     db.commit()
-    _evict_auth_cache(sid=claims["sid"])
     return {"user": _public_user(user)}
 
 
