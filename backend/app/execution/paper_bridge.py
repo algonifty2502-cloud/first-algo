@@ -289,7 +289,7 @@ def handle_strategy_signals(
     Evaluates current 3-candle engine state and executes corresponding orders
     in either PAPER mode (virtual funds) or LIVE mode (real broker API)
     in fractions of a second without stalling unchanged ticks on DB I/O.
-    Enforces risk guardrails: 15:15 IST square-off, daily max loss, emergency stop.
+    Enforces risk guardrails: square-off at the user's time, daily max loss, emergency stop.
 
     background=True (live feed): the order runs on a worker thread at the signal tick's rate,
     so the feed never blocks on database or broker I/O.
@@ -331,11 +331,9 @@ def handle_strategy_signals(
             cached_at, cached_risk, cached_daily_pnl = cached
             now_mono = time.monotonic()
             fresh = (now_mono - cached_at) < _RISK_CACHE_TTL_SECONDS
-            from app.risk.guard import square_off_time_for, user_is_live
-
             needs_guardrail_exit = (
                 cached_risk.emergency_stop
-                or square_off_due(datetime.now(timezone.utc), square_off_time_for(cached_risk, user_is_live(target_uid)))
+                or square_off_due(datetime.now(timezone.utc), cached_risk.square_off_time)
                 or daily_loss_limit_hit(cached_daily_pnl, cached_risk)
             )
             if not needs_guardrail_exit:
@@ -382,7 +380,7 @@ def handle_strategy_signals(
             else:
                 _execute_live_exit(session, engine, tick, exit_reason=exit_reason_label, side=side)
 
-        # 3. Check Risk Guardrails (Emergency Stop, 15:15 IST Square-off, Daily Max Loss) while position is open
+        # 3. Check Risk Guardrails (Emergency Stop, Square-off time, Daily Max Loss) while position is open
         elif setup.has_active_position:
             _check_risk_guardrails_and_square_off(session, engine, is_paper, tick=tick, side=side)
 
@@ -500,7 +498,7 @@ def _check_risk_guardrails_and_square_off(
     if not engine.setup.has_active_position:
         return
 
-    from app.risk.guard import daily_pnl, square_off_time_for
+    from app.risk.guard import daily_pnl
 
     uid = db.info.get("user_id") if hasattr(db, "info") else None
     risk_settings = read_risk_settings(db)
@@ -511,7 +509,7 @@ def _check_risk_guardrails_and_square_off(
     reason = None
     if risk_settings.emergency_stop:
         reason = "EMERGENCY_STOP"
-    elif square_off_due(now_utc, square_off_time_for(risk_settings, not is_paper)):
+    elif square_off_due(now_utc, risk_settings.square_off_time):
         reason = "INTRADAY_SQUARE_OFF"
     if reason is not None:
         engine.setup.data_feed_valid = False

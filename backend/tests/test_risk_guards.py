@@ -1,4 +1,4 @@
-"""Big-issue fixes: live daily max loss from the demat, live square-off cap, warm-up replay, paper SL gaps."""
+"""Big-issue fixes: live daily max loss from the demat, square-off at the user's time, warm-up replay, paper SL gaps."""
 from __future__ import annotations
 
 from datetime import datetime, time, timedelta, timezone
@@ -11,7 +11,6 @@ import pytest
 from app.execution import live_resting, paper_bridge
 from app.execution.paper_bridge import _paper_sl_fill, handle_strategy_signals
 from app.risk import guard
-from app.risk.engine import effective_square_off_time
 from app.risk.schemas import RiskSettingsUpdate
 from app.risk.service import update_risk_settings
 from app.strategy.three_candle_engine import CandleData, ThreeCandleState, ThreeCandleStrategyEngine
@@ -24,11 +23,22 @@ IST = ZoneInfo("Asia/Kolkata")
 # ----------------------------------------------------------------- square-off time
 
 
-def test_live_square_off_is_capped_at_1515_paper_keeps_the_users_time():
-    assert effective_square_off_time(time(15, 30), is_live=True) == time(15, 15)
-    assert effective_square_off_time(time(15, 0), is_live=True) == time(15, 0)
-    assert effective_square_off_time(time(15, 30), is_live=False) == time(15, 30)
-    assert effective_square_off_time(None, is_live=True) == time(15, 15)
+@pytest.mark.parametrize("chosen", [time(11, 0), time(15, 10), time(15, 18), time(15, 25)])
+def test_live_square_off_is_exactly_at_the_users_time(live_user, monkeypatch, chosen):
+    from app.risk import square_off
+
+    uid, eng, _fake = live_user
+    _set_risk(_live_factory(), uid, square_off_time=chosen)
+    eng.setup.data_feed_valid = True
+    done = []
+    monkeypatch.setattr(square_off, "square_off_all_and_stop_algo", lambda s, u, reason: done.append((u, reason)))
+    square_off.clear_user_risk_state(uid)
+    at = datetime.combine(datetime(2026, 12, 17).date(), chosen, tzinfo=IST)
+    square_off.run_intraday_square_off_check(at - timedelta(seconds=1))
+    assert done == []
+    square_off.run_intraday_square_off_check(at)
+    assert done == [(uid, "INTRADAY_SQUARE_OFF")]
+    square_off.clear_user_risk_state(uid)
 
 
 # ----------------------------------------------------------------- live daily max loss
@@ -66,19 +76,17 @@ def test_live_daily_loss_uses_the_demat_pnl_and_blocks_new_entries(live_user, mo
     assert "cannot be checked" in _block(uid, noon)
 
 
-def test_live_entries_stop_at_1515_even_if_the_user_set_1530(live_user, monkeypatch):
+def test_live_entries_stop_at_the_users_time(live_user, monkeypatch):
     uid, eng, fake = live_user
-    monkeypatch.setattr("app.risk.engine.LIVE_MIS_SQUARE_OFF_LIMIT", time(15, 15))  # the real cap
-    _set_risk(_live_factory(), uid, square_off_time=time(15, 30))
+    _set_risk(_live_factory(), uid, square_off_time=time(15, 18))
     monkeypatch.setattr("app.live_account.service.live_daily_pnl", lambda u, db=None: Decimal("0"))
-    assert _block(uid, datetime(2026, 12, 17, 15, 14, tzinfo=IST)) is None
-    assert "15:15" in _block(uid, datetime(2026, 12, 17, 15, 16, tzinfo=IST))
+    assert _block(uid, datetime(2026, 12, 17, 15, 17, tzinfo=IST)) is None
+    assert "15:18" in _block(uid, datetime(2026, 12, 17, 15, 18, tzinfo=IST))
 
 
 def test_blocked_live_breakout_places_no_order(live_user, monkeypatch):
     uid, eng, fake = live_user
     _set_risk(_live_factory(), uid, daily_max_loss=Decimal("5000"), square_off_time=time(23, 59))
-    monkeypatch.setattr("app.risk.engine.LIVE_MIS_SQUARE_OFF_LIMIT", time(23, 59))
     monkeypatch.setattr("app.live_account.service.live_daily_pnl", lambda u, db=None: Decimal("-6000"))
     t0 = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=10)
     eng.process_candle(CandleData(open=Decimal("110"), high=Decimal("112"), low=Decimal("95"), close=Decimal("100"), timestamp=t0))
@@ -98,7 +106,6 @@ def test_blocked_live_breakout_places_no_order(live_user, monkeypatch):
 def test_live_guardrail_exit_uses_demat_pnl(live_user, monkeypatch):
     uid, eng, fake = live_user
     _set_risk(_live_factory(), uid, daily_max_loss=Decimal("5000"), square_off_time=time(23, 59))
-    monkeypatch.setattr("app.risk.engine.LIVE_MIS_SQUARE_OFF_LIMIT", time(23, 59))
     exits = []
     monkeypatch.setattr(paper_bridge, "_execute_live_exit", lambda db, e, t, exit_reason=None, side=None: exits.append(exit_reason))
     monkeypatch.setattr(paper_bridge, "portfolio_summary", lambda db: SimpleNamespace(daily_pnl=Decimal("0")))

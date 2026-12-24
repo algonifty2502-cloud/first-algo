@@ -5,6 +5,7 @@ import json
 import time
 import urllib.error
 from datetime import datetime, timedelta, timezone
+from datetime import time as dt_time
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -227,7 +228,7 @@ def _max_loss(uid):
     clear_live_account_cache(uid)
     with app_db.SessionLocal() as s:
         s.info["user_id"] = uid
-        update_risk_settings(s, RiskSettingsUpdate(daily_max_loss=Decimal("50000")))
+        update_risk_settings(s, RiskSettingsUpdate(daily_max_loss=Decimal("50000"), square_off_time=dt_time(23, 59)))
         s.commit()
 
 

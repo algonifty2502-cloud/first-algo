@@ -1,8 +1,9 @@
 """Mode-aware risk inputs shared by the execution bridge, the square-off watchdog and live orders.
 
-PAPER: daily P&L from the paper ledger; square-off at the user's time.
-LIVE : daily P&L from the Angel One demat (positions); square-off at the user's time but no later
-       than 15:15 IST, before Angel One closes intraday positions by itself.
+PAPER: daily P&L from the paper ledger.
+LIVE : daily P&L from the Angel One demat (positions).
+Square-off is at the time the user saved, in both modes. Angel One closes intraday F&O positions by
+itself at 15:20 IST, so a later time leaves the closing to Angel One.
 """
 from __future__ import annotations
 
@@ -12,7 +13,7 @@ from decimal import Decimal
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from app.risk.engine import daily_loss_limit_hit, effective_square_off_time, square_off_due
+from app.risk.engine import daily_loss_limit_hit, square_off_due
 
 logger = logging.getLogger(__name__)
 _IST = ZoneInfo("Asia/Kolkata")
@@ -40,10 +41,6 @@ def daily_pnl(db: Any, user_id: Optional[str], is_live: bool) -> Optional[Decima
     # The day's real P&L: "Reset Daily P&L" only re-bases the Overview figure, never the loss limit.
     summary = portfolio_summary(db)
     return summary.daily_realized_pnl + (summary.daily_unrealized_pnl or Decimal("0"))
-
-
-def square_off_time_for(risk_settings: Any, is_live: bool):
-    return effective_square_off_time(getattr(risk_settings, "square_off_time", None), is_live)
 
 
 # NIFTY always has a weekly expiry within this many days; a contract list without one is out of date.
@@ -109,7 +106,7 @@ def new_entry_block_reason(db: Any, user_id: Optional[str], now: Optional[dateti
     now = now or datetime.now(timezone.utc)
     if risk.emergency_stop:
         return "Emergency stop is active"
-    sq_time = square_off_time_for(risk, is_live)
+    sq_time = risk.square_off_time
     if sq_time is not None and square_off_due(now, sq_time):
         return f"Square-off time {sq_time.strftime('%H:%M')} IST reached: no new entries"
     if risk.daily_max_loss is not None:

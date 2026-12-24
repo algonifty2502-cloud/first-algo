@@ -133,14 +133,13 @@ def live_user(monkeypatch):
     reg._execution_mode = ExecutionMode.LIVE
     reg._live_trading_enabled = True
 
-    # Live entries stop at square-off time (capped at 15:15 IST): keep these tests independent of
-    # the wall clock by moving both to the end of the day.
+    # Live entries stop at square-off time : keep these tests independent of the wall clock by
+    # moving it to the end of the day.
     from datetime import time as dtime
 
     from app.risk.schemas import RiskSettingsUpdate
     from app.risk.service import update_risk_settings
 
-    monkeypatch.setattr("app.risk.engine.LIVE_MIS_SQUARE_OFF_LIMIT", dtime(23, 59))
     # SYMBOL's own expiry day, so it is never "expired" whatever day the tests run.
     monkeypatch.setattr("app.risk.guard._today_ist", lambda: datetime(2026, 12, 8).date())
     with factory() as session:
