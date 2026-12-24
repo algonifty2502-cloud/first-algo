@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>No internet · NIFTY LL-LH Trading System</title>
+    <style>
+      html { background: #eef4fb; color: #14213a; }
+      html[data-theme='dark'] { background: #07090d; color: #e8edf5; }
+      body { min-height: 100vh; margin: 0; padding: 24px; box-sizing: border-box; display: flex; align-items: center; justify-content: center; font-family: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', sans-serif; text-align: center; line-height: 1.55; }
+      main { max-width: 380px; }
+      h1 { margin: 0 0 8px; font-size: 22px; }
+      p { margin: 0 0 20px; }
+      button { min-height: 44px; padding: 0 24px; border: 0; border-radius: 10px; background: #1d5fd1; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+      button:focus-visible { outline: 3px solid #7fb0ff; outline-offset: 2px; }
+    </style>
+    <script>
+      try {
+        if (localStorage.getItem('nifty.theme') === 'dark') document.documentElement.setAttribute('data-theme', 'dark')
+      } catch (e) {}
+      window.addEventListener('online', function () { location.reload() })
+    </script>
+  </head>
+  <body>
+    <main>
+      <h1>No internet connection</h1>
+      <p>Live prices and orders cannot be shown right now. An algo that is already running keeps working on the server. This page opens by itself when the internet is back.</p>
+      <button type="button" onclick="location.reload()">Try again</button>
+    </main>
+  </body>
+</html>
