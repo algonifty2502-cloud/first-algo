@@ -3323,7 +3323,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                   </div>
                   <div className="strategy-sl-target-row">
                     <span style={{ color: 'var(--down-ink)' }}>
-                      {tc?.levels?.c2_low_sl ?? tc?.stop_loss_level ? `SL: < ${money(tc?.levels?.c2_low_sl ?? tc?.stop_loss_level)}` : 'SL: < C2 low − 0.50'}
+                      {tc?.levels?.c2_low_sl ?? tc?.stop_loss_level ? `SL: ≤ ${money(tc?.levels?.c2_low_sl ?? tc?.stop_loss_level)}` : 'SL: ≤ C2 low − 0.50'}
                     </span>
                     <span style={{ color: 'var(--up-ink)' }}>
                       {tc?.levels?.target_level ? `Target: ≥ ${money(tc.levels.target_level)}` : 'Target: +80% Range'}

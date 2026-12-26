@@ -328,11 +328,11 @@ class ThreeCandleStrategyEngine:
         # Tick processing during OPEN POSITION (STOP LOSS & TARGET MONITORING)
         # -------------------------------------------------------------
         elif s.state == ThreeCandleState.POSITION_OPEN:
-            if s.stop_loss_level is not None and price < s.stop_loss_level:
-                # Rule: Strictly falls below C2_LOW -> Immediate Stop Loss Exit
+            if s.stop_loss_level is not None and price <= s.stop_loss_level:
+                # Rule: Touches the stop loss (C2_LOW - 0.50) or falls below it -> Immediate Stop Loss Exit
                 s.state = ThreeCandleState.STOP_LOSS_TRIGGERED
                 s.status_message = STATUS_MESSAGES[ThreeCandleState.STOP_LOSS_TRIGGERED]
-                logger.warning("Stop loss triggered! Underlying price %s < C2_LOW %s", price, s.stop_loss_level)
+                logger.warning("Stop loss triggered! Price %s reached the stop loss %s", price, s.stop_loss_level)
             elif s.target_level is not None and price >= s.target_level:
                 # Rule: Reaches or exceeds Profit Target ((C2_HIGH - C2_LOW) * 80%) -> Immediate Target Exit
                 s.state = ThreeCandleState.TARGET_TRIGGERED

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -266,3 +266,31 @@ def test_later_candle_breaking_sl_exits_at_the_sl(angel):
     _tick(CE_TOK, "151.00", T_C3 + timedelta(minutes=5))
     _tick(CE_TOK, "145.00", T_C3 + timedelta(minutes=10))  # closes 09:30; ticks never went under the 142.45 SL
     assert _wait_state(eng, ThreeCandleState.POSITION_CLOSED)
+
+
+@pytest.mark.parametrize("low,hit", [("89.55", None), ("89.50", "STOP_LOSS"), ("89.45", "STOP_LOSS")])
+def test_paper_stop_loss_counts_as_soon_as_the_candle_touches_it(monkeypatch, low, hit):
+    from app.execution import paper_bridge
+    from app.market_data.official_candles import apply_candle_exit
+    from app.strategy.three_candle_engine import CandleData, ThreeCandleState, ThreeCandleStrategyEngine
+
+    sent = []
+    monkeypatch.setattr(paper_bridge, "is_paper_trading_mode", lambda uid: True)
+    monkeypatch.setattr(paper_bridge, "handle_strategy_signals", lambda *a, **k: sent.append(1))
+    engine = ThreeCandleStrategyEngine(instrument_id="X")
+    s = engine.setup
+    s.state, s.has_active_position = ThreeCandleState.POSITION_OPEN, True
+    s.stop_loss_level, s.target_level = Decimal("89.50"), Decimal("117")
+    candle = CandleData(open=Decimal("95"), high=Decimal("96"), low=Decimal(low), close=Decimal("94"),
+                        timestamp=datetime(2026, 12, 23, 5, 0, tzinfo=timezone.utc))
+    assert apply_candle_exit("u", "CE", engine, s.setup_id, candle) == hit and len(sent) == (1 if hit else 0)
+
+
+def test_no_market_buy_when_the_price_is_already_at_the_stop_loss():
+    from app.execution.paper_bridge import _market_buy_wait_or_stop
+    from app.strategy.three_candle_engine import ThreeCandleStrategyEngine
+
+    s = ThreeCandleStrategyEngine(instrument_id="X").setup
+    s.entry_trigger_level, s.stop_loss_level, s.target_level = Decimal("105"), Decimal("89.50"), Decimal("117")
+    assert _market_buy_wait_or_stop(s, Decimal("89.55")) == (True, None)
+    assert _market_buy_wait_or_stop(s, Decimal("89.50"))[0] is False

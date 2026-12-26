@@ -100,7 +100,7 @@ def three_candle_status(db: Session = Depends(get_db)) -> dict:
         "candle_1": "Must be bearish (C1_CLOSE < C1_OPEN). Sets reference HIGH and LOW.",
         "candle_2": "Must break C1_LOW, close GREEN, and NEVER exceed C1_HIGH at any point.",
         "candle_3": "Intrabar breakout when live price strictly crosses above C2_HIGH.",
-        "stop_loss": "C2_LOW - 0.50 (half a point below the low of the setup's green candle). Dynamic for every setup.",
+        "stop_loss": "C2_LOW - 0.50 (half a point below the low of the setup's green candle), sold as soon as the price touches it. Dynamic for every setup.",
         "profit_target": "(C2_HIGH - C2_LOW) * 80% (80% of Candle 2 range above entry). Dynamic for every setup.",
     }
     return summary

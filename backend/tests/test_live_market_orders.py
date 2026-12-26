@@ -103,9 +103,9 @@ def test_target_sells_at_market(live_user):
 def test_stop_loss_sells_at_market_with_a_single_order(live_user):
     uid, eng, fake = live_user
     bought(uid, eng, fake)
-    tick(uid, eng, fake, "89.50")
-    assert len(fake.placed) == 1  # exactly the level is not below it
-    tick(uid, eng, fake, "89.45", fill="89.30")
+    tick(uid, eng, fake, "89.55")
+    assert len(fake.placed) == 1  # one step above the level: nothing yet
+    tick(uid, eng, fake, "89.50", fill="89.30")  # touching the level is enough
     assert orders(fake) == [(BUY, "MARKET"), (SELL, "MARKET")]
     assert fake.net[SYMBOL] == 0 and fake.cancelled == [] and eng.setup.state == ThreeCandleState.POSITION_CLOSED
 
@@ -280,7 +280,7 @@ def test_unfilled_market_sell_is_sent_again(live_user):
 # ------------------------------------------------------------------ price already past the levels
 
 
-@pytest.mark.parametrize("now,reason", [("88", "below the stop loss"), ("117", "reached the target")])
+@pytest.mark.parametrize("now,reason", [("88", "reached the stop loss"), ("89.50", "reached the stop loss"), ("117", "reached the target")])
 def test_no_buy_that_would_be_sold_on_the_next_tick(live_user, now, reason):
     """Ticks held for the official candle are replayed late: the newest price decides."""
     uid, eng, fake = live_user

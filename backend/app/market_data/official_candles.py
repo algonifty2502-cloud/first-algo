@@ -297,9 +297,9 @@ def check_open_position_candle(user_id: str, side: str, engine: Any, token: str,
 
 
 def apply_candle_exit(user_id: str, side: str, engine: Any, setup_id: str, candle: Any) -> Optional[str]:
-    """Exit the open PAPER position if the official candle touched its target or broke its SL.
+    """Exit the open PAPER position if the official candle touched its target or its SL.
     Returns "TARGET" / "STOP_LOSS" when it did. Both in one candle: SL is assumed first (cautious).
-    In the candle the position was bought in, only the target counts: a dip below the SL could have
+    In the candle the position was bought in, only the target counts: a dip to the SL could have
     happened before the entry."""
     from app.execution.paper_bridge import handle_strategy_signals, is_paper_trading_mode
     from app.strategy.three_candle_engine import STATUS_MESSAGES, ThreeCandleState
@@ -310,7 +310,7 @@ def apply_candle_exit(user_id: str, side: str, engine: Any, setup_id: str, candl
     if not is_paper_trading_mode(user_id):
         return None
     entry_candle = s.c3_timestamp is not None and candle.timestamp <= s.c3_timestamp
-    hit_sl = (not entry_candle) and s.stop_loss_level is not None and candle.low < s.stop_loss_level
+    hit_sl = (not entry_candle) and s.stop_loss_level is not None and candle.low <= s.stop_loss_level
     hit_target = s.target_level is not None and candle.high >= s.target_level
     if hit_sl:
         state, label = ThreeCandleState.STOP_LOSS_TRIGGERED, "STOP_LOSS"

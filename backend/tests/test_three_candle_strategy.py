@@ -191,7 +191,7 @@ def test_06_valid_intrabar_breakout():
 
 
 def test_07_stop_loss_on_underlying():
-    """TEST 7: Underlying price strictly below C2 Low triggers immediate SL exit."""
+    """TEST 7: The price touching the stop loss (C2 low - 0.50) triggers the exit at once."""
     engine = ThreeCandleStrategyEngine(instrument_id="NIFTY")
     t0 = datetime(2026, 11, 28, 9, 15, tzinfo=timezone.utc)
 
@@ -211,8 +211,11 @@ def test_07_stop_loss_on_underlying():
     assert engine.setup.state == ThreeCandleState.POSITION_OPEN
     assert engine.setup.stop_loss_level == Decimal("24429.50")  # C2 low 24430 - 0.50 buffer
 
-    # Underlying tick drops strictly below the SL (24429.00 < 24429.50 = C2 low - 0.50)
-    engine.process_tick(Decimal("24429.00"), t1 + timedelta(minutes=8))
+    # C2 low itself and one step above the SL: the position stays open
+    engine.process_tick(Decimal("24430.00"), t1 + timedelta(minutes=8))
+    engine.process_tick(Decimal("24429.55"), t1 + timedelta(minutes=8))
+    assert engine.setup.state == ThreeCandleState.POSITION_OPEN
+    engine.process_tick(Decimal("24429.50"), t1 + timedelta(minutes=8))
     assert engine.setup.state == ThreeCandleState.STOP_LOSS_TRIGGERED
 
 

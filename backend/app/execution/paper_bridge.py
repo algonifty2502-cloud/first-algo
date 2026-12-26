@@ -1041,8 +1041,8 @@ def _market_buy_wait_or_stop(setup: ThreeCandleSetup, price: Optional[Decimal]) 
             return False, None
     if price is not None:
         # Buying now would be sold again on the very next tick: a sure loss, never a trade.
-        if setup.stop_loss_level is not None and price < setup.stop_loss_level:
-            return False, f"price ₹{price} is already below the stop loss ₹{setup.stop_loss_level}"
+        if setup.stop_loss_level is not None and price <= setup.stop_loss_level:
+            return False, f"price ₹{price} has already reached the stop loss ₹{setup.stop_loss_level}"
         if setup.target_level is not None and price >= setup.target_level:
             return False, f"price ₹{price} has already reached the target ₹{setup.target_level}"
     return True, None

@@ -681,7 +681,7 @@ def _price_for(levels: list[tuple[Decimal, int]], quantity: int) -> Optional[Dec
 
 
 def _level_reached(setup: Any, price: Decimal) -> bool:
-    return bool((setup.stop_loss_level is not None and price < setup.stop_loss_level)
+    return bool((setup.stop_loss_level is not None and price <= setup.stop_loss_level)
                 or (setup.target_level is not None and price >= setup.target_level))
 
 
@@ -690,7 +690,7 @@ def exit_price(user_id: Optional[str], leg: str, setup: Any, last_price: Decimal
 
     Angel One does not send every trade. When the last price has reached no level, the waiting orders
     may still show it: buyers for the whole quantity at the target or above (a market SELL gets that
-    price), or sellers for the whole quantity below the stop loss (the market is under it already).
+    price), or sellers for the whole quantity at the stop loss or below (the market has come down to it).
     In every other case, and always for PAPER, it is the last price."""
     try:
         if not book or setup.state.value != "POSITION_OPEN" or _level_reached(setup, last_price):
@@ -702,8 +702,8 @@ def exit_price(user_id: Optional[str], leg: str, setup: Any, last_price: Decimal
             return last_price
         quantity = max(1, int(setup.entry_quantity or 1))
         buyers, sellers = _price_for(book[0], quantity), _price_for(book[1], quantity)
-        if setup.stop_loss_level is not None and sellers is not None and sellers < setup.stop_loss_level:
-            found, what = sellers, f"sellers at ₹{sellers}, below the stop loss ₹{setup.stop_loss_level}"
+        if setup.stop_loss_level is not None and sellers is not None and sellers <= setup.stop_loss_level:
+            found, what = sellers, f"sellers at ₹{sellers}, stop loss ₹{setup.stop_loss_level}"
         elif (setup.target_level is not None and buyers is not None and buyers >= setup.target_level
               and live_resting.get(user_id, leg, "TARGET") is None):
             found, what = buyers, f"buyers at ₹{buyers}, target ₹{setup.target_level}"

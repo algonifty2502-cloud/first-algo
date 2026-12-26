@@ -112,16 +112,19 @@ def test_only_a_reached_level_changes_the_price(held):
 
     assert price(mid, book(tgt, tgt + 1)) == tgt                       # buyers pay the target
     assert price(mid, book(sl - 2, sl - 1)) == sl - 1                  # everyone sells below the stop
-    assert len(noted) == 2
+    assert price(mid, book(sl - 1, sl)) == sl                          # everyone sells at the stop itself
+    assert len(noted) == 3
     assert price(mid, book(sl - 1, tgt + 1)) == mid                    # a wide market alone says nothing
     assert price(mid, book(tgt - D("0.05"), tgt)) == mid
-    assert price(mid, book(sl - 1, sl)) == mid                         # at the stop is not below it
+    assert price(mid, book(sl - 1, sl + D("0.05"))) == mid             # one step above the stop
+    assert price(mid, book(sl - 1, sl, ask_qty=129)) == mid            # at the stop, but not the whole quantity
     assert price(mid, book(tgt, tgt + 1, bid_qty=65)) == mid           # buyers for half the quantity
     assert price(mid, book(sl - 2, sl - 1, ask_qty=129)) == mid
     assert price(tgt, book(sl - 2, sl - 1)) == tgt                     # a trade at a level always counts
     assert price(sl - 1, book(tgt, tgt + 1)) == sl - 1
     assert price(mid, None) == price(mid, ([], [])) == mid
-    assert len(noted) == 2
+    assert price(sl, book(tgt, tgt + 1)) == sl
+    assert len(noted) == 3
 
 
 def test_a_target_already_at_the_exchange_is_left_to_the_exchange(held, monkeypatch):
@@ -196,10 +199,11 @@ def test_missed_target_is_seen_and_sold_once(quotes):
     assert fake.net[SYMBOL] == 0
 
 
-def test_missed_stop_loss_is_seen_from_the_sellers(quotes):
+@pytest.mark.parametrize("below", ["0", "1"])
+def test_missed_stop_loss_is_seen_from_the_sellers(quotes, below):
     uid, eng, fake, sl, tgt, reply, asked, _noted = quotes
     fake.fill_price = sl - 1
-    reply["sell"], reply["buy"] = [(sl - 1, 650)], [(sl - 2, 650)]
+    reply["sell"], reply["buy"] = [(sl - D(below), 650)], [(sl - 2, 650)]
     _watch(uid, eng, fake)
     assert _wait_for(lambda: market_sells(fake))
     time.sleep(0.2)
