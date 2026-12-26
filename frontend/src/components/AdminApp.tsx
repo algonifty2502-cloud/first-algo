@@ -3,6 +3,7 @@ import { AdminPanel, AdminTab, Api } from './AdminPanel'
 import { GlassConfirmModal, GlassConfirmOptions } from './GlassConfirmModal'
 import { GlassToastViewport, ToastItem, ToastTone, getToastDurationMs } from './GlassToastViewport'
 import { NavIcon } from './Icons'
+import { PageGuard } from './PageGuard'
 import { ThemeSwitch } from './ThemeSwitch'
 
 const PAGES: { key: AdminTab; path: string; label: string; intro: string }[] = [
@@ -99,7 +100,7 @@ export function AdminApp({ user, api, onSignOut }: {
         </header>
         <section className="content">
           <div className="page-heading"><div><h1>{page.label}</h1><p className="subheading">{page.intro}</p></div></div>
-          <AdminPanel tab={page.key} reload={reload} api={api} onPending={setPending} confirm={setDialog} onNotice={(m) => say(m, 'success')} onError={(m) => say(m, 'error')} />
+          <PageGuard resetKey={`${page.key}-${reload}`}><AdminPanel tab={page.key} reload={reload} api={api} onPending={setPending} confirm={setDialog} onNotice={(m) => say(m, 'success')} onError={(m) => say(m, 'error')} /></PageGuard>
         </section>
       </main>
       <GlassToastViewport toasts={toasts} onDismiss={dismiss} />

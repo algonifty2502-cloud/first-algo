@@ -406,11 +406,27 @@ def pnl_history(db: Session) -> dict:
     Figures are the stored per-trade values (gross, costs, net). A "Reset Daily P&L" only re-bases
     today's Overview figure; it does not change stored trades, so it is reported separately.
     """
-    rows = list(db.scalars(
-        select(PaperTradeRecord)
-        .where(PaperTradeRecord.status == "CLOSED", PaperTradeRecord.closed_at.is_not(None))
-        .order_by(PaperTradeRecord.closed_at.desc(), PaperTradeRecord.id.desc())
-    ))
+    days, totals = trade_days(db.scalars(closed_trades()))
+    reset = _daily_pnl_reset(db)
+    return {
+        "days": days,
+        "totals": totals,
+        "today_reset": (
+            {"date": reset.session_date.isoformat(), "baseline": str(Decimal(reset.baseline).quantize(CENT, rounding=ROUND_HALF_UP))}
+            if reset is not None else None
+        ),
+    }
+
+
+def closed_trades():
+    """Closed paper trades, newest first."""
+    return (select(PaperTradeRecord)
+            .where(PaperTradeRecord.status == "CLOSED", PaperTradeRecord.closed_at.is_not(None))
+            .order_by(PaperTradeRecord.closed_at.desc(), PaperTradeRecord.id.desc()))
+
+
+def trade_days(rows) -> tuple[list[dict], dict]:
+    """(trading days with their trades, newest first; totals) of one user's closed paper trades."""
     days: dict[str, dict] = {}
     totals = {"trades": 0, "wins": 0, "losses": 0, "gross": Decimal("0"), "costs": Decimal("0"), "net": Decimal("0")}
     for tr in rows:
@@ -453,12 +469,4 @@ def pnl_history(db: Session) -> dict:
             out[key] = str(bucket[key].quantize(CENT, rounding=ROUND_HALF_UP))
         return out
 
-    reset = _daily_pnl_reset(db)
-    return {
-        "days": [_money(d) for d in days.values()],
-        "totals": _money(totals),
-        "today_reset": (
-            {"date": reset.session_date.isoformat(), "baseline": str(Decimal(reset.baseline).quantize(CENT, rounding=ROUND_HALF_UP))}
-            if reset is not None else None
-        ),
-    }
+    return [_money(d) for d in days.values()], _money(totals)

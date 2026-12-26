@@ -6,6 +6,7 @@ own pages, on a session that belongs to them. Broker keys, passwords and the str
 """
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -27,7 +28,7 @@ from app.auth.models import AuthSessionRecord, SignupRequestRecord, UserRecord
 logger = logging.getLogger(__name__)
 
 RESULTS_SECONDS = 20.0  # a user's trade history is worked out again after this long
-_RESULTS: dict[str, tuple[float, dict[str, dict[str, dict]]]] = {}
+_RESULTS: Optional[tuple[float, dict[str, dict[str, dict[str, dict]]]]] = None
 _RESULTS_LOCK = threading.Lock()
 _SUM = ("trades", "wins", "losses", "gross", "costs", "net")
 _MONEY = ("gross", "costs", "net")
@@ -71,9 +72,11 @@ def list_requests() -> list[dict[str, Any]]:
         return [request_row(r, names) for r in (*waiting, *done)]
 
 
-def pending_count() -> int:
-    with everyone() as s:
-        return int(s.scalar(select(func.count(SignupRequestRecord.id)).where(SignupRequestRecord.status == "pending")) or 0)
+def pending_count(s: Optional[Session] = None) -> int:
+    if s is None:
+        with everyone() as own:
+            return pending_count(own)
+    return int(s.scalar(select(func.count(SignupRequestRecord.id)).where(SignupRequestRecord.status == "pending")) or 0)
 
 
 def decide(request_id: str, admin: UserRecord, approve: bool) -> dict[str, Any]:
@@ -121,23 +124,28 @@ def _plain(total: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def results(user_id: str) -> dict[str, dict[str, dict]]:
-    """{"PAPER": {day: figures and trades}, "LIVE": {...}}, as on the user's own P&L history."""
+def results(s: Session) -> dict[str, dict[str, dict[str, dict]]]:
+    """{user id: {"PAPER": {day: figures and trades}, "LIVE": {...}}}, as on each user's own P&L history.
+    Read for everyone at once, so it takes two queries however many users there are."""
+    global _RESULTS
     with _RESULTS_LOCK:
-        hit = _RESULTS.get(user_id)
+        hit = _RESULTS
     if hit is not None and time.monotonic() - hit[0] < RESULTS_SECONDS:
         return hit[1]
     from app.live_account import history
-    from app.live_account.service import today_ist
-    from app.portfolio.service import pnl_history
+    from app.portfolio.service import closed_trades, trade_days
 
-    with app_db.SessionLocal() as s:
-        s.info["user_id"] = user_id
-        paper = pnl_history(s)["days"]
-    live = history.pnl_history(user_id, [], today_ist())["days"]
-    out = {"PAPER": {d["date"]: d for d in paper}, "LIVE": {d["date"]: d for d in live}}
+    paper: dict[str, list] = {}
+    for t in s.scalars(closed_trades()):
+        paper.setdefault(t.user_id or "", []).append(t)
+    books: dict[str, dict[str, list]] = {}
+    for r in s.scalars(select(history.LiveOrderBookRecord)):
+        books.setdefault(r.user_id or "", {})[r.day] = history.trades_from_orders(json.loads(r.rows_json))
+    out = {uid: {"PAPER": {d["date"]: d for d in trade_days(paper.get(uid, []))[0]},
+                 "LIVE": {d["date"]: d for d in history.trade_days(books.get(uid, {}))[0]}}
+           for uid in {*paper, *books}}
     with _RESULTS_LOCK:
-        _RESULTS[user_id] = (time.monotonic(), out)
+        _RESULTS = (time.monotonic(), out)
     return out
 
 
@@ -152,7 +160,8 @@ MAX_TRADES = 500
 
 def overview(mode: str, days: int, user_id: Optional[str] = None, day: Optional[str] = None) -> dict[str, Any]:
     """The results of one user or of all together: of one `day`, else of the last `days` (0 = all time)."""
-    everybody = list_users()
+    with everyone() as s:
+        everybody, history, waiting = list_users(s), results(s), pending_count(s)
     chosen = next((u for u in everybody if u["id"] == user_id), None) if user_id else None
     if user_id and chosen is None:
         raise HTTPException(status_code=404, detail="This user does not exist.")
@@ -163,7 +172,7 @@ def overview(mode: str, days: int, user_id: Optional[str] = None, day: Optional[
     people, trades = [], []
     for u in [chosen] if chosen else everybody:
         mine: dict[str, Any] = {}
-        for date, d in results(u["id"])[mode].items():
+        for date, d in history.get(u["id"], {}).get(mode, {}).items():
             if date == day if day else date >= first:
                 for bucket in (mine, total, per_day.setdefault(date, {})):
                     _add(bucket, d)
@@ -180,7 +189,7 @@ def overview(mode: str, days: int, user_id: Optional[str] = None, day: Optional[
                   "signed_in": sum(u["devices"] > 0 for u in users),
                   "algo_running": sum(u["algo_running"] for u in users), "live": sum(u["mode"] == "LIVE" for u in users),
                   "open_positions": sum(u["open_positions"] for u in users)},
-        "pending_requests": pending_count(),
+        "pending_requests": waiting,
         "result": _plain(total),
         "daily": [{"date": d, **_plain(per_day[d])} for d in sorted(per_day)],
         "people": people,
@@ -192,21 +201,23 @@ def overview(mode: str, days: int, user_id: Optional[str] = None, day: Optional[
 # ------------------------------------------------------------------ users
 
 
-def list_users() -> list[dict[str, Any]]:
+def list_users(s: Optional[Session] = None) -> list[dict[str, Any]]:
+    if s is None:
+        with everyone() as own:
+            return list_users(own)
     from app.broker.models import BrokerAccountConfigRecord as Broker
     from app.execution.live_state import real_exposure
     from app.execution.models import PaperPositionRecord
     from app.strategy.algo_state import AlgoRunStateRecord
 
     now = datetime.now(timezone.utc)
-    with everyone() as s:
-        users = list(s.scalars(_real_users().order_by(UserRecord.created_at)))
-        running = set(s.scalars(select(AlgoRunStateRecord.user_id).where(AlgoRunStateRecord.running.is_(True))))
-        brokers = {b.user_id: b for b in s.scalars(select(Broker).where(Broker.is_active_route.is_(True)))}
-        paper = dict(s.execute(select(PaperPositionRecord.user_id, func.count()).where(PaperPositionRecord.status == "OPEN")
-                               .group_by(PaperPositionRecord.user_id)).all())
-        devices = dict(s.execute(select(AuthSessionRecord.user_id, func.count()).where(
-            AuthSessionRecord.revoked_at.is_(None), AuthSessionRecord.expires_at > now).group_by(AuthSessionRecord.user_id)).all())
+    users = list(s.scalars(_real_users().order_by(UserRecord.created_at)))
+    running = set(s.scalars(select(AlgoRunStateRecord.user_id).where(AlgoRunStateRecord.running.is_(True))))
+    brokers = {b.user_id: b for b in s.scalars(select(Broker).where(Broker.is_active_route.is_(True)))}
+    paper = dict(s.execute(select(PaperPositionRecord.user_id, func.count()).where(PaperPositionRecord.status == "OPEN")
+                           .group_by(PaperPositionRecord.user_id)).all())
+    devices = dict(s.execute(select(AuthSessionRecord.user_id, func.count()).where(
+        AuthSessionRecord.revoked_at.is_(None), AuthSessionRecord.expires_at > now).group_by(AuthSessionRecord.user_id)).all())
     out = []
     for u in users:
         b = brokers.get(u.id)
@@ -226,17 +237,20 @@ def list_users() -> list[dict[str, Any]]:
 
 
 def user_detail(user_id: str) -> dict[str, Any]:
-    user = next((u for u in list_users() if u["id"] == user_id), None)
-    if user is None:
-        raise HTTPException(status_code=404, detail="This user does not exist.")
+    with everyone() as s:
+        user = next((u for u in list_users(s) if u["id"] == user_id), None)
+        if user is None:
+            raise HTTPException(status_code=404, detail="This user does not exist.")
+        mine, recent = results(s).get(user_id, {}), activity(user_id=user_id, limit=30, s=s)
     modes = {}
-    for mode, days in results(user_id).items():
+    for mode in ("PAPER", "LIVE"):
+        days = mine.get(mode, {})
         total: dict[str, Any] = {}
         for d in days.values():
             _add(total, d)
         trades = [t for date in sorted(days, reverse=True) for t in days[date]["items"]][:20]
         modes[mode] = {"total": _plain(total), "trades": trades}
-    return {"user": user, "results": modes, "activity": activity(user_id=user_id, limit=30)}
+    return {"user": user, "results": modes, "activity": recent}
 
 
 def _target(s: Session, user_id: str, admin: UserRecord) -> UserRecord:
@@ -290,13 +304,16 @@ def sign_out_everywhere(user_id: str, admin: UserRecord) -> int:
 # ------------------------------------------------------------------ activity
 
 
-def activity(user_id: Optional[str] = None, severity: Optional[str] = None, limit: int = 100) -> list[dict[str, Any]]:
+def activity(user_id: Optional[str] = None, severity: Optional[str] = None, limit: int = 100,
+             s: Optional[Session] = None) -> list[dict[str, Any]]:
+    if s is None:
+        with everyone() as own:
+            return activity(user_id, severity, limit, own)
     stmt = select(SystemLogRecord, UserRecord.full_name).outerjoin(UserRecord, UserRecord.id == SystemLogRecord.user_id)
     if user_id:
         stmt = stmt.where(SystemLogRecord.user_id == user_id)
     if severity:
         stmt = stmt.where(SystemLogRecord.severity == severity)
-    with everyone() as s:
-        rows = s.execute(stmt.order_by(SystemLogRecord.created_at.desc(), SystemLogRecord.id.desc()).limit(limit)).all()
+    rows = s.execute(stmt.order_by(SystemLogRecord.created_at.desc(), SystemLogRecord.id.desc()).limit(limit)).all()
     return [{"id": r.id, "at": _iso(r.created_at), "user": name, "severity": r.severity, "category": r.category,
              "event": r.event, "message": r.message, "instrument": r.instrument_identifier} for r, name in rows]

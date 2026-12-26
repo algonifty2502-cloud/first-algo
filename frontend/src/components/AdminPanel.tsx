@@ -43,6 +43,21 @@ const fullDay = (date: string) => new Date(`${date}T00:00:00Z`).toLocaleDateStri
 const clock = (iso: string | null) => (iso ? new Date(iso).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' }) : '—')
 const text = (reason: unknown) => (reason instanceof Error ? reason.message : 'The server did not answer. Try again.')
 const count = (trades: number) => `${trades} trade${trades === 1 ? '' : 's'}`
+/** An answer in which something is missing (an older server) still gives a page, with what there is. */
+const NOTHING: Result = { trades: 0, wins: 0, losses: 0, gross: '0', costs: '0', net: '0', win_rate: null }
+const complete = (o: Partial<Overview>): Overview => ({
+  users: { total: 0, blocked: 0, signed_in: 0, algo_running: 0, live: 0, open_positions: 0, ...o.users },
+  pending_requests: o.pending_requests ?? 0,
+  result: { ...NOTHING, ...o.result },
+  daily: o.daily ?? [],
+  people: o.people ?? [],
+  choices: o.choices ?? (o.people ?? []).map(({ id, full_name, client_id }) => ({ id, full_name, client_id })),
+  user: o.user ?? null,
+  trades: o.trades ?? [],
+  trades_left_out: o.trades_left_out ?? 0,
+})
+/** Figures together with the choices they belong to, so a heading never names other figures. */
+type Shown = { key: string; mode: Mode; period: number | 'day'; day: string; data: Overview }
 const PERIODS = [{ value: 1, label: 'Today' }, { value: 7, label: 'Last 7 days' }, { value: 30, label: 'Last 30 days' }, { value: 90, label: 'Last 90 days' }, { value: 0, label: 'All time' }, { value: 'day', label: 'One day…' }]
 const MAX_BARS = 60
 const istToday = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
@@ -88,14 +103,14 @@ function DayBars({ days }: { days: Overview['daily'] }) {
 function ActivityTable({ rows, withUser }: { rows: Activity[]; withUser: boolean }) {
   if (!rows.length) return <p className="day-read">Nothing to show.</p>
   return (
-    <div className="table-wrap"><table>
+    <div className="table-wrap activity-table"><table>
       <thead><tr><th>Time</th>{withUser && <th>User</th>}<th>Level</th><th>What happened</th></tr></thead>
       <tbody>{rows.map((r) => (
         <tr key={r.id}>
           <td>{when(r.at)}</td>
           {withUser && <td>{r.user ?? 'System'}</td>}
           <td><span className={`status-badge ${r.severity === 'ERROR' ? 'rejected' : r.severity === 'WARNING' ? 'warning' : ''}`}>{r.severity}</span></td>
-          <td style={{ whiteSpace: 'normal', minWidth: 260 }}>{r.message}<span className="admin-sub">{r.event.replaceAll('_', ' ')}{r.instrument ? ` · ${r.instrument}` : ''}</span></td>
+          <td className="activity-text">{r.message}<span className="admin-sub">{r.event.replaceAll('_', ' ')}{r.instrument ? ` · ${r.instrument}` : ''}</span></td>
         </tr>
       ))}</tbody>
     </table></div>
@@ -130,6 +145,7 @@ function DayTable({ overview, openFirst }: { overview: Overview; openFirst: bool
                   <td className="num">{rupees(t.gross)}</td><td className="num">{rupees(t.costs)}</td><td className={`num ${tone(t.net)}`}>{rupees(t.net)}</td>
                 </tr>
               ))}
+              {open && !overview.trades.some((t) => t.date === d.date) && <tr className="day-trade"><td colSpan={7}>The single trades of this day are not in this list. Choose “One day…” above to see them.</td></tr>}
             </Fragment>
           )
         })}</tbody>
@@ -156,7 +172,7 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
   const [period, setPeriod] = useState<number | 'day'>(30)
   const [day, setDay] = useState(istToday)
   const [who, setWho] = useState('')
-  const [overview, setOverview] = useState<Overview | null>(null)
+  const [shown, setShown] = useState<Shown | null>(null)
   const [requests, setRequests] = useState<AccountRequest[] | null>(null)
   const [users, setUsers] = useState<AdminUser[] | null>(null)
   const [activity, setActivity] = useState<Activity[] | null>(null)
@@ -164,10 +180,14 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
   const [severity, setSeverity] = useState('')
   const [search, setSearch] = useState('')
   const [detail, setDetail] = useState<UserDetail | null>(null)
+  const [opening, setOpening] = useState<{ id: string; name: string } | null>(null)
+  const openingId = useRef('')
   const [detailMode, setDetailMode] = useState<Mode>('PAPER')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
   const latest = useRef(0)
+
+  const wanted = [mode, period, period === 'day' ? day : '', who].join('|')
 
   const load = useCallback(async () => {
     const run = ++latest.current
@@ -178,8 +198,8 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
         if (period === 'day') query.set('day', day)
         else query.set('days', String(period))
         if (who) query.set('user_id', who)
-        const o = await api<Overview>(`/api/v1/admin/overview?${query}`)
-        if (mine()) { setOverview(o); onPending(o.pending_requests) }
+        const o = complete(await api<Partial<Overview>>(`/api/v1/admin/overview?${query}`))
+        if (mine()) { setShown({ key: wanted, mode, period, day, data: o }); onPending(o.pending_requests) }
       } else if (tab === 'requests') {
         const r = await api<AccountRequest[]>('/api/v1/admin/requests')
         if (mine()) { setRequests(r); onPending(r.filter((x) => x.status === 'pending').length) }
@@ -197,9 +217,10 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
     } catch (reason) {
       if (mine()) setError(text(reason))
     }
-  }, [api, tab, mode, period, day, who, activityUser, severity, onPending])
+  }, [api, tab, mode, period, day, who, wanted, activityUser, severity, onPending])
 
   useEffect(() => {
+    setError('')
     void load()
     const iv = setInterval(() => void load(), 20000)
     return () => { clearInterval(iv); latest.current += 1 }
@@ -235,17 +256,26 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
     onConfirm: () => void act(u.id, `/api/v1/admin/users/${u.id}/sign-out`, `${u.full_name} is signed out on every device.`),
   })
 
-  async function open(id: string) {
-    setBusy(`open-${id}`)
+  async function open(id: string, name: string) {
+    openingId.current = id
+    setDetail(null)
+    setOpening({ id, name })
     try {
       const d = await api<UserDetail>(`/api/v1/admin/users/${id}`)
+      if (openingId.current !== id) return  // closed, or another user was opened meanwhile
       setDetailMode(d.user.mode)
       setDetail(d)
     } catch (reason) {
+      if (openingId.current !== id) return
+      closeUser()
       onError(text(reason))
-    } finally {
-      setBusy('')
     }
+  }
+
+  function closeUser() {
+    openingId.current = ''
+    setOpening(null)
+    setDetail(null)
   }
 
   const modeTabs = (value: Mode, change: (m: Mode) => void) => (
@@ -257,6 +287,8 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
   const decided = requests?.filter((r) => r.status !== 'pending') ?? []
   const found = users?.filter((u) => `${u.full_name} ${u.client_id} ${u.email}`.toLowerCase().includes(search.trim().toLowerCase())) ?? []
   const loading = <p className="day-read">Loading…</p>
+  const overview = shown?.data ?? null
+  const outdated = !!shown && shown.key !== wanted
 
   return (
     <div className="admin-page">
@@ -266,6 +298,7 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
             <GlassSelect value={who} onChange={setWho} ariaLabel="User" minMenuWidth={200} options={[{ value: '', label: 'All users' }, ...(overview?.choices ?? []).map((u) => ({ value: u.id, label: `${u.full_name} · ${u.client_id}` }))]} />
             {modeTabs(mode, setMode)}
             <GlassSelect value={period} onChange={(v) => setPeriod(v === 'day' ? 'day' : Number(v))} ariaLabel="Period" options={PERIODS} minMenuWidth={150} />
+            {outdated && !error && <span className="admin-loading" role="status">Loading…</span>}
             {period === 'day' && <label className="field"><input type="date" aria-label="Day" value={day} max={istToday()} onChange={(e) => e.target.value && setDay(e.target.value)} /></label>}
           </div>
         )}
@@ -280,7 +313,7 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
 
       {error && <p className="auth-error" role="alert">{error}</p>}
 
-      {tab === 'overview' && (overview ? <>
+      {tab === 'overview' && (shown && overview ? <div className={outdated ? 'admin-outdated' : undefined} aria-busy={outdated}>
         {overview.user ? (
           <section className="admin-tiles" aria-label={`${overview.user.full_name} right now`}>
             <Tile label="ALGO" value={overview.user.algo_running ? 'Running' : 'Stopped'} detail={overview.user.is_active ? 'right now' : 'account is blocked'} needsYou={!overview.user.is_active} />
@@ -300,11 +333,11 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
         )}
         <section className="panel full-panel">
           <div className="panel-head">
-            <div><span className="eyebrow">{overview.user ? `${overview.user.full_name.toUpperCase()} · ` : ''}{mode === 'LIVE' ? 'LIVE TRADES' : 'PAPER TRADES'} · {period === 'day' ? dayName(day).toUpperCase() : PERIODS.find((p) => p.value === period)?.label.toUpperCase()}</span><h2>Net result <span className={tone(overview.result.net)}>{rupees(overview.result.net)}</span></h2></div>
+            <div><span className="eyebrow">{overview.user ? `${overview.user.full_name.toUpperCase()} · ` : ''}{shown.mode === 'LIVE' ? 'LIVE TRADES' : 'PAPER TRADES'} · {shown.period === 'day' ? dayName(shown.day).toUpperCase() : PERIODS.find((p) => p.value === shown.period)?.label.toUpperCase()}</span><h2>Net result <span className={tone(overview.result.net)}>{rupees(overview.result.net)}</span></h2></div>
             <span className="tag">{count(overview.result.trades).toUpperCase()}{overview.result.win_rate == null ? '' : ` · ${overview.result.win_rate}% WON`}</span>
           </div>
-          <p className="subheading">Gross {rupees(overview.result.gross)} − charges {rupees(overview.result.costs)}{overview.user ? '' : ', all users together'}{period === 'day' ? '' : ', per trading day'}.</p>
-          {period !== 'day' && <DayBars key={`${mode}-${period}-${who}`} days={overview.daily} />}
+          <p className="subheading">Gross {rupees(overview.result.gross)}, charges {rupees(overview.result.costs)}{overview.user ? '' : ', all users together'}.</p>
+          {shown.period !== 'day' ? <DayBars key={shown.key} days={overview.daily} /> : !overview.result.trades && <p className="day-read">No closed {shown.mode === 'LIVE' ? 'live' : 'paper'} trades on {fullDay(shown.day)}.</p>}
         </section>
         {!overview.user && <section className="panel full-panel">
           <div className="panel-head"><h2>Result per user</h2></div>
@@ -322,8 +355,8 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
             ))}</tbody>
           </table></div>
         </section>}
-        <DayTable key={`table-${mode}-${period}-${day}-${who}`} overview={overview} openFirst={period === 'day'} />
-      </> : !error && loading)}
+        <DayTable key={`table-${shown.key}`} overview={overview} openFirst={shown.period === 'day'} />
+      </div> : !error && loading)}
 
       {tab === 'requests' && (requests ? <>
         <section className="panel full-panel">
@@ -357,7 +390,7 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
           <thead><tr><th>User</th><th>Email</th><th>Account</th><th>Algo</th><th>Broker</th><th className="num">Open</th><th>Last sign-in</th><th>Actions</th></tr></thead>
           <tbody>{found.map((u) => (
             <tr key={u.id}>
-              <td><button type="button" className="text-action" disabled={busy === `open-${u.id}`} onClick={() => void open(u.id)}>{u.full_name}</button><span className="admin-sub">{u.client_id}</span></td>
+              <td><button type="button" className="text-action" onClick={() => void open(u.id, u.full_name)}>{u.full_name}</button><span className="admin-sub">{u.client_id}</span></td>
               <td>{u.email}</td>
               <td><span className={`status-badge ${u.is_active ? 'filled' : 'rejected'}`}>{u.role === 'admin' ? 'ADMIN' : u.is_active ? 'ACTIVE' : 'BLOCKED'}</span></td>
               <td>{u.algo_running ? 'Running' : 'Stopped'}<span className="admin-sub">{u.mode === 'LIVE' ? 'Live money' : 'Paper'}</span></td>
@@ -380,7 +413,8 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
         <ActivityTable rows={activity} withUser />
       </section> : !error && loading)}
 
-      <GlassFormModal open={!!detail} eyebrow={detail ? `USER · ${detail.user.client_id}` : ''} title={detail?.user.full_name ?? ''} onClose={() => setDetail(null)} className="admin-user-modal">
+      <GlassFormModal open={!!opening} eyebrow={detail ? `USER · ${detail.user.client_id}` : 'USER'} title={detail?.user.full_name ?? opening?.name ?? ''} onClose={closeUser} className="admin-user-modal">
+        {!detail && loading}
         {detail && <>
           <div className="admin-facts">
             <span>Email<strong>{detail.user.email}</strong></span>

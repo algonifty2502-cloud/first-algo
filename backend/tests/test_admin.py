@@ -26,7 +26,7 @@ def world(monkeypatch):
         app.include_router(admin_routes.router)
     monkeypatch.setattr(auth, "_rate_limit", lambda *a, **k: None)
     monkeypatch.setattr(auth.settings, "signup_needs_approval", False)
-    service._RESULTS.clear()
+    service._RESULTS = None
     boss = _client(app)
     _signup(boss, "BOSS", "boss@example.com")
     with factory() as s:
@@ -35,7 +35,7 @@ def world(monkeypatch):
     assert _login(boss, "BOSS").status_code == 200
     monkeypatch.setattr(auth.settings, "signup_needs_approval", True)
     yield app, factory, boss
-    service._RESULTS.clear()
+    service._RESULTS = None
     engine.dispose()
 
 
@@ -258,3 +258,39 @@ def test_make_admin_creates_promotes_and_refuses(world, monkeypatch, capsys):
             run("NEWBIE", *typed, passwords=passwords)
         assert why in str(stop.value) and passwords[0] not in str(stop.value)
     assert "NEWBIE" not in {u["client_id"] for u in boss.get("/api/v1/admin/users").json()}
+
+
+def test_results_match_every_users_own_history_with_few_queries(world, monkeypatch):
+    from sqlalchemy import event
+
+    from app.live_account import history
+    from app.portfolio.service import pnl_history
+
+    app, factory, boss = world
+    ids = [_member(app, boss, f"USER{i}", f"user{i}@example.com")[1] for i in range(4)]
+    for i, uid in enumerate(ids[:3]):
+        for ago in (0, 0, 3):
+            _trade(factory, uid, str(100 * i - 150 + ago), ago)
+    book = [{"orderid": f"o{k}", "tradingsymbol": "NIFTY29DEC2625500CE", "transactiontype": side, "quantity": "65", "filledshares": "65",
+             "averageprice": price, "status": "complete", "ordertype": "MARKET", "producttype": "INTRADAY",
+             "updatetime": f"24-Dec-2026 10:0{k}:00"} for k, (side, price) in enumerate((("BUY", 50), ("SELL", 55), ("BUY", 60), ("SELL", 58)))]
+    with factory() as s:
+        s.add(history.LiveOrderBookRecord(user_id=ids[1], day="2026-12-24", rows_json=json.dumps(book)))
+        s.commit()
+    service._RESULTS = None
+    counted = []
+    engine = factory.kw["bind"]
+    event.listen(engine, "before_cursor_execute", lambda *a: counted.append(a[2]))
+    got = service.overview("PAPER", 0)
+    assert len(counted) <= 9  # not more with every further user
+    assert len(got["people"]) == 4
+    monkeypatch.setattr("app.db.SessionLocal", factory)
+    for uid in ids:
+        with factory() as s:
+            s.info["user_id"] = uid
+            own = pnl_history(s)
+        assert service.overview("PAPER", 0, uid)["result"]["net"] == own["totals"]["net"]
+        live = history.pnl_history(uid, [], "2026-12-26")
+        assert service.overview("LIVE", 0, uid)["result"]["net"] == live["totals"]["net"]
+        assert [d["date"] for d in service.overview("LIVE", 0, uid)["daily"]] == [d["date"] for d in live["days"]]
+    assert service.overview("LIVE", 0, ids[1])["result"]["trades"] == 2

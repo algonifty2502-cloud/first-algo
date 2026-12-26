@@ -1910,13 +1910,14 @@ th.num {
 }
 
 .glass-modal-card.glass-form-modal.admin-user-modal {
+  background: rgb(var(--surface-rgb)) !important;  /* a long list: nothing may shine through */
   width: min(900px, calc(100vw - 24px));
   max-width: none;
 }
 
 .admin-facts {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
   gap: 12px;
   margin: 14px 0;
 }
@@ -1929,6 +1930,59 @@ th.num {
 .admin-facts strong {
   display: block;
   color: var(--text-primary);
-  font-size: 15px;
+  font-size: 14px;
   overflow-wrap: anywhere;
+}
+
+.admin-outdated {
+  opacity: 0.4;
+  pointer-events: none;
+}
+
+.admin-bar .admin-actions > .admin-loading {
+  width: auto;
+  color: var(--text-secondary);
+}
+
+.activity-text {
+  min-width: 260px;
+  white-space: normal;
+}
+
+/* On a phone each event is one block, so the message is seen without scrolling sideways. */
+@media (max-width: 760px) {
+  .activity-table thead {
+    display: none;
+  }
+
+  .activity-table tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+    padding: 12px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .activity-table td {
+    padding: 0;
+    border: 0;
+    font-size: 13px;
+  }
+
+  .activity-table td.activity-text {
+    flex: 1 0 100%;
+    min-width: 0;
+    font-size: 15px;
+    overflow-wrap: anywhere;
+  }
+
+  .activity-table table {
+    display: block;
+    min-width: 0;
+  }
+
+  .activity-table tbody {
+    display: block;
+  }
 }

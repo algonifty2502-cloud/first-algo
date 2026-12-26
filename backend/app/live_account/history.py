@@ -388,6 +388,12 @@ def pnl_history(user_id: Optional[str], today_trades: list[dict[str, Any]], toda
     per_day = {d: trades_from_orders(rows) for d, rows in stored_days(user_id).items()}
     if today_trades or today not in per_day:
         per_day[today] = today_trades
+    days, totals = trade_days(per_day)
+    return {"days": days, "totals": totals, "today_reset": None}
+
+
+def trade_days(per_day: dict[str, list[dict[str, Any]]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """(trading days with their trades, newest first; totals) of {day: trades}."""
     totals = {"trades": 0, "wins": 0, "losses": 0, "gross": Decimal("0"), "costs": Decimal("0"), "net": Decimal("0")}
     days: list[dict[str, Any]] = []
 
@@ -416,4 +422,4 @@ def pnl_history(user_id: Optional[str], today_trades: list[dict[str, Any]], toda
                 "exit_reason": t["exit_reason"], "opened_at": t["opened_at"], "closed_at": t["closed_at"],
             })
         days.append(money(b))
-    return {"days": days, "totals": money(totals), "today_reset": None}
+    return days, money(totals)
