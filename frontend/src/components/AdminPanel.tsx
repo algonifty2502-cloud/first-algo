@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { GlassConfirmOptions } from './GlassConfirmModal'
 import { GlassFormModal } from './GlassFormModal'
 import { GlassSelect } from './GlassSelect'
@@ -13,6 +13,11 @@ type Overview = {
   result: Result
   daily: (Result & { date: string })[]
   people: (Result & { id: string; full_name: string; client_id: string })[]
+  choices: { id: string; full_name: string; client_id: string }[]
+  /** The chosen user; null while all users are shown together. */
+  user: AdminUser | null
+  trades: (Trade & { date: string; user: string; gross: string; costs: string })[]
+  trades_left_out: number
 }
 type AccountRequest = {
   id: string; full_name: string; client_id: string; email: string; status: 'pending' | 'approved' | 'rejected'
@@ -23,7 +28,7 @@ type AdminUser = {
   created_at: string; last_login_at: string | null; devices: number; algo_running: boolean; mode: Mode
   broker: 'connected' | 'expired' | null; broker_name: string | null; open_positions: number
 }
-type Trade = { id: number; instrument: string; quantity: number; entry_price: string; exit_price: string | null; net: string; exit_reason: string | null; closed_at: string }
+type Trade = { id: number; instrument: string; quantity: number; entry_price: string; exit_price: string | null; net: string; exit_reason: string | null; opened_at: string | null; closed_at: string }
 type Activity = { id: number; at: string; user: string | null; severity: 'INFO' | 'WARNING' | 'ERROR'; category: string; event: string; message: string; instrument: string | null }
 type UserDetail = { user: AdminUser; results: Record<Mode, { total: Result; trades: Trade[] }>; activity: Activity[] }
 
@@ -34,10 +39,13 @@ const rupees = (value: string) => {
 const tone = (value: string) => (Number(value) > 0 ? 'gain' : Number(value) < 0 ? 'loss' : '')
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata' }) : 'Never')
 const dayName = (date: string) => new Date(`${date}T00:00:00Z`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' })
+const fullDay = (date: string) => new Date(`${date}T00:00:00Z`).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' })
+const clock = (iso: string | null) => (iso ? new Date(iso).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' }) : '—')
 const text = (reason: unknown) => (reason instanceof Error ? reason.message : 'The server did not answer. Try again.')
 const count = (trades: number) => `${trades} trade${trades === 1 ? '' : 's'}`
-const PERIODS = [{ value: 1, label: 'Today' }, { value: 7, label: 'Last 7 days' }, { value: 30, label: 'Last 30 days' }, { value: 90, label: 'Last 90 days' }, { value: 0, label: 'All time' }]
+const PERIODS = [{ value: 1, label: 'Today' }, { value: 7, label: 'Last 7 days' }, { value: 30, label: 'Last 30 days' }, { value: 90, label: 'Last 90 days' }, { value: 0, label: 'All time' }, { value: 'day', label: 'One day…' }]
 const MAX_BARS = 60
+const istToday = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
 
 function Tile({ label, value, detail, needsYou = false }: { label: string; value: string | number; detail: string; needsYou?: boolean }) {
   return <article className="metric-card"><span className="metric-top">{label}</span><strong style={needsYou ? { color: 'var(--warn-ink)' } : undefined}>{value}</strong><small>{detail}</small></article>
@@ -94,6 +102,43 @@ function ActivityTable({ rows, withUser }: { rows: Activity[]; withUser: boolean
   )
 }
 
+/** One row per trading day, newest first; a day opens to show its trades. */
+function DayTable({ overview, openFirst }: { overview: Overview; openFirst: boolean }) {
+  const [opened, setOpened] = useState<string | null>(null)
+  const days = overview.daily.slice().reverse()
+  if (!days.length) return null
+  const current = opened ?? (openFirst ? days[0].date : '')
+  return (
+    <section className="panel full-panel">
+      <div className="panel-head"><div><h2>Day by day</h2><p className="subheading">Open a day to see its trades.</p></div></div>
+      <div className="table-wrap"><table>
+        <thead><tr><th>Day</th><th className="num">Trades</th><th className="num">Won</th><th className="num">Lost</th><th className="num">Gross</th><th className="num">Charges</th><th className="num">Net</th></tr></thead>
+        <tbody>{days.map((d) => {
+          const open = d.date === current
+          return (
+            <Fragment key={d.date}>
+              <tr>
+                <td><button type="button" className="text-action" aria-expanded={open} onClick={() => setOpened(open ? '' : d.date)}>{open ? '▾' : '▸'} {fullDay(d.date)}</button></td>
+                <td className="num">{d.trades}</td><td className="num">{d.wins}</td><td className="num">{d.losses}</td>
+                <td className="num">{rupees(d.gross)}</td><td className="num">{rupees(d.costs)}</td>
+                <td className={`num ${tone(d.net)}`}><strong>{rupees(d.net)}</strong></td>
+              </tr>
+              {open && overview.trades.filter((t) => t.date === d.date).map((t) => (
+                <tr key={`${t.user}-${t.id}`} className="day-trade">
+                  <td colSpan={2}>{t.instrument}<span className="admin-sub">{overview.user ? '' : `${t.user} · `}{clock(t.opened_at)} to {clock(t.closed_at)}{t.exit_reason ? ` · ${t.exit_reason.replaceAll('_', ' ').toLowerCase()}` : ''}</span></td>
+                  <td className="num" colSpan={2}>{t.quantity} qty<span className="admin-sub">{rupees(t.entry_price)} → {t.exit_price ? rupees(t.exit_price) : '—'}</span></td>
+                  <td className="num">{rupees(t.gross)}</td><td className="num">{rupees(t.costs)}</td><td className={`num ${tone(t.net)}`}>{rupees(t.net)}</td>
+                </tr>
+              ))}
+            </Fragment>
+          )
+        })}</tbody>
+      </table></div>
+      {overview.trades_left_out > 0 && <p className="day-read">Single trades are listed for the newest {overview.trades.length}. Choose a shorter period or one day for older ones.</p>}
+    </section>
+  )
+}
+
 const brokerText = (u: AdminUser) => (u.broker === 'connected' ? 'Connected' : u.broker === 'expired' ? 'Login expired' : 'Not connected')
 
 /** The content of one admin page. */
@@ -108,7 +153,9 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
   onError: (message: string) => void
 }) {
   const [mode, setMode] = useState<Mode>('PAPER')
-  const [days, setDays] = useState(30)
+  const [period, setPeriod] = useState<number | 'day'>(30)
+  const [day, setDay] = useState(istToday)
+  const [who, setWho] = useState('')
   const [overview, setOverview] = useState<Overview | null>(null)
   const [requests, setRequests] = useState<AccountRequest[] | null>(null)
   const [users, setUsers] = useState<AdminUser[] | null>(null)
@@ -127,7 +174,11 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
     const mine = () => run === latest.current
     try {
       if (tab === 'overview') {
-        const o = await api<Overview>(`/api/v1/admin/overview?mode=${mode}&days=${days}`)
+        const query = new URLSearchParams({ mode })
+        if (period === 'day') query.set('day', day)
+        else query.set('days', String(period))
+        if (who) query.set('user_id', who)
+        const o = await api<Overview>(`/api/v1/admin/overview?${query}`)
         if (mine()) { setOverview(o); onPending(o.pending_requests) }
       } else if (tab === 'requests') {
         const r = await api<AccountRequest[]>('/api/v1/admin/requests')
@@ -146,7 +197,7 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
     } catch (reason) {
       if (mine()) setError(text(reason))
     }
-  }, [api, tab, mode, days, activityUser, severity, onPending])
+  }, [api, tab, mode, period, day, who, activityUser, severity, onPending])
 
   useEffect(() => {
     void load()
@@ -212,8 +263,10 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
       {tab !== 'requests' && <div className="admin-bar">
         {tab === 'overview' && (
           <div className="admin-actions">
+            <GlassSelect value={who} onChange={setWho} ariaLabel="User" minMenuWidth={200} options={[{ value: '', label: 'All users' }, ...(overview?.choices ?? []).map((u) => ({ value: u.id, label: `${u.full_name} · ${u.client_id}` }))]} />
             {modeTabs(mode, setMode)}
-            <GlassSelect value={days} onChange={(v) => setDays(Number(v))} ariaLabel="Period" options={PERIODS} minMenuWidth={150} />
+            <GlassSelect value={period} onChange={(v) => setPeriod(v === 'day' ? 'day' : Number(v))} ariaLabel="Period" options={PERIODS} minMenuWidth={150} />
+            {period === 'day' && <label className="field"><input type="date" aria-label="Day" value={day} max={istToday()} onChange={(e) => e.target.value && setDay(e.target.value)} /></label>}
           </div>
         )}
         {tab === 'users' && <label className="field"><input type="search" placeholder="Search name, client ID or email" aria-label="Search users" value={search} onChange={(e) => setSearch(e.target.value)} /></label>}
@@ -228,28 +281,38 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
       {error && <p className="auth-error" role="alert">{error}</p>}
 
       {tab === 'overview' && (overview ? <>
-        <section className="admin-tiles" aria-label="Right now">
-          <Tile label="WAITING REQUESTS" value={overview.pending_requests} detail={overview.pending_requests ? 'Approve or reject in Requests' : 'Nothing to decide'} needsYou={overview.pending_requests > 0} />
-          <Tile label="USERS" value={overview.users.total} detail={`${overview.users.signed_in} signed in now${overview.users.blocked ? ` · ${overview.users.blocked} blocked` : ''}`} />
-          <Tile label="ALGOS RUNNING" value={overview.users.algo_running} detail={`of ${overview.users.total} users`} />
-          <Tile label="IN LIVE MODE" value={overview.users.live} detail="trading real money" />
-          <Tile label="OPEN POSITIONS" value={overview.users.open_positions} detail="held by the algo now" />
-        </section>
+        {overview.user ? (
+          <section className="admin-tiles" aria-label={`${overview.user.full_name} right now`}>
+            <Tile label="ALGO" value={overview.user.algo_running ? 'Running' : 'Stopped'} detail={overview.user.is_active ? 'right now' : 'account is blocked'} needsYou={!overview.user.is_active} />
+            <Tile label="MODE" value={overview.user.mode === 'LIVE' ? 'Live' : 'Paper'} detail={overview.user.mode === 'LIVE' ? 'trading real money' : 'virtual money'} />
+            <Tile label="BROKER" value={brokerText(overview.user)} detail={(overview.user.broker_name ?? 'No broker').replaceAll('_', ' ')} />
+            <Tile label="OPEN POSITIONS" value={overview.user.open_positions} detail="held by the algo now" />
+            <Tile label="SIGNED IN" value={overview.user.devices ? 'Yes' : 'No'} detail={overview.user.last_login_at ? `Last ${when(overview.user.last_login_at)}` : 'Never signed in'} />
+          </section>
+        ) : (
+          <section className="admin-tiles" aria-label="Right now">
+            <Tile label="WAITING REQUESTS" value={overview.pending_requests} detail={overview.pending_requests ? 'Approve or reject in Requests' : 'Nothing to decide'} needsYou={overview.pending_requests > 0} />
+            <Tile label="USERS" value={overview.users.total} detail={`${overview.users.signed_in} signed in now${overview.users.blocked ? ` · ${overview.users.blocked} blocked` : ''}`} />
+            <Tile label="ALGOS RUNNING" value={overview.users.algo_running} detail={`of ${overview.users.total} users`} />
+            <Tile label="IN LIVE MODE" value={overview.users.live} detail="trading real money" />
+            <Tile label="OPEN POSITIONS" value={overview.users.open_positions} detail="held by the algo now" />
+          </section>
+        )}
         <section className="panel full-panel">
           <div className="panel-head">
-            <div><span className="eyebrow">{mode === 'LIVE' ? 'LIVE TRADES' : 'PAPER TRADES'} · {PERIODS.find((p) => p.value === days)?.label.toUpperCase()}</span><h2>Net result <span className={tone(overview.result.net)}>{rupees(overview.result.net)}</span></h2></div>
-            <span className="tag">{overview.result.trades} TRADES{overview.result.win_rate == null ? '' : ` · ${overview.result.win_rate}% WON`}</span>
+            <div><span className="eyebrow">{overview.user ? `${overview.user.full_name.toUpperCase()} · ` : ''}{mode === 'LIVE' ? 'LIVE TRADES' : 'PAPER TRADES'} · {period === 'day' ? dayName(day).toUpperCase() : PERIODS.find((p) => p.value === period)?.label.toUpperCase()}</span><h2>Net result <span className={tone(overview.result.net)}>{rupees(overview.result.net)}</span></h2></div>
+            <span className="tag">{count(overview.result.trades).toUpperCase()}{overview.result.win_rate == null ? '' : ` · ${overview.result.win_rate}% WON`}</span>
           </div>
-          <p className="subheading">Gross {rupees(overview.result.gross)} − charges {rupees(overview.result.costs)}, all users together, per trading day.</p>
-          <DayBars key={`${mode}-${days}`} days={overview.daily} />
+          <p className="subheading">Gross {rupees(overview.result.gross)} − charges {rupees(overview.result.costs)}{overview.user ? '' : ', all users together'}{period === 'day' ? '' : ', per trading day'}.</p>
+          {period !== 'day' && <DayBars key={`${mode}-${period}-${who}`} days={overview.daily} />}
         </section>
-        <section className="panel full-panel">
+        {!overview.user && <section className="panel full-panel">
           <div className="panel-head"><h2>Result per user</h2></div>
           <div className="table-wrap"><table>
             <thead><tr><th>User</th><th className="num">Trades</th><th className="num">Won</th><th className="num">Gross</th><th className="num">Charges</th><th className="num">Net</th></tr></thead>
             <tbody>{overview.people.map((p) => (
               <tr key={p.id}>
-                <td><button type="button" className="text-action" disabled={busy === `open-${p.id}`} onClick={() => void open(p.id)}>{p.full_name}</button><span className="admin-sub">{p.client_id}</span></td>
+                <td><button type="button" className="text-action" onClick={() => setWho(p.id)}>{p.full_name}</button><span className="admin-sub">{p.client_id}</span></td>
                 <td className="num">{p.trades}</td>
                 <td className="num">{p.win_rate == null ? '—' : `${p.win_rate}%`}</td>
                 <td className="num">{rupees(p.gross)}</td>
@@ -258,7 +321,8 @@ export function AdminPanel({ tab, reload, api, onPending, confirm, onNotice, onE
               </tr>
             ))}</tbody>
           </table></div>
-        </section>
+        </section>}
+        <DayTable key={`table-${mode}-${period}-${day}-${who}`} overview={overview} openFirst={period === 'day'} />
       </> : !error && loading)}
 
       {tab === 'requests' && (requests ? <>

@@ -1778,13 +1778,15 @@ td .admin-sub,
 }
 
 .admin-page .gain,
-.admin-user-modal .gain {
-  color: var(--up-ink);
+.admin-user-modal .gain,
+.admin-page td.gain strong {
+  color: var(--up-ink) !important;
 }
 
 .admin-page .loss,
-.admin-user-modal .loss {
-  color: var(--down-ink);
+.admin-user-modal .loss,
+.admin-page td.loss strong {
+  color: var(--down-ink) !important;
 }
 
 td.num,
@@ -1828,7 +1830,15 @@ th.num {
 }
 
 .admin-bar .admin-actions > :not(.desk-tabs) {
-  width: 180px;
+  width: 200px;
+}
+
+.day-trade td {
+  background: rgba(var(--brand-rgb), 0.05);
+}
+
+.day-trade td:first-child {
+  padding-left: 32px;
 }
 
 .admin-bar .field {

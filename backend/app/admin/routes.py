@@ -1,6 +1,7 @@
 """Admin panel. Every endpoint needs a signed-in account whose role is admin."""
 from __future__ import annotations
 
+from datetime import date
 from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -26,8 +27,13 @@ def pending() -> dict:
 
 
 @router.get("/overview")
-def overview(mode: Literal["PAPER", "LIVE"] = "PAPER", days: Annotated[int, Query(ge=0, le=3650)] = 30) -> dict:
-    return service.overview(mode, days)
+def overview(
+    mode: Literal["PAPER", "LIVE"] = "PAPER",
+    days: Annotated[int, Query(ge=0, le=3650)] = 30,
+    user_id: Optional[str] = None,
+    day: Optional[date] = None,
+) -> dict:
+    return service.overview(mode, days, user_id, day.isoformat() if day else None)
 
 
 @router.get("/requests")

@@ -31,6 +31,7 @@ _RESULTS: dict[str, tuple[float, dict[str, dict[str, dict]]]] = {}
 _RESULTS_LOCK = threading.Lock()
 _SUM = ("trades", "wins", "losses", "gross", "costs", "net")
 _MONEY = ("gross", "costs", "net")
+_TRADE = ("id", "instrument", "quantity", "entry_price", "exit_price", "gross", "costs", "net", "exit_reason", "opened_at", "closed_at")
 
 
 def everyone() -> Session:
@@ -146,26 +147,35 @@ def _since(days: int) -> str:
     return "" if days <= 0 else (datetime.now(IST).date() - timedelta(days=days - 1)).isoformat()
 
 
-def overview(mode: str, days: int) -> dict[str, Any]:
-    """Totals of all users, the result per trading day and the result per user."""
-    first = _since(days)
+MAX_TRADES = 500
+
+
+def overview(mode: str, days: int, user_id: Optional[str] = None, day: Optional[str] = None) -> dict[str, Any]:
+    """The results of one user or of all together: of one `day`, else of the last `days` (0 = all time)."""
     everybody = list_users()
+    chosen = next((u for u in everybody if u["id"] == user_id), None) if user_id else None
+    if user_id and chosen is None:
+        raise HTTPException(status_code=404, detail="This user does not exist.")
     users = [u for u in everybody if u["role"] != "admin"]  # an admin account does not trade
+    first = _since(days)
     total: dict[str, Any] = {}
     per_day: dict[str, dict[str, Any]] = {}
-    people = []
-    for u in everybody:
+    people, trades = [], []
+    for u in [chosen] if chosen else everybody:
         mine: dict[str, Any] = {}
         for date, d in results(u["id"])[mode].items():
-            if date >= first:
+            if date == day if day else date >= first:
                 for bucket in (mine, total, per_day.setdefault(date, {})):
                     _add(bucket, d)
+                trades += [{**{k: t[k] for k in _TRADE}, "date": date, "user": u["full_name"]} for t in d["items"]]
         if u["role"] == "admin" and not mine:
             continue
         people.append({"id": u["id"], "full_name": u["full_name"], "client_id": u["client_id"], **_plain(mine)})
     people.sort(key=lambda p: (p["trades"] == 0, -Decimal(p["net"])))
+    trades.sort(key=lambda t: t["closed_at"], reverse=True)
     return {
-        "mode": mode, "days": days,
+        "choices": [{"id": u["id"], "full_name": u["full_name"], "client_id": u["client_id"]} for u in users],
+        "user": chosen,
         "users": {"total": len(users), "blocked": sum(not u["is_active"] for u in users),
                   "signed_in": sum(u["devices"] > 0 for u in users),
                   "algo_running": sum(u["algo_running"] for u in users), "live": sum(u["mode"] == "LIVE" for u in users),
@@ -174,6 +184,8 @@ def overview(mode: str, days: int) -> dict[str, Any]:
         "result": _plain(total),
         "daily": [{"date": d, **_plain(per_day[d])} for d in sorted(per_day)],
         "people": people,
+        "trades": trades[:MAX_TRADES],
+        "trades_left_out": max(0, len(trades) - MAX_TRADES),
     }
 
 

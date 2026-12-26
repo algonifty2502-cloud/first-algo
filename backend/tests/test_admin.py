@@ -192,6 +192,19 @@ def test_overview_adds_up_every_user_and_the_period(world):
     assert o["users"]["total"] == 2 and o["users"]["signed_in"] == 2
     assert boss.get("/api/v1/admin/overview?mode=PAPER&days=0").json()["result"]["net"] == "-499.50"
     assert boss.get("/api/v1/admin/overview?mode=LIVE").json()["result"]["trades"] == 0
+    assert [(t["user"], t["net"]) for t in o["trades"]].count(("Asha Patel", "100.50")) == 1 and len(o["trades"]) == 3
+    assert [c["client_id"] for c in o["choices"]] == ["ASHA1", "RAVI1"] and o["user"] is None
+
+    only = boss.get(f"/api/v1/admin/overview?days=0&user_id={b}").json()  # one user, all time
+    assert only["user"]["client_id"] == "RAVI1" and only["result"]["net"] == "-799.50"
+    assert [p["client_id"] for p in only["people"]] == ["RAVI1"] and len(only["daily"]) == len(only["trades"]) == 2
+    old = only["daily"][0]["date"]
+    one = boss.get(f"/api/v1/admin/overview?days=7&user_id={b}&day={old}").json()  # one day, however long ago
+    assert one["result"]["net"] == "-900.00" and [t["date"] for t in one["trades"]] == [old]
+    assert boss.get(f"/api/v1/admin/overview?user_id={a}&day={old}").json()["result"]["trades"] == 0
+    assert boss.get("/api/v1/admin/overview?user_id=none").status_code == 404
+    assert boss.get("/api/v1/admin/overview?day=yesterday").status_code == 422
+
     d = boss.get(f"/api/v1/admin/users/{a}").json()
     assert d["results"]["PAPER"]["total"]["net"] == "300.00" and len(d["results"]["PAPER"]["trades"]) == 2
     assert boss.get("/api/v1/admin/users/none").status_code == 404
