@@ -143,6 +143,12 @@ def _warmup_strike_rate_and_candles(
     threading.Thread(target=_run, name=f"strike-warmup-{side}-{token}", daemon=True).start()
 
 
+def forget_strike_warmup(user_id: str, token: str) -> None:
+    """The leg comes back to a strike it left a moment ago: its candles must be read again."""
+    with _REGISTRY_LOCK:
+        _STRIKE_WARMUP_AT.pop((user_id, token), None)
+
+
 def _warn_contract_fallback(session: Session, user_id: Optional[str], side: str, strike: float,
                             expiry: Optional[str], inst: Optional[dict[str, Any]]) -> None:
     """The bound contract differs from the requested strike / expiry (e.g. the saved expiry has passed):
@@ -405,13 +411,16 @@ def bind_user_dual_contracts(
     ce_lots: Optional[int] = None,
     pe_lots: Optional[int] = None,
     activate: Optional[bool] = None,
+    keep_busy_legs: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """
     Resolve active NIFTY CE and NIFTY PE contracts for a user, register tokens with the
     candle aggregator, and update each side's independent ThreeCandleStrategyEngine.
     Preserves any open position's bound contract cleanly so an active trade SL/Target never drops.
+    keep_busy_legs (auto-strike): a leg whose setup waits for its breakout also stays as it is.
     """
     from app.execution.live_state import contract_locked
+    from app.strategy.auto_strike import leg_busy
     from app.market_data.angel_one_feed import angel_one_feed, NIFTY_NSE_TOKEN
     from app.market_data.candle_aggregator import candle_aggregator
     from app.options.live_market_service import live_option_service
@@ -483,7 +492,7 @@ def bind_user_dual_contracts(
         ):
             eng = engines[side]
             # Holding a position, or a LIVE BUY on its way: this leg stays on its contract.
-            locked = contract_locked(user_id, eng.setup)
+            locked = contract_locked(user_id, eng.setup) or (keep_busy_legs and leg_busy(user_id, side, eng.setup))
             prev = existing_bindings.get(side, {})
             lots = max(1, int(explicit_lots)) if explicit_lots is not None else max(1, int(prev.get("lots") or keep_lots.get(side) or 1))
 

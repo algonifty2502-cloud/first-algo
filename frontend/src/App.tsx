@@ -371,6 +371,8 @@ const money = (value: string | null | undefined) => value == null ? '—' : `₹
 const dateTime = (value: string | null | undefined) => value ? new Date(value).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'
 const getTodayDateString = (): string => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' })
 const toIstDateKey = (value: string | null | undefined): string => value ? new Date(value).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }) : ''
+/** Auto-strike: the ATM when it is a full hundred, else the next full hundred out of the money. Same rule as the server. */
+const autoStrikeFor = (side: 'CE' | 'PE', atm: number): number => (side === 'CE' ? Math.ceil(atm / 100) : Math.floor(atm / 100)) * 100
 const msUntilNextIstMidnight = (): number => {
   const istNowMs = Date.now() + 330 * 60 * 1000
   const msInDay = 24 * 60 * 60 * 1000
@@ -597,7 +599,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
   // Which legs the algo trades (CE / PE checkboxes on the INDEX cards).
   const [legsOn, setLegsOn] = useState<{ CE: boolean; PE: boolean }>({ CE: true, PE: true })
   const legsChangedAtRef = useRef(0)
-  // Auto-strike per leg (switch on the STRIKE cards): ITM strike moves to ATM +/- 100.
+  // Auto-strike per leg (switch on the STRIKE cards): the strike follows the ATM, in full hundreds.
   const [autoStrike, setAutoStrike] = useState<{ CE: boolean; PE: boolean }>({ CE: false, PE: false })
   const autoChangedAtRef = useRef(0)
   // Stored P&L history (opened from the arrow on the DAILY P&L card).
@@ -1085,20 +1087,22 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
   const spotNow = feedStatus?.nifty_ltp ? Number(feedStatus.nifty_ltp) : null
   const atmNow = spotNow ? Math.round(spotNow / 50) * 50 : null
   useEffect(() => {
-    if (algoActive || atmNow == null) return
+    if (algoActive || atmNow == null || !portfolio) return
     for (const side of ['CE', 'PE'] as const) {
       if (!autoStrike[side]) continue
       const cur = Number(side === 'CE' ? ceStrike : peStrike)
       if (!cur) continue
-      const target = side === 'CE' ? (cur < atmNow ? atmNow + 100 : null) : (cur > atmNow ? atmNow - 100 : null)
-      if (target == null) continue
+      const target = autoStrikeFor(side, atmNow)
+      if (target === cur) continue
+      // An open position of the algo keeps its strike.
+      if (portfolio.open_positions.some((p) => p.instrument_identifier.endsWith(side) && (!liveTradingEnabled || p.algo_position))) continue
       const next = String(target)
       if (side === 'CE') setCeStrike(next)
       else setPeStrike(next)
       void selectContractRef.current(next, side === 'CE' ? ceLots : peLots, undefined, side)
-      setNotice(`Auto-strike: NIFTY ${side} ${cur} went ITM (ATM ${atmNow}); moved to ${target}.`)
+      setNotice(`Auto-strike: NIFTY ${side} ${cur} moved to ${target} (ATM ${atmNow}).`)
     }
-  }, [algoActive, atmNow, ceStrike, peStrike, autoStrike.CE, autoStrike.PE])
+  }, [algoActive, atmNow, ceStrike, peStrike, autoStrike.CE, autoStrike.PE, portfolio, liveTradingEnabled])
 
   // Sync simultaneous CE & PE live premiums when strikes/expiry change or feed runs
   useEffect(() => {
@@ -2016,7 +2020,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                     <div className="control-header">
                       <span className="eyebrow">STRIKE</span>
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                        <label className={`leg-toggle ${autoStrike[side] ? 'on' : 'off'}`} title={autoStrike[side] ? `Auto-strike ON: when this ${side} strike goes ITM it moves to ATM ${side === 'CE' ? '+' : '-'} 100. Click to switch OFF.` : `Auto-strike OFF. Click to move this ${side} strike automatically when it goes ITM.`}>
+                        <label className={`leg-toggle ${autoStrike[side] ? 'on' : 'off'}`} title={autoStrike[side] ? `Auto-strike ON: this ${side} strike follows the ATM in full hundreds (ATM 25450: ${side === 'CE' ? '25500' : '25400'}). It stays while a setup waits for its breakout or a position is open. Click to switch OFF.` : `Auto-strike OFF. Click to let this ${side} strike follow the ATM.`}>
                           <input type="checkbox" checked={autoStrike[side]} onChange={() => toggleAutoStrike(side)} aria-label={`Auto-change NIFTY ${side} strike`} />
                           <span>AUTO</span>
                         </label>

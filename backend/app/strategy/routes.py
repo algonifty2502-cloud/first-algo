@@ -516,7 +516,7 @@ def _auto_strike_for(user_id: Optional[str], db: Session) -> dict[str, bool]:
 
 @router.put("/automation/auto-strike")
 def set_automation_auto_strike(body: AutoStrikeRequest, db: Session = Depends(get_db)) -> dict:
-    """Switch Auto-Strike ON / OFF per leg. ON: when the leg's strike turns ITM it moves to ATM +/- 100."""
+    """Switch Auto-Strike ON / OFF per leg. ON: the leg's strike follows the ATM in full hundreds."""
     from app.strategy.algo_state import set_auto_strike
 
     user_id = getattr(db, "info", {}).get("user_id") if hasattr(db, "info") else None

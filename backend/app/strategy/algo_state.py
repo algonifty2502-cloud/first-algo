@@ -55,7 +55,7 @@ class AlgoRunStateRecord(TenantScopedMixin, Base):
     # Which legs the algo trades: CE only, PE only, or both (default).
     ce_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
     pe_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
-    # Auto-strike: move the leg's strike to ATM +/- 100 when it turns ITM (OFF by default).
+    # Auto-strike: the leg's strike follows the ATM, in full hundreds (OFF by default).
     ce_auto_strike: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     pe_auto_strike: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     stopped_reason: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)

@@ -157,7 +157,7 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
                 except Exception as user_exc:
                     logger.error("Error executing NIFTY tick for user %s: %s", user_id, user_exc)
 
-            # Auto-strike: a running leg whose strike went ITM moves to ATM +/- 100 (in background).
+            # Auto-strike: a running leg follows the ATM in full hundreds (in background).
             try:
                 from app.strategy.auto_strike import on_index_tick
 
@@ -217,6 +217,12 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
                 )
                 if not matches_leg:
                     continue
+                # The strike is being changed at this very moment: a price of the old one must not
+                # reach a leg that already stands on the new one.
+                on_symbol = side_engine.setup.selected_contract_id
+                if (bound_symbol and on_symbol and on_symbol != bound_symbol
+                        and not side_engine.setup.has_active_position):
+                    continue
 
                 try:
                     side_engine.setup.option_live_premium = tick_price
@@ -245,7 +251,10 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
                         and bound_token
                         and official_candles.source_available(user_id)
                     ):
-                        def _apply(candle, held_tick, _eng=side_engine, _uid=user_id, _side=side, _lots=lots):
+                        def _apply(candle, held_tick, _eng=side_engine, _uid=user_id, _side=side, _lots=lots,
+                                   _symbol=on_symbol):
+                            if _eng.setup.selected_contract_id != _symbol:
+                                return  # the strike was changed meanwhile
                             if candle is not None:
                                 _eng.process_candle(candle)
                             _eng.process_tick(Decimal(str(held_tick.last_traded_price)), held_tick.exchange_timestamp, is_option_tick=False)
