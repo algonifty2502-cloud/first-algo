@@ -597,6 +597,7 @@ def _reconcile_user(user_id: str, engines: dict, bindings: dict, reg: Any, adapt
     # Prices first: a position without live ticks must not wait for the slower checks below.
     for side, engine in engines.items():
         live_safety.rest_price_guard(user_id, side, engine, bindings.get(side, {}), adapter)
+        live_safety.watch_quotes(user_id, side, engine, bindings.get(side, {}), adapter)
         live_safety.read_quantity_ahead(user_id, side, engine, adapter)
     _check_watched(user_id, adapter)
     if live_safety.audit_due(user_id) and live_safety.audit(user_id, engines, reg, adapter):

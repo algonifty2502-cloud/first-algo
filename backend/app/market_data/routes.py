@@ -256,7 +256,13 @@ def _strategy_tick_dispatcher(tick: LiveTick) -> None:
 
                     if completed_bar is not None:
                         side_engine.process_candle(completed_bar)
-                    side_engine.process_tick(tick_price, tick.exchange_timestamp, is_option_tick=False)
+                    from app.execution.live_safety import exit_price
+
+                    # LIVE position: the waiting buyers / sellers can show that a level is reached
+                    # although no trade at it was sent to us. Everyone else gets the tick's price.
+                    side_engine.process_tick(exit_price(user_id, side, side_engine.setup, tick_price,
+                                                        getattr(tick, "book", None)),
+                                             tick.exchange_timestamp, is_option_tick=False)
                     handle_strategy_signals(side_engine, tick, user_id=user_id, side=side, lots=lots, background=True)
                 except Exception as leg_exc:
                     logger.error("Error executing %s strategy tick for user %s: %s", side, user_id, leg_exc)

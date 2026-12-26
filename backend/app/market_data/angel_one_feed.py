@@ -8,7 +8,8 @@ Protocol reference:
   wss://smartapisocket.angelone.in/smart-stream
   Auth via headers: Authorization, x-api-key, x-feed-token, x-client-code
   Subscribe: {"action": 1, "params": {"mode": 1, "tokenList": [{"exchangeType": 1, "tokens": ["26000"]}]}}
-  Mode 1 = LTP only, Mode 3 = Full Snap Quote
+  Mode 1 = LTP only, Mode 3 = Full Snap Quote (LTP and the best 5 buyers / sellers)
+  Options are subscribed in mode 3 (setting OPTION_FEED_MODE), the index in mode 1.
 
 Exchange types:
   1 = NSE (for NIFTY index token 26000, also NSE equity options)
@@ -50,6 +51,12 @@ MODE_LTP = 1
 MODE_QUOTE = 2
 MODE_FULL = 3
 
+NFO_EXCHANGE_TYPE = 2
+
+
+# (buyers, sellers) of a Snap Quote, best price first, each as (price in rupees, quantity).
+Book = tuple[list[tuple[Decimal, int]], list[tuple[Decimal, int]]]
+
 
 class LiveTick:
     """Single live tick received from Angel One WebSocket feed."""
@@ -57,7 +64,7 @@ class LiveTick:
     __slots__ = (
         "token", "exchange_type", "last_traded_price",
         "best_bid", "best_ask", "volume",
-        "exchange_timestamp", "received_at",
+        "exchange_timestamp", "received_at", "book",
     )
 
     def __init__(
@@ -69,7 +76,10 @@ class LiveTick:
         best_ask: Optional[Decimal] = None,
         volume: int = 0,
         exchange_timestamp: Optional[datetime] = None,
+        book: Optional[Book] = None,
     ) -> None:
+        # Kept apart from best_bid / best_ask, which decide paper fill prices.
+        self.book = book
         self.token = token
         self.exchange_type = exchange_type
         self.last_traded_price = last_traded_price
@@ -110,6 +120,7 @@ class AngelOneFeed:
         self._client_code: Optional[str] = None
 
         self._subscriptions: list[dict] = []
+        self._ltp_only: set[str] = set()  # options that stayed silent in Snap Quote mode
         self._callbacks: list[TickCallback] = []
 
         self._running = False
@@ -168,7 +179,9 @@ class AngelOneFeed:
 
     def resubscribe(self, token: str, exchange_type: int = NIFTY_EXCHANGE_TYPE, mode: int = MODE_LTP) -> bool:
         """Send the subscription for `token` again even if it is already listed (a token that went
-        silent). Returns True when the request was sent to a running feed."""
+        silent). Returns True when the request was sent to a running feed. An option goes back to the
+        plain LTP mode, in case Snap Quote is what does not arrive."""
+        self._ltp_only.add(token)
         if not any(e["exchangeType"] == exchange_type and token in e["tokens"] for e in self._subscriptions):
             self._subscriptions.append({"exchangeType": exchange_type, "tokens": [token], "mode": mode})
         if self._running and self._loop:
@@ -177,6 +190,25 @@ class AngelOneFeed:
             logger.warning("AngelOneFeed: re-sent subscription for silent token=%s", token)
             return True
         return False
+
+    def call_in_feed_thread(self, fn: Callable[[], None]) -> bool:
+        """Run `fn` between two ticks, on the thread that handles the ticks. False: feed not running."""
+        loop = self._loop
+        if not self._running or loop is None or not loop.is_running():
+            return False
+        try:
+            loop.call_soon_threadsafe(fn)
+        except RuntimeError:  # just closed
+            return False
+        return True
+
+    def _wire_mode(self, exchange_type: int, token: str, mode: int) -> int:
+        """The mode sent to Angel One: options with their buyers and sellers, unless switched off."""
+        if mode != MODE_LTP or exchange_type != NFO_EXCHANGE_TYPE or token in self._ltp_only:
+            return mode
+        from app.core.config import get_settings
+
+        return MODE_LTP if get_settings().option_feed_mode.strip().upper() == "LTP" else MODE_FULL
 
     def add_tick_callback(self, callback: TickCallback) -> None:
         """Register a callback that fires on every live tick."""
@@ -484,6 +516,11 @@ class AngelOneFeed:
     async def _send_subscribe(self, subscriptions: list[dict], ws=None) -> None:
         if not subscriptions:
             return
+        subscriptions = [
+            {"exchangeType": sub["exchangeType"], "tokens": [t],
+             "mode": self._wire_mode(sub["exchangeType"], t, sub.get("mode", MODE_LTP))}
+            for sub in subscriptions for t in sub["tokens"]
+        ]
         # Group by mode
         by_mode: dict[int, list[dict]] = {}
         for sub in subscriptions:
@@ -609,7 +646,28 @@ class AngelOneFeed:
             best_ask=best_ask,
             volume=volume,
             exchange_timestamp=ex_ts,
+            book=data.get("_book"),
         )
+
+    @staticmethod
+    def _parse_book(raw: bytes) -> Optional[Book]:
+        """Best 5 buyers and sellers of a Snap Quote packet: ten 20-byte entries from byte 147, each
+        flag (1 = buyer), quantity, price in paise, number of orders. None when it makes no sense."""
+        if len(raw) < 347 or raw[0] != MODE_FULL:
+            return None
+        import struct
+
+        buyers: list[tuple[Decimal, int]] = []
+        sellers: list[tuple[Decimal, int]] = []
+        for at in range(147, 347, 20):
+            flag, quantity, paise, _orders = struct.unpack_from("<HqqH", raw, at)
+            if quantity > 0 and paise > 0:
+                (buyers if flag == 1 else sellers).append((Decimal(paise) / 100, quantity))
+        buyers.sort(reverse=True)
+        sellers.sort()
+        if buyers and sellers and buyers[0][0] >= sellers[0][0]:
+            return None
+        return (buyers, sellers) if buyers or sellers else None
 
     def _parse_binary_tick(self, raw: bytes) -> Optional[dict]:
         """
@@ -676,6 +734,7 @@ class AngelOneFeed:
                 "last_traded_price": ltp_paise,
                 "exchange_timestamp": ex_ts_ms,
                 "_in_paise": True,
+                "_book": self._parse_book(raw),
             }
         except Exception:
             logger.debug("AngelOneFeed: failed to parse binary tick (len=%d)", len(raw))

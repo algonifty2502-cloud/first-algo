@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     # LIVE orders: MARKET = BUY, target and stop loss all go out as market orders the moment their level
     # is crossed. LIMIT = the earlier way (BUY waits at C2 high, target waits at its level).
     live_order_type: str = "MARKET"
+    # Live option prices: SNAPQUOTE = last price with the best 5 buyers and sellers. LTP = last price only.
+    option_feed_mode: str = "SNAPQUOTE"
     # NSE quantity freeze for one NIFTY options order (1755 = 27 lots since December 2026).
     nifty_freeze_quantity: int = 1755
 

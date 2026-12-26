@@ -133,6 +133,8 @@ def live_user(monkeypatch):
     reg._execution_mode = ExecutionMode.LIVE
     reg._live_trading_enabled = True
 
+    # No price is asked from the fake broker behind a test's back; test_live_quotes checks that part.
+    monkeypatch.setattr("app.execution.live_safety.watch_quotes", lambda *a, **k: None)
     # Live entries stop at square-off time : keep these tests independent of the wall clock by
     # moving it to the end of the day.
     from datetime import time as dtime

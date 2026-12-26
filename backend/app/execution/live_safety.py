@@ -33,6 +33,9 @@ DEMAT_CHECK_SECONDS = 10.0      # demat quantity of an open position
 YOUNG_FILL_SECONDS = 20.0       # Angel One's position book can lag this long behind a fill
 STALE_TICK_SECONDS = 4.0        # no tick of the held strike for this long: ask REST
 REST_PRICE_SECONDS = 1.0
+QUOTE_SECONDS = 1.0             # an open position's price is also asked for, besides the live ticks
+QUOTE_RETRY_SECONDS = 5.0       # after Angel One refused or did not answer
+QUOTE_MAX_AGE_SECONDS = 5.0     # an older quote says nothing about now
 QUANTITY_EVERY_SECONDS = 2.0    # near the target / stop loss: how often the demat quantity is read ahead
 QUANTITY_VALID_SECONDS = 3.0    # a SELL trusts that reading this long, counted from when it was asked
 QUANTITY_WAIT_SECONDS = 1.0     # a reading still on its way: a new one would have to wait as long
@@ -50,6 +53,7 @@ _DEMAT_AT: dict[tuple[str, str], float] = {}
 _DEMAT_SHORT: dict[tuple[str, str], int] = {}   # checks in a row that saw less than the algo holds
 _REST_AT: dict[tuple[str, str], float] = {}
 _REST_BUSY: set[tuple[str, str]] = set()
+_QUOTES: dict[tuple[str, str], Any] = {}  # (user, leg) with a running quote watch -> its adapter
 _EVENT_AT: dict[str, float] = {}
 _QUANTITY: dict[tuple[str, str], "QuantityRead"] = {}
 
@@ -666,11 +670,168 @@ def ready_quantity(user_id: str, leg: str, setup: Any, expected: int, adapter: A
     return read.held
 
 
+def _price_for(levels: list[tuple[Decimal, int]], quantity: int) -> Optional[Decimal]:
+    """The price up to which the waiting orders together take `quantity`. None: not enough of them."""
+    total = 0
+    for price, waiting in levels:
+        total += waiting
+        if total >= quantity:
+            return price
+    return None
+
+
+def _level_reached(setup: Any, price: Decimal) -> bool:
+    return bool((setup.stop_loss_level is not None and price < setup.stop_loss_level)
+                or (setup.target_level is not None and price >= setup.target_level))
+
+
+def exit_price(user_id: Optional[str], leg: str, setup: Any, last_price: Decimal, book: Any) -> Decimal:
+    """The price the engine checks a LIVE position's stop loss and target with.
+
+    Angel One does not send every trade. When the last price has reached no level, the waiting orders
+    may still show it: buyers for the whole quantity at the target or above (a market SELL gets that
+    price), or sellers for the whole quantity below the stop loss (the market is under it already).
+    In every other case, and always for PAPER, it is the last price."""
+    try:
+        if not book or setup.state.value != "POSITION_OPEN" or _level_reached(setup, last_price):
+            return last_price
+        from app.execution import live_resting
+        from app.execution.live_state import is_live_now, is_real_position
+
+        if not is_real_position(setup) or not is_live_now(user_id):
+            return last_price
+        quantity = max(1, int(setup.entry_quantity or 1))
+        buyers, sellers = _price_for(book[0], quantity), _price_for(book[1], quantity)
+        if setup.stop_loss_level is not None and sellers is not None and sellers < setup.stop_loss_level:
+            found, what = sellers, f"sellers at ₹{sellers}, below the stop loss ₹{setup.stop_loss_level}"
+        elif (setup.target_level is not None and buyers is not None and buyers >= setup.target_level
+              and live_resting.get(user_id, leg, "TARGET") is None):
+            found, what = buyers, f"buyers at ₹{buyers}, target ₹{setup.target_level}"
+        else:
+            return last_price
+        _note_quote_exit(user_id, setup, f"{what} (last price ₹{last_price})")
+        return found
+    except Exception:
+        logger.exception("Buyers / sellers of %s not usable", getattr(setup, "selected_contract_id", None))
+        return last_price
+
+
+def _note_quote_exit(user_id: Optional[str], setup: Any, what: str) -> None:
+    symbol = str(setup.selected_contract_id)
+    threading.Thread(target=_event, args=(user_id, "live_exit_seen_in_quote", f"{symbol}: {what}.", "INFO", symbol),
+                     kwargs={"every": 5.0}, name="quote-exit-log", daemon=True).start()
+
+
+def _tick_age(token: str) -> Optional[float]:
+    from app.market_data.angel_one_feed import angel_one_feed
+
+    last = None if angel_one_feed.simulated else angel_one_feed.last_tick_at_by_token.get(token)
+    if last is None:
+        return None
+    last = last if last.tzinfo else last.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - last).total_seconds()
+
+
+def watch_quotes(user_id: str, leg: str, engine: Any, meta: dict, adapter: Any) -> None:
+    """A LIVE position is open: besides the live ticks, ask Angel One for its price once a second, on a
+    thread of its own that ends with the position. While no ticks come at all, rest_price_guard asks."""
+    from app.execution.live_state import is_real_position
+
+    token = str(meta.get("token") or "")
+    if (engine.setup.state.value != "POSITION_OPEN" or not is_real_position(engine.setup)
+            or not token or token in ("None", "SIM_OPT") or not hasattr(adapter, "fetch_quote")):
+        return
+    key = (user_id, leg)
+    with _LOCK:
+        running = key in _QUOTES
+        _QUOTES[key] = adapter  # a new Angel One login is used at once
+    if not running:
+        threading.Thread(target=_quote_loop, args=(key, engine, token, engine.setup.setup_id),
+                         name=f"quote-{leg}", daemon=True).start()
+
+
+def _quote_loop(key: tuple[str, str], engine: Any, token: str, setup_id: str) -> None:
+    from app.execution.live_lease import live_lease
+    from app.execution.live_state import is_live_now
+    from app.market_data.routes import _in_market_session
+
+    user_id, leg = key
+    since = datetime.now(timezone.utc)
+    try:
+        while True:
+            s = engine.setup
+            if s.setup_id != setup_id or s.state.value != "POSITION_OPEN" or not is_live_now(user_id):
+                return
+            started = time.monotonic()
+            with _LOCK:
+                adapter = _QUOTES.get(key)
+                # Angel One allows 5000 quotes an hour per account: two open legs take turns.
+                pause = QUOTE_SECONDS * max(1, sum(1 for k in _QUOTES if k[0] == user_id))
+            if adapter is None:
+                return
+            age = _tick_age(token)
+            if (age is not None and age < STALE_TICK_SECONDS and live_lease.is_owner()
+                    and _in_market_session(datetime.now(timezone.utc))):
+                try:
+                    _check_quote(user_id, leg, engine, token, adapter, setup_id, since)
+                except Exception as exc:
+                    logger.warning("Quote of %s failed: %s", s.selected_contract_id, exc)
+                    pause = QUOTE_RETRY_SECONDS
+            time.sleep(max(0.05, pause - (time.monotonic() - started)))
+    finally:
+        with _LOCK:
+            _QUOTES.pop(key, None)
+
+
+def _check_quote(user_id: str, leg: str, engine: Any, token: str, adapter: Any, setup_id: str,
+                 since: datetime) -> None:
+    from app.execution.paper_bridge import handle_strategy_signals
+    from app.live_account.service import _parse_broker_time
+    from app.market_data.angel_one_feed import LiveTick, angel_one_feed
+
+    res = adapter.fetch_quote(mode="FULL", exchange="NFO", token=token)
+    fetched = ((res or {}).get("data") or {}).get("fetched") or []
+    if not fetched:
+        raise ValueError((res or {}).get("message") or "no price in the reply")
+    quote = fetched[0]
+    price, at = _dec(quote.get("ltp")), _parse_broker_time(quote.get("exchFeedTime"))
+    now = datetime.now(timezone.utc)
+    # Only a quote of now, and never one from before the position was open.
+    if price <= 0 or at is None or at < since or (now - at).total_seconds() > QUOTE_MAX_AGE_SECONDS:
+        return
+    depth = quote.get("depth") or {}
+    buyers, sellers = (
+        [(_dec(x.get("price")), int(x.get("quantity") or 0)) for x in depth.get(name) or [] if _dec(x.get("price")) > 0]
+        for name in ("buy", "sell"))
+    buyers.sort(reverse=True)
+    sellers.sort()
+    book = None if buyers and sellers and buyers[0][0] >= sellers[0][0] else (buyers, sellers)
+
+    def _apply() -> None:
+        s = engine.setup
+        if s.setup_id != setup_id or s.state.value != "POSITION_OPEN":
+            return
+        seen = exit_price(user_id, leg, s, price, book)
+        if not _level_reached(s, seen):
+            return  # nothing reached: the engine keeps the live tick's price
+        if seen == price:
+            _note_quote_exit(user_id, s, f"price ₹{price} asked from Angel One, stop loss ₹{s.stop_loss_level}, "
+                                         f"target ₹{s.target_level}")
+        try:
+            engine.process_tick(seen, now, is_option_tick=False)
+            handle_strategy_signals(engine, LiveTick(token=token, exchange_type=2, last_traded_price=seen,
+                                                     exchange_timestamp=now), user_id=user_id, side=leg, background=True)
+        except Exception:
+            logger.exception("Exit of %s from a quote failed", s.selected_contract_id)
+
+    # On the tick thread, so a quote and a tick never act on the position at the same moment.
+    angel_one_feed.call_in_feed_thread(_apply)
+
+
 def rest_price_guard(user_id: str, leg: str, engine: Any, meta: dict, adapter: Any) -> None:
     """The held strike sends no ticks (feed down or silent): feed the engine Angel One's REST price,
     so SL / target / square-off keep working. Runs in the background, once per second at most."""
     from app.execution.live_state import is_real_position
-    from app.market_data.angel_one_feed import angel_one_feed
     from app.market_data.routes import _in_market_session
 
     s = engine.setup
@@ -680,11 +841,9 @@ def rest_price_guard(user_id: str, leg: str, engine: Any, meta: dict, adapter: A
     now = datetime.now(timezone.utc)
     if not _in_market_session(now):
         return
-    last = None if angel_one_feed.simulated else angel_one_feed.last_tick_at_by_token.get(token)
-    if last is not None:
-        last = last if last.tzinfo else last.replace(tzinfo=timezone.utc)
-        if (now - last).total_seconds() < STALE_TICK_SECONDS:
-            return
+    age = _tick_age(token)
+    if age is not None and age < STALE_TICK_SECONDS:
+        return
     key = (user_id, leg)
     with _LOCK:
         if key in _REST_BUSY or time.monotonic() - _REST_AT.get(key, 0.0) < REST_PRICE_SECONDS:
