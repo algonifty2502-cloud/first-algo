@@ -33,6 +33,7 @@ for _key in ("ANGEL_ONE_API_KEY", "ANGEL_ONE_CLIENT_CODE", "ANGEL_ONE_PIN", "ANG
     os.environ[_key] = ""
 for _key in ("SMTP_HOST", "SMTP_FROM", "SMTP_USERNAME", "SMTP_PASSWORD"):
     os.environ[_key] = ""  # tests never send real email
+os.environ["SIGNUP_NEEDS_APPROVAL"] = "false"  # test_admin.py checks the approval
 os.environ.setdefault("APP_SECRET_KEY", "test-app-secret-key")
 os.environ.setdefault("AUTH_JWT_SECRET", "test-auth-jwt-secret-test-auth-jwt-secret")
 

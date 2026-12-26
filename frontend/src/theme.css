@@ -1699,3 +1699,226 @@ svg.nav-lock {
   margin: 10px 0 0;
   color: var(--down-ink);
 }
+
+/* ---------------------------------------------------------------- account request, sign-in page */
+
+.auth-sent {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 18px 0;
+  padding: 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  color: var(--warn-ink);
+  font-weight: 600;
+}
+
+.auth-sent svg {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* ---------------------------------------------------------------- admin panel */
+
+.nav-count {
+  min-width: 22px;
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 11px;
+  background: var(--warn-ink);
+  color: var(--card);
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.admin-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.admin-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+.admin-tiles .metric-card {
+  min-height: 0;
+  padding: 16px;
+}
+
+.admin-tiles .metric-card > strong {
+  margin: 6px 0 2px;
+  font-size: 26px;
+}
+
+.admin-page .panel + .panel {
+  margin-top: 16px;
+}
+
+td .admin-sub,
+.admin-request small {
+  display: block;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.admin-page .gain,
+.admin-user-modal .gain {
+  color: var(--up-ink);
+}
+
+.admin-page .loss,
+.admin-user-modal .loss {
+  color: var(--down-ink);
+}
+
+td.num,
+th.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-request {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+
+.admin-request:first-child {
+  border-top: 0;
+}
+
+.admin-request > div:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.admin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.admin-actions button {
+  min-height: 38px;
+  margin: 0;
+}
+
+.admin-bar .admin-actions {
+  align-items: center;
+}
+
+.admin-bar .admin-actions > :not(.desk-tabs) {
+  width: 180px;
+}
+
+.admin-bar .field {
+  width: min(320px, 100%);
+  margin: 0;
+}
+
+.day-bars {
+  position: relative;
+  display: flex;
+  gap: 2px;
+  height: 200px;
+  margin-top: 14px;
+}
+
+.day-bars::before {
+  content: '';
+  position: absolute;
+  right: 0;
+  left: 0;
+  top: var(--zero);
+  border-top: 1px solid var(--line-strong);
+}
+
+.day-bars button {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 46px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: default;
+}
+
+.day-bars button i {
+  position: absolute;
+  right: 12%;
+  left: 12%;
+}
+
+.day-bars .is-gain i {
+  border-radius: 4px 4px 0 0;
+  background: var(--up);
+}
+
+.day-bars .is-loss i {
+  border-radius: 0 0 4px 4px;
+  background: var(--down);
+}
+
+.day-bars button:hover i,
+.day-bars button:focus-visible i {
+  filter: brightness(1.15);
+}
+
+.day-read {
+  min-height: 22px;
+  margin: 10px 0 0;
+  color: var(--text-secondary);
+}
+
+.day-axis {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 6px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.glass-modal-card.glass-form-modal.admin-user-modal {
+  width: min(900px, calc(100vw - 24px));
+  max-width: none;
+}
+
+.admin-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin: 14px 0;
+}
+
+.admin-facts span {
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.admin-facts strong {
+  display: block;
+  color: var(--text-primary);
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}

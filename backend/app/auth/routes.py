@@ -22,9 +22,10 @@ from fastapi import status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.auth.models import AuthRateLimitRecord, AuthSessionRecord, PasswordResetRecord, UserRecord
+from app.auth.models import AuthRateLimitRecord, AuthSessionRecord, PasswordResetRecord, SignupRequestRecord, UserRecord
 from app.core.config import get_settings
 from app.db import get_db
 
@@ -344,12 +345,56 @@ async def require_authenticated_user(request: Request, db: Session = Depends(get
     return user
 
 
+EMAIL_WAITING = "A request with this email is already pending. The admin has not approved it yet."
+CLIENT_WAITING = "A request with this client ID is already pending. The admin has not approved it yet."
+
+
+def _request_account(db: Session, body: SignUpBody, client_id: str, email: str) -> dict:
+    """Leave the details for the admin. The same email or client ID can wait only once."""
+    def _waiting() -> str | None:
+        rows = db.scalars(select(SignupRequestRecord).where(
+            SignupRequestRecord.status == "pending",
+            (SignupRequestRecord.email == email) | (SignupRequestRecord.client_id == client_id))).all()
+        return None if not rows else EMAIL_WAITING if any(r.email == email for r in rows) else CLIENT_WAITING
+
+    already = _waiting()
+    if already is None:
+        db.add(SignupRequestRecord(full_name=body.full_name, client_id=client_id, email=email,
+                                   password_hash=hasher.hash(body.password), status="pending", created_at=_now()))
+        try:
+            db.commit()
+        except IntegrityError:  # the same request, sent twice at the same moment
+            db.rollback()
+            already = _waiting() or EMAIL_WAITING
+    if already is not None:
+        raise HTTPException(status_code=409, detail=already)
+    return {"user": None, "pending": True, "verification_required": False,
+            "message": "Your request was sent to the admin. You can sign in once it is approved."}
+
+
+def _why_not_yet(db: Session, client_id: str, password: str) -> str | None:
+    """No such account: does its owner (right password) have a request?"""
+    row = db.scalar(select(SignupRequestRecord).where(SignupRequestRecord.client_id == client_id,
+                                                      SignupRequestRecord.status != "approved")
+                    .order_by((SignupRequestRecord.status == "pending").desc(), SignupRequestRecord.created_at.desc()).limit(1))
+    try:
+        if row is None or not hasher.verify(row.password_hash, password):
+            return None
+    except (VerifyMismatchError, VerificationError):
+        return None
+    if row.status == "pending":
+        return "Your account request is still waiting for the admin's approval. You can sign in once it is approved."
+    return "Your account request was not approved. Please contact the admin."
+
+
 @router.post("/signup", status_code=201)
 def signup(body: SignUpBody, request: Request, db: Session = Depends(get_db)) -> dict:
     _rate_limit(db, "signup-ip", request.client.host if request.client else "unknown", 10)
     client_id, email = body.client_id.upper(), str(body.email).strip().lower()
     if db.scalar(select(UserRecord.id).where((UserRecord.client_id == client_id) | (UserRecord.email == email))):
         raise HTTPException(status_code=409, detail="Client ID or email is already registered")
+    if settings.signup_needs_approval:
+        return _request_account(db, body, client_id, email)
     user = UserRecord(full_name=body.full_name, client_id=client_id, email=email,
                       password_hash=hasher.hash(body.password), is_active=True, is_email_verified=False, role="user")
     if settings.smtp_host and settings.smtp_from:
@@ -378,6 +423,12 @@ def login(body: LoginBody, request: Request, response: Response, db: Session = D
             valid = hasher.verify(user.password_hash, body.password)
         except (VerifyMismatchError, VerificationError):
             valid = False
+    if user is None:
+        why = _why_not_yet(db, body.client_id.strip().upper(), body.password)
+        if why:
+            raise HTTPException(status_code=403, detail=why)
+    elif valid and not user.is_active:
+        raise HTTPException(status_code=403, detail="Your account is blocked. Please contact the admin.")
     if not user or not valid or not user.is_active:
         raise HTTPException(status_code=401, detail="Client ID or password is incorrect")
     user.last_login_at = _now()

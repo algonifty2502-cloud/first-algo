@@ -1,4 +1,5 @@
 import { FormEvent, Fragment, ReactNode, useCallback, useEffect, useRef, useState } from 'react'
+import { AdminApp } from './components/AdminApp'
 import { CandleStage } from './components/CandleStage'
 import { GlassConfirmModal, GlassConfirmOptions } from './components/GlassConfirmModal'
 import { GlassFormModal } from './components/GlassFormModal'
@@ -461,7 +462,10 @@ export default function App() {
   if (auth.status === 'LOADING') return <div className="auth-screen"><div className="auth-card"><img className="brand-mark brand-logo" src="/logo-192.png" alt="NIFTY System Desk logo" width={34} height={34} /><p>Checking your secure session…</p></div></div>
   if (auth.status === 'UNAVAILABLE') return <div className="auth-screen"><section className="auth-card"><div className="auth-brand"><img className="brand-mark brand-logo" src="/logo-192.png" alt="NIFTY System Desk logo" width={34} height={34} /><span>NIFTY <small>SYSTEM DESK</small></span></div><h1>Can’t verify your session</h1><p className="auth-copy">The server did not confirm your session. Your sign-in state has been kept; check the connection and try again.</p><button className="primary-button auth-submit" onClick={() => setRetryAuthCheck((value) => value + 1)}>Retry connection</button><button className="auth-back" onClick={() => setAuth({ status: 'UNAUTHENTICATED' })}>Go to sign in</button></section></div>
   if (auth.status === 'UNAUTHENTICATED') return <AuthScreen screen={screen} setScreen={setScreen} token={token} setToken={setToken} externalNotice={authNotice} onSignedIn={(user) => { setAuthNotice(''); setAuth({ status: 'AUTHENTICATED', user }) }} />
-  return <DashboardApp user={auth.user!} onSignOut={(reason?: string) => { setAuthNotice(reason || ''); setAuth({ status: 'UNAUTHENTICATED' }) }} />
+  const signedOut = (reason?: string) => { setAuthNotice(reason || ''); setAuth({ status: 'UNAUTHENTICATED' }) }
+  // An admin account manages the others; it has the admin pages instead of the trading pages.
+  if (auth.user!.role === 'admin') return <AdminApp user={auth.user!} api={request} onSignOut={() => void endSession().then(() => signedOut())} />
+  return <DashboardApp user={auth.user!} onSignOut={signedOut} />
 }
 
 function AuthScreen({ screen, setScreen, token, setToken, externalNotice, onSignedIn }: {
@@ -478,13 +482,20 @@ function AuthScreen({ screen, setScreen, token, setToken, externalNotice, onSign
   const [busy, setBusy] = useState(false)
   const [showPassword, setShowPassword] = useState(false)
   const [fields, setFields] = useState({ full_name: '', client_id: '', email: '', password: '', confirm: '' })
-  const title = screen === 'sign_up' ? 'Create your account' : screen === 'forgot' ? 'Reset your password' : screen === 'reset' ? 'Choose a new password' : screen === 'verify' ? 'Verify your email' : 'Welcome back'
+  // What the admin was asked for; shown instead of the form until the visitor goes back to sign in.
+  const [sent, setSent] = useState<{ title: string; detail: string } | null>(null)
+  const title = sent ? sent.title : screen === 'sign_up' ? 'Create your account' : screen === 'forgot' ? 'Reset your password' : screen === 'reset' ? 'Choose a new password' : screen === 'verify' ? 'Verify your email' : 'Welcome back'
   const submit = async (event: FormEvent) => {
     event.preventDefault(); setError(''); setNotice(''); setBusy(true)
     try {
       if (screen === 'sign_up') {
         if (fields.password !== fields.confirm) throw new Error('Passwords do not match')
-        const result = await request<{ message: string; verification_required: boolean }>('/api/v1/auth/signup', { method: 'POST', body: JSON.stringify({ full_name: fields.full_name, client_id: fields.client_id, email: fields.email, password: fields.password }) })
+        const result = await request<{ message: string; verification_required: boolean; pending?: boolean }>('/api/v1/auth/signup', { method: 'POST', body: JSON.stringify({ full_name: fields.full_name, client_id: fields.client_id, email: fields.email, password: fields.password }) })
+        if (result.pending) {
+          setSent({ title: 'Request sent', detail: `The admin has to approve your account first. Once that is done, sign in with client ID ${fields.client_id.trim().toUpperCase()} and the password you just chose.` })
+          setFields((f) => ({ ...f, password: '', confirm: '' }))
+          return
+        }
         setNotice(result.verification_required ? 'Account created. Check your email to verify, then sign in.' : 'Account created. Sign in to continue.')
         setScreen('sign_in')
       } else if (screen === 'sign_in') {
@@ -506,8 +517,11 @@ function AuthScreen({ screen, setScreen, token, setToken, externalNotice, onSign
         const result = await request<{ message: string }>('/api/v1/auth/verify-email', { method: 'POST', body: JSON.stringify({ token }) })
         setNotice(result.message); setToken(''); setResetUrl(''); window.history.replaceState(null, '', window.location.pathname); setScreen('sign_in')
       }
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Request failed') }
-    finally { setBusy(false) }
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : 'Request failed'
+      if (screen === 'sign_up' && /already pending/.test(message)) setSent({ title: 'Request already pending', detail: `${message} You do not need to send it again.` })
+      else setError(message)
+    } finally { setBusy(false) }
   }
   return <main className="auth-screen">
     <section className="auth-scene">
@@ -519,8 +533,10 @@ function AuthScreen({ screen, setScreen, token, setToken, externalNotice, onSign
     <section className="auth-card">
     <div className="auth-brand"><img className="brand-mark brand-logo" src="/logo-192.png" alt="NIFTY System Desk logo" width={40} height={40} /><span>NIFTY <small>System Desk</small></span></div>
     <h1>{title}</h1>
-    <p className="auth-copy">{screen === 'sign_in' ? 'Use your client ID and password.' : screen === 'sign_up' ? 'It takes a minute. Your broker is connected later.' : screen === 'forgot' ? 'We will email you a link to set a new password.' : 'Your personal trading workspace.'}</p>
-    <form onSubmit={(event) => void submit(event)}>
+    <p className="auth-copy">{sent ? sent.detail : screen === 'sign_in' ? 'Use your client ID and password.' : screen === 'sign_up' ? 'The admin approves new accounts. Your broker is connected later.' : screen === 'forgot' ? 'We will email you a link to set a new password.' : 'Your personal trading workspace.'}</p>
+    {sent && <div className="auth-sent" role="status"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17zM12 7.5V12l3 2" /></svg><span>Waiting for the admin's approval</span></div>}
+    {sent && <button type="button" className="primary-button auth-submit" onClick={() => { setSent(null); setError(''); setNotice(''); setScreen('sign_in') }}>Back to sign in</button>}
+    {!sent && <form onSubmit={(event) => void submit(event)}>
       {screen === 'sign_up' && <label className="auth-field">Full name<input required minLength={2} maxLength={120} autoComplete="name" value={fields.full_name} onChange={(e) => setFields({ ...fields, full_name: e.target.value })} /></label>}
       {(screen === 'sign_in' || screen === 'sign_up') && <label className="auth-field">Client ID<input required minLength={3} maxLength={30} autoComplete="username" value={fields.client_id} onChange={(e) => setFields({ ...fields, client_id: e.target.value })} /></label>}
       {(screen === 'sign_up' || screen === 'forgot') && <label className="auth-field">Email<input required type="email" autoComplete="email" value={fields.email} onChange={(e) => setFields({ ...fields, email: e.target.value })} /></label>}
@@ -551,8 +567,8 @@ function AuthScreen({ screen, setScreen, token, setToken, externalNotice, onSign
         </div>
       )}
       <button className="primary-button auth-submit" disabled={busy}>{busy ? 'Please wait…' : screen === 'sign_in' ? 'Sign in' : screen === 'sign_up' ? 'Create account' : screen === 'forgot' ? 'Send reset link' : screen === 'reset' ? 'Save new password' : 'Verify email'}</button>
-    </form>
-    <div className="auth-links">{screen === 'sign_in' && <><button onClick={() => { setScreen('forgot'); setError(''); setNotice(''); setResetUrl('') }}>Forgot password?</button><button onClick={() => { setScreen('sign_up'); setError(''); setNotice(''); setResetUrl('') }}>Create account</button></>}{screen !== 'sign_in' && <button onClick={() => { setScreen('sign_in'); setError(''); setNotice(''); setResetUrl('') }}>Back to sign in</button>}</div>
+    </form>}
+    {!sent && <div className="auth-links">{screen === 'sign_in' && <><button onClick={() => { setScreen('forgot'); setError(''); setNotice(''); setResetUrl('') }}>Forgot password?</button><button onClick={() => { setScreen('sign_up'); setError(''); setNotice(''); setResetUrl('') }}>Create account</button></>}{screen !== 'sign_in' && <button onClick={() => { setScreen('sign_in'); setError(''); setNotice(''); setResetUrl('') }}>Back to sign in</button>}</div>}
   </section></main>
 }
 
@@ -580,6 +596,14 @@ function clearStorageKeepingOverviewSelection() {
   }
   localStorage.clear()
   keep.forEach(([k, v]) => localStorage.setItem(k, v))
+}
+
+/** Sign out: ends the session on the server and forgets it in this browser. */
+async function endSession(): Promise<void> {
+  try { await request('/api/v1/auth/logout', { method: 'POST' }) } catch { /* the browser forgets it anyway */ }
+  try { clearStorageKeepingOverviewSelection(); sessionStorage.clear() } catch { /* storage unavailable */ }
+  document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'
+  document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'
 }
 
 function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?: string) => void }) {
@@ -1858,7 +1882,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     </aside>
     {navOpen && <div className="nav-backdrop" role="presentation" onClick={() => setNavOpen(false)} />}
     <main className="main-area">
-      <header className="topbar"><div className="topbar-title"><button type="button" className="nav-toggle" aria-label="Open menu" aria-expanded={navOpen} onClick={() => setNavOpen(true)}><span /><span /><span /></button><span className="crumb">WORKSPACE /</span> {pageTitle(page)}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => { void request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined).finally(() => { try { clearStorageKeepingOverviewSelection(); sessionStorage.clear(); } catch { } document.cookie = 'nifty_csrf=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; document.cookie = 'nifty_logged_in=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;'; onSignOut() }) }}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
+      <header className="topbar"><div className="topbar-title"><button type="button" className="nav-toggle" aria-label="Open menu" aria-expanded={navOpen} onClick={() => setNavOpen(true)}><span /><span /><span /></button><span className="crumb">WORKSPACE /</span> {pageTitle(page)}</div><div className="top-actions"><span className="account-label">{user.full_name} · {user.client_id}</span><div className={`mode-switch-control ${multiBrokers?.live_trading_enabled ? 'is-live' : 'is-paper'}`}><div className="mode-toggle-group"><button type="button" className={`mode-toggle-btn ${!multiBrokers?.live_trading_enabled ? 'active-paper' : ''}`} onClick={() => { if (multiBrokers?.live_trading_enabled) void handleToggleLiveMode(false) }} title="Switch to safe Paper Trading mode"><i className="mode-indicator" /> PAPER</button><div className="mode-toggle-track" onClick={() => void handleToggleLiveMode(!multiBrokers?.live_trading_enabled)} title={multiBrokers?.live_trading_enabled ? 'Click to switch to safe Paper Mode' : 'Click to switch to Live Mode'} role="switch" aria-checked={Boolean(multiBrokers?.live_trading_enabled)} tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void handleToggleLiveMode(!multiBrokers?.live_trading_enabled) } }}><div className={`mode-toggle-thumb ${multiBrokers?.live_trading_enabled ? 'thumb-live' : 'thumb-paper'}`} /></div><button type="button" className={`mode-toggle-btn ${multiBrokers?.live_trading_enabled ? 'active-live' : ''}`} onClick={() => { if (!multiBrokers?.live_trading_enabled) void handleToggleLiveMode(true) }} title="Switch to Live Real Money Trading"><i className="mode-indicator" /> LIVE</button></div><span className="route-tag">ROUTE: {(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}</span></div><button className="icon-button" onClick={() => void refresh()} aria-label="Refresh dashboard" title="Refresh">↻</button><button className="signout-button" onClick={() => void endSession().then(() => onSignOut())}>Sign out</button><span className="date-label">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</span></div></header>
       <section className="content">
         {liveTradingEnabled && (automationStatus?.live_problems ?? []).map((p) => (
           <div key={p.kind} role="alert" className="notice-strip" style={{ borderLeftColor: 'var(--down-ink)', color: 'var(--down-ink)', marginBottom: '12px' }}>

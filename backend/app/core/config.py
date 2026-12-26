@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     angel_one_totp_key: str = ""
     # Optional: the public IP to report to Angel One (X-ClientPublicIP). Empty = detect it.
     angel_one_static_ip: str = ""
+    # A new account is a request that the admin approves first. False: the account is created at once.
+    signup_needs_approval: bool = True
     # One PIN for every user opens the Strategy page (at least 4 characters). Empty: locked for everyone.
     strategy_pin: str = ""
     # LIVE orders: MARKET = BUY, target and stop loss all go out as market orders the moment their level
