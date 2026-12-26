@@ -2,7 +2,11 @@
 
 Queries here look across users on purpose, so they run on a session without a user (see app.db: the user
 filter works on `session.info["user_id"]`). Figures of one user come from the same functions as that user's
-own pages, on a session that belongs to them. Broker keys, passwords and the strategy are never returned.
+own pages. Broker keys, passwords and the strategy are never returned.
+
+The database is a long way from the browser and sometimes from the server, so nobody waits for it: everything
+the pages need is read together, kept in memory and read again in the background (see `snapshot`). The page
+gets it in one answer and works out every choice of user, mode and period by itself.
 """
 from __future__ import annotations
 
@@ -10,8 +14,8 @@ import json
 import logging
 import threading
 import time
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -27,11 +31,10 @@ from app.auth.models import AuthSessionRecord, SignupRequestRecord, UserRecord
 
 logger = logging.getLogger(__name__)
 
-RESULTS_SECONDS = 20.0  # a user's trade history is worked out again after this long
-_RESULTS: Optional[tuple[float, dict[str, dict[str, dict[str, dict]]]]] = None
-_RESULTS_LOCK = threading.Lock()
+FRESH_SECONDS = 5.0    # this young: answered as it is
+KEEP_SECONDS = 1800.0  # up to this old: answered at once and read again meanwhile; older: wait for a new one
+MAX_TRADES = 500       # single trades sent with the board, newest first; older ones are asked for by day
 _SUM = ("trades", "wins", "losses", "gross", "costs", "net")
-_MONEY = ("gross", "costs", "net")
 _TRADE = ("id", "instrument", "quantity", "entry_price", "exit_price", "gross", "costs", "net", "exit_reason", "opened_at", "closed_at")
 
 
@@ -60,26 +63,16 @@ def request_row(r: SignupRequestRecord, admins: dict[str, str]) -> dict[str, Any
             "decided_by": admins.get(r.decided_by or "")}
 
 
-def list_requests() -> list[dict[str, Any]]:
-    """Waiting ones first (oldest on top), then the last decisions."""
-    with everyone() as s:
-        waiting = list(s.scalars(select(SignupRequestRecord).where(SignupRequestRecord.status == "pending")
-                                 .order_by(SignupRequestRecord.created_at)))
-        done = list(s.scalars(select(SignupRequestRecord).where(SignupRequestRecord.status != "pending")
-                              .order_by(SignupRequestRecord.decided_at.desc()).limit(50)))
-        names = dict(s.execute(select(UserRecord.id, UserRecord.full_name)
-                               .where(UserRecord.id.in_({r.decided_by for r in done if r.decided_by}))).all())
-        return [request_row(r, names) for r in (*waiting, *done)]
+def list_requests(s: Session, names: dict[str, str]) -> list[dict[str, Any]]:
+    """Waiting ones first (oldest on top), then the last decisions. `names`: user id -> full name."""
+    rows = list(s.scalars(select(SignupRequestRecord).order_by(
+        (SignupRequestRecord.status == "pending").desc(), SignupRequestRecord.decided_at.desc(),
+        SignupRequestRecord.created_at.desc()).limit(150)))
+    waiting = sorted((r for r in rows if r.status == "pending"), key=lambda r: r.created_at)
+    return [request_row(r, names) for r in (*waiting, *(r for r in rows if r.status != "pending"))]
 
 
-def pending_count(s: Optional[Session] = None) -> int:
-    if s is None:
-        with everyone() as own:
-            return pending_count(own)
-    return int(s.scalar(select(func.count(SignupRequestRecord.id)).where(SignupRequestRecord.status == "pending")) or 0)
-
-
-def decide(request_id: str, admin: UserRecord, approve: bool) -> dict[str, Any]:
+def decide(request_id: str, admin: UserRecord, approve: bool) -> None:
     """Approve: the account is created with the details of the request. Each request is decided once."""
     with everyone() as s:
         r = s.scalar(select(SignupRequestRecord).where(SignupRequestRecord.id == request_id).with_for_update())
@@ -101,7 +94,6 @@ def decide(request_id: str, admin: UserRecord, approve: bool) -> dict[str, Any]:
         except IntegrityError as exc:
             s.rollback()
             raise HTTPException(status_code=409, detail="An account with this client ID or email already exists.") from exc
-        return request_row(r, {admin.id: admin.full_name})
 
 
 def _note(s: Session, admin: UserRecord, event: str, message: str) -> None:
@@ -111,27 +103,9 @@ def _note(s: Session, admin: UserRecord, event: str, message: str) -> None:
 # ------------------------------------------------------------------ results
 
 
-def _add(total: dict[str, Any], day: dict[str, Any]) -> None:
-    for k in _SUM:
-        total[k] = total.get(k, Decimal(0)) + Decimal(str(day[k]))
-
-
-def _plain(total: dict[str, Any]) -> dict[str, Any]:
-    out = {k: int(total.get(k, 0)) for k in ("trades", "wins", "losses")}
-    out.update({k: str(Decimal(total.get(k, 0)).quantize(Decimal("0.01"))) for k in _MONEY})
-    decided = out["wins"] + out["losses"]
-    out["win_rate"] = round(out["wins"] * 100 / decided, 2) if decided else None
-    return out
-
-
 def results(s: Session) -> dict[str, dict[str, dict[str, dict]]]:
     """{user id: {"PAPER": {day: figures and trades}, "LIVE": {...}}}, as on each user's own P&L history.
     Read for everyone at once, so it takes two queries however many users there are."""
-    global _RESULTS
-    with _RESULTS_LOCK:
-        hit = _RESULTS
-    if hit is not None and time.monotonic() - hit[0] < RESULTS_SECONDS:
-        return hit[1]
     from app.live_account import history
     from app.portfolio.service import closed_trades, trade_days
 
@@ -141,70 +115,107 @@ def results(s: Session) -> dict[str, dict[str, dict[str, dict]]]:
     books: dict[str, dict[str, list]] = {}
     for r in s.scalars(select(history.LiveOrderBookRecord)):
         books.setdefault(r.user_id or "", {})[r.day] = history.trades_from_orders(json.loads(r.rows_json))
-    out = {uid: {"PAPER": {d["date"]: d for d in trade_days(paper.get(uid, []))[0]},
-                 "LIVE": {d["date"]: d for d in history.trade_days(books.get(uid, {}))[0]}}
-           for uid in {*paper, *books}}
-    with _RESULTS_LOCK:
-        _RESULTS = (time.monotonic(), out)
-    return out
+    return {uid: {"PAPER": {d["date"]: d for d in trade_days(paper.get(uid, []))[0]},
+                  "LIVE": {d["date"]: d for d in history.trade_days(books.get(uid, {}))[0]}}
+            for uid in {*paper, *books}}
 
 
-def _since(days: int) -> str:
-    from app.live_account.service import IST
-
-    return "" if days <= 0 else (datetime.now(IST).date() - timedelta(days=days - 1)).isoformat()
+# ------------------------------------------------------------------ everything, kept in memory
 
 
-MAX_TRADES = 500
+@dataclass
+class Snapshot:
+    started: float  # monotonic time at which the reading began
+    users: list[dict[str, Any]]
+    requests: list[dict[str, Any]]
+    history: dict[str, dict[str, dict[str, dict]]]
+    board: dict[str, Any] = field(default_factory=dict)
 
 
-def overview(mode: str, days: int, user_id: Optional[str] = None, day: Optional[str] = None) -> dict[str, Any]:
-    """The results of one user or of all together: of one `day`, else of the last `days` (0 = all time)."""
-    with everyone() as s:
-        everybody, history, waiting = list_users(s), results(s), pending_count(s)
-    chosen = next((u for u in everybody if u["id"] == user_id), None) if user_id else None
-    if user_id and chosen is None:
-        raise HTTPException(status_code=404, detail="This user does not exist.")
-    users = [u for u in everybody if u["role"] != "admin"]  # an admin account does not trade
-    first = _since(days)
-    total: dict[str, Any] = {}
-    per_day: dict[str, dict[str, Any]] = {}
-    people, trades = [], []
-    for u in [chosen] if chosen else everybody:
-        mine: dict[str, Any] = {}
-        for date, d in history.get(u["id"], {}).get(mode, {}).items():
-            if date == day if day else date >= first:
-                for bucket in (mine, total, per_day.setdefault(date, {})):
-                    _add(bucket, d)
-                trades += [{**{k: t[k] for k in _TRADE}, "date": date, "user": u["full_name"]} for t in d["items"]]
-        if u["role"] == "admin" and not mine:
-            continue
-        people.append({"id": u["id"], "full_name": u["full_name"], "client_id": u["client_id"], **_plain(mine)})
-    people.sort(key=lambda p: (p["trades"] == 0, -Decimal(p["net"])))
+_SNAPSHOT: Optional[Snapshot] = None
+_READ_LOCK = threading.Lock()   # one reading at a time; whoever waits for it uses its result
+_BACKGROUND = threading.Lock()  # held while a background reading is on its way
+
+
+def _read_now(asked: float) -> Snapshot:
+    global _SNAPSHOT
+    with _READ_LOCK:
+        if _SNAPSHOT is not None and _SNAPSHOT.started > asked:
+            return _SNAPSHOT  # read by someone else after this was asked for (never equal: the clock is coarse)
+        started = time.monotonic()
+        with everyone() as s:
+            users = list_users(s)
+            names = {u["id"]: u["full_name"] for u in users}
+            # Trades from before sign-in existed belong to nobody who is listed.
+            history = {uid: modes for uid, modes in results(s).items() if uid in names}
+            snap = Snapshot(started, users, list_requests(s, names), history)
+        snap.board = _board(snap)
+        _SNAPSHOT = snap
+        return snap
+
+
+def warm() -> None:
+    """Read everything again in the background, e.g. while an admin is still signing in."""
+    if not _BACKGROUND.acquire(blocking=False):
+        return
+
+    def _run() -> None:
+        try:
+            _read_now(time.monotonic())
+        except Exception as exc:
+            logger.warning("Admin figures could not be read again: %s", exc)
+        finally:
+            _BACKGROUND.release()
+
+    threading.Thread(target=_run, name="admin-board", daemon=True).start()
+
+
+def snapshot(new: bool = False) -> Snapshot:
+    """`new`: with everything that is in the database at this moment (after a change by the admin)."""
+    now, snap = time.monotonic(), _SNAPSHOT
+    if snap is not None and not new:
+        age = now - snap.started
+        if age < FRESH_SECONDS:
+            return snap
+        if age < KEEP_SECONDS:
+            warm()
+            return snap
+    return _read_now(now)
+
+
+def _trade_row(t: dict[str, Any], user_id: str, mode: str, date: str) -> dict[str, Any]:
+    return {**{k: t[k] for k in _TRADE}, "user_id": user_id, "mode": mode, "date": date}
+
+
+def _board(snap: Snapshot) -> dict[str, Any]:
+    days, trades = [], []
+    for uid, modes in snap.history.items():
+        for mode, by_day in modes.items():
+            for date, d in by_day.items():
+                days.append({"user_id": uid, "mode": mode, "date": date, **{k: d[k] for k in _SUM}})
+                trades += [_trade_row(t, uid, mode, date) for t in d["items"]]
     trades.sort(key=lambda t: t["closed_at"], reverse=True)
-    return {
-        "choices": [{"id": u["id"], "full_name": u["full_name"], "client_id": u["client_id"]} for u in users],
-        "user": chosen,
-        "users": {"total": len(users), "blocked": sum(not u["is_active"] for u in users),
-                  "signed_in": sum(u["devices"] > 0 for u in users),
-                  "algo_running": sum(u["algo_running"] for u in users), "live": sum(u["mode"] == "LIVE" for u in users),
-                  "open_positions": sum(u["open_positions"] for u in users)},
-        "pending_requests": waiting,
-        "result": _plain(total),
-        "daily": [{"date": d, **_plain(per_day[d])} for d in sorted(per_day)],
-        "people": people,
-        "trades": trades[:MAX_TRADES],
-        "trades_left_out": max(0, len(trades) - MAX_TRADES),
-    }
+    return {"users": snap.users, "requests": snap.requests, "days": days, "trades": trades[:MAX_TRADES]}
+
+
+def board(new: bool = False) -> dict[str, Any]:
+    """All the admin pages need, in one answer. `age`: how many seconds old it is."""
+    snap = snapshot(new)
+    return {**snap.board, "age": round(time.monotonic() - snap.started, 1)}
+
+
+def day_trades(mode: str, date: str, user_id: Optional[str] = None) -> list[dict[str, Any]]:
+    out = []
+    for uid, modes in snapshot().history.items():
+        if user_id in (None, uid):
+            out += [_trade_row(t, uid, mode, date) for t in modes[mode].get(date, {}).get("items", [])]
+    return sorted(out, key=lambda t: t["closed_at"], reverse=True)
 
 
 # ------------------------------------------------------------------ users
 
 
-def list_users(s: Optional[Session] = None) -> list[dict[str, Any]]:
-    if s is None:
-        with everyone() as own:
-            return list_users(own)
+def list_users(s: Session) -> list[dict[str, Any]]:
     from app.broker.models import BrokerAccountConfigRecord as Broker
     from app.execution.live_state import real_exposure
     from app.execution.models import PaperPositionRecord
@@ -237,20 +248,14 @@ def list_users(s: Optional[Session] = None) -> list[dict[str, Any]]:
 
 
 def user_detail(user_id: str) -> dict[str, Any]:
-    with everyone() as s:
-        user = next((u for u in list_users(s) if u["id"] == user_id), None)
-        if user is None:
-            raise HTTPException(status_code=404, detail="This user does not exist.")
-        mine, recent = results(s).get(user_id, {}), activity(user_id=user_id, limit=30, s=s)
-    modes = {}
+    snap = snapshot()
+    if not any(u["id"] == user_id for u in snap.users):
+        raise HTTPException(status_code=404, detail="This user does not exist.")
+    trades = {}
     for mode in ("PAPER", "LIVE"):
-        days = mine.get(mode, {})
-        total: dict[str, Any] = {}
-        for d in days.values():
-            _add(total, d)
-        trades = [t for date in sorted(days, reverse=True) for t in days[date]["items"]][:20]
-        modes[mode] = {"total": _plain(total), "trades": trades}
-    return {"user": user, "results": modes, "activity": recent}
+        days = snap.history.get(user_id, {}).get(mode, {})
+        trades[mode] = [_trade_row(t, user_id, mode, date) for date in sorted(days, reverse=True) for t in days[date]["items"]][:20]
+    return {"trades": trades, "activity": activity(user_id=user_id, limit=30)}
 
 
 def _target(s: Session, user_id: str, admin: UserRecord) -> UserRecord:
@@ -281,12 +286,22 @@ def set_blocked(user_id: str, admin: UserRecord, blocked: bool) -> None:
               f"{user.full_name} ({user.client_id}) {'blocked' if blocked else 'unblocked'}")
         s.commit()
     _evict_auth_cache(user_id=user_id)
-    if blocked:
+    if blocked and _algo_in_use(user_id):
         from app.risk.square_off import stop_user_algo
 
         with app_db.SessionLocal() as mine:
             mine.info["user_id"] = user_id
             stop_user_algo(mine, user_id, "BLOCKED_BY_ADMIN")
+
+
+def _algo_in_use(user_id: str) -> bool:
+    """Running, or loaded on this server (paused, perhaps holding a position)."""
+    from app.strategy import user_strategy_registry as usr
+    from app.strategy.algo_state import is_algo_running
+
+    with usr._REGISTRY_LOCK:
+        loaded = user_id in usr._user_strategy_engines or user_id in usr._user_side_engines
+    return loaded or is_algo_running(user_id)
 
 
 def sign_out_everywhere(user_id: str, admin: UserRecord) -> int:
@@ -304,16 +319,13 @@ def sign_out_everywhere(user_id: str, admin: UserRecord) -> int:
 # ------------------------------------------------------------------ activity
 
 
-def activity(user_id: Optional[str] = None, severity: Optional[str] = None, limit: int = 100,
-             s: Optional[Session] = None) -> list[dict[str, Any]]:
-    if s is None:
-        with everyone() as own:
-            return activity(user_id, severity, limit, own)
+def activity(user_id: Optional[str] = None, severity: Optional[str] = None, limit: int = 100) -> list[dict[str, Any]]:
     stmt = select(SystemLogRecord, UserRecord.full_name).outerjoin(UserRecord, UserRecord.id == SystemLogRecord.user_id)
     if user_id:
         stmt = stmt.where(SystemLogRecord.user_id == user_id)
     if severity:
         stmt = stmt.where(SystemLogRecord.severity == severity)
-    rows = s.execute(stmt.order_by(SystemLogRecord.created_at.desc(), SystemLogRecord.id.desc()).limit(limit)).all()
+    with everyone() as s:
+        rows = s.execute(stmt.order_by(SystemLogRecord.created_at.desc(), SystemLogRecord.id.desc()).limit(limit)).all()
     return [{"id": r.id, "at": _iso(r.created_at), "user": name, "severity": r.severity, "category": r.category,
              "event": r.event, "message": r.message, "instrument": r.instrument_identifier} for r, name in rows]

@@ -21,39 +21,14 @@ Admin = Annotated[UserRecord, Depends(require_admin)]
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"], include_in_schema=False, dependencies=[Depends(require_admin)])
 
 
-@router.get("/pending")
-def pending() -> dict:
-    return {"pending": service.pending_count()}
+@router.get("/board")
+def board() -> dict:
+    return service.board()
 
 
-@router.get("/overview")
-def overview(
-    mode: Literal["PAPER", "LIVE"] = "PAPER",
-    days: Annotated[int, Query(ge=0, le=3650)] = 30,
-    user_id: Optional[str] = None,
-    day: Optional[date] = None,
-) -> dict:
-    return service.overview(mode, days, user_id, day.isoformat() if day else None)
-
-
-@router.get("/requests")
-def requests() -> list[dict]:
-    return service.list_requests()
-
-
-@router.post("/requests/{request_id}/approve")
-def approve(request_id: str, admin: Admin) -> dict:
-    return service.decide(request_id, admin, True)
-
-
-@router.post("/requests/{request_id}/reject")
-def reject(request_id: str, admin: Admin) -> dict:
-    return service.decide(request_id, admin, False)
-
-
-@router.get("/users")
-def users() -> list[dict]:
-    return service.list_users()
+@router.get("/trades")
+def trades(mode: Literal["PAPER", "LIVE"], day: date, user_id: Optional[str] = None) -> list[dict]:
+    return service.day_trades(mode, day.isoformat(), user_id)
 
 
 @router.get("/users/{user_id}")
@@ -61,21 +36,37 @@ def user(user_id: str) -> dict:
     return service.user_detail(user_id)
 
 
+# Every change answers with the board as it is afterwards, so the page need not ask again.
+
+
+@router.post("/requests/{request_id}/approve")
+def approve(request_id: str, admin: Admin) -> dict:
+    service.decide(request_id, admin, True)
+    return service.board(new=True)
+
+
+@router.post("/requests/{request_id}/reject")
+def reject(request_id: str, admin: Admin) -> dict:
+    service.decide(request_id, admin, False)
+    return service.board(new=True)
+
+
 @router.post("/users/{user_id}/block")
 def block(user_id: str, admin: Admin) -> dict:
     service.set_blocked(user_id, admin, True)
-    return {"is_active": False}
+    return service.board(new=True)
 
 
 @router.post("/users/{user_id}/unblock")
 def unblock(user_id: str, admin: Admin) -> dict:
     service.set_blocked(user_id, admin, False)
-    return {"is_active": True}
+    return service.board(new=True)
 
 
 @router.post("/users/{user_id}/sign-out")
 def sign_out(user_id: str, admin: Admin) -> dict:
-    return {"ended": service.sign_out_everywhere(user_id, admin)}
+    service.sign_out_everywhere(user_id, admin)
+    return service.board(new=True)
 
 
 @router.get("/activity")

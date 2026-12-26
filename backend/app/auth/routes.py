@@ -434,6 +434,10 @@ def login(body: LoginBody, request: Request, response: Response, db: Session = D
     user.last_login_at = _now()
     access, refresh, expires_at = _session_pair(db, user)
     db.commit()
+    if user.role == "admin" and db.bind is not None and db.bind.dialect.name != "sqlite":
+        from app.admin.service import warm
+
+        warm()  # the admin pages open with their figures ready
     from app.strategy.access import forget
 
     forget(response)  # the Strategy page starts locked

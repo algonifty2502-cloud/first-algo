@@ -1934,16 +1934,6 @@ th.num {
   overflow-wrap: anywhere;
 }
 
-.admin-outdated {
-  opacity: 0.4;
-  pointer-events: none;
-}
-
-.admin-bar .admin-actions > .admin-loading {
-  width: auto;
-  color: var(--text-secondary);
-}
-
 .activity-text {
   min-width: 260px;
   white-space: normal;
