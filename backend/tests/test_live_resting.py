@@ -69,7 +69,7 @@ def test_gap_above_c2_high_never_buys_higher(live_user, monkeypatch):
     assert not eng.setup.has_active_position
     assert ("ORD1", "STOPLOSS") in fake.cancelled
     assert fake.net.get(SYMBOL, 0) == 0
-    assert "never bought above C2 high" in (eng.setup.invalidation_reason or "")
+    assert "never bought above the trigger price" in (eng.setup.invalidation_reason or "")
 
 
 def test_pause_cancels_the_resting_buy(live_user):

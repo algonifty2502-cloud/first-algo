@@ -692,7 +692,7 @@ def _take_fill(user_id: str, side: str, engine: Any, order: RestingOrder, st: An
         with app_db.SessionLocal() as session:
             session.info["user_id"] = user_id
             _save_live(session, s, event="live_order_filled",
-                       message=f"Live BUY filled at C2 high: {order.symbol} x{filled} @ ₹{avg}", symbol=order.symbol,
+                       message=f"Live BUY filled at its trigger price: {order.symbol} x{filled} @ ₹{avg}", symbol=order.symbol,
                        details={"order_id": order.order_id, "filled_quantity": filled, "average_price": str(avg),
                                 "stop_loss": str(s.stop_loss_level), "target": str(s.target_level)})
         logger.warning("LIVE BUY FILLED on touch: %s x%s @ ₹%s", order.symbol, filled, avg)

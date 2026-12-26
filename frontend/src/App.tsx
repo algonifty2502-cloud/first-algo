@@ -3,6 +3,7 @@ import { CandleStage } from './components/CandleStage'
 import { GlassConfirmModal, GlassConfirmOptions } from './components/GlassConfirmModal'
 import { GlassFormModal } from './components/GlassFormModal'
 import { GlassSelect } from './components/GlassSelect'
+import { StrategyLock } from './components/StrategyLock'
 import { THEME_KEY, ThemeSwitch } from './components/ThemeSwitch'
 import { NavIcon, SceneCandles } from './components/Icons'
 import { GlassToastViewport, ToastItem, ToastTone, getToastDurationMs } from './components/GlassToastViewport'
@@ -107,10 +108,13 @@ type PnlHistory = { days: PnlDay[]; totals: Omit<PnlDay, 'date' | 'items'>; toda
 
 type AutomationStatus = {
   automation: string
-  setup_state: string
+  /** The Strategy page is unlocked; without it the server leaves the strategy out of its answers. */
+  strategy_open?: boolean
+  order_messages?: string[]
+  setup_state?: string
   status_message?: string
-  entry_mapping: string
-  entry_mapping_approved: boolean
+  entry_mapping?: string
+  entry_mapping_approved?: boolean
   strategy_name?: string
   three_candle_setup?: ThreeCandleSetupSummary
   ce_setup?: ThreeCandleSetupSummary
@@ -373,6 +377,9 @@ const getTodayDateString = (): string => new Date().toLocaleDateString('en-CA', 
 const toIstDateKey = (value: string | null | undefined): string => value ? new Date(value).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }) : ''
 /** Auto-strike: the ATM when it is a full hundred, else the next full hundred out of the money. Same rule as the server. */
 const autoStrikeFor = (side: 'CE' | 'PE', atm: number): number => (side === 'CE' ? Math.ceil(atm / 100) : Math.floor(atm / 100)) * 100
+const STRATEGY_URL = '/api/v1/strategy/access'
+const STRATEGY_IDLE_MS = 5 * 60 * 1000   // not touched for this long: the Strategy page locks itself
+const STRATEGY_KEEP_MS = 4 * 60 * 1000   // in use: the server is told this often (it closes after 10 minutes)
 const msUntilNextIstMidnight = (): number => {
   const istNowMs = Date.now() + 330 * 60 * 1000
   const msInDay = 24 * 60 * 60 * 1000
@@ -1608,7 +1615,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     const send = (confirmLive: boolean) => runAction(async () => {
       await request('/api/v1/strategy/three-candle/simulate-entry', { method: 'POST', body: JSON.stringify({ side: 'CE', ce_strike: Number(ceStrike) || undefined, pe_strike: Number(peStrike) || undefined, expiry: selectedExpiry || expiries[0]?.date || undefined, ...(confirmLive ? { confirm_live: true } : {}) }) })
       setOverviewTab('position')
-    }, confirmLive ? 'REAL BUY order sent to Angel One. Check the Order tab for its result.' : '3-Candle strategy breakout confirmed on selected strike! Virtual BUY order filled.', () => syncExecutionState(false))
+    }, confirmLive ? 'REAL BUY order sent to Angel One. Check the Order tab for its result.' : 'Test BUY filled with virtual money.', () => syncExecutionState(false))
     if (!liveTradingEnabled) {
       void send(false)
       return
@@ -1731,6 +1738,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
       automationStatus?.ce_setup?.status_message,
       automationStatus?.pe_setup?.status_message,
       automationStatus?.three_candle_setup?.status_message,
+      ...(automationStatus?.order_messages ?? []),
     ]
     for (const rawMsg of candidates) {
       if (!rawMsg) continue
@@ -1746,6 +1754,39 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
       pushToast(msg, 'error', `engine-err-${msg}`)
     }
   }, [automationStatus, orders, pushToast])
+
+  const strategyOpen = !!automationStatus?.strategy_open
+  const unlockStrategy = async (pin: string) => {
+    await request(STRATEGY_URL, { method: 'POST', body: JSON.stringify({ pin }) })
+    await syncExecutionState(false)
+  }
+  const lockStrategy = useCallback(async () => {
+    setAutomationStatus((prev) => prev && {
+      ...prev, strategy_open: false, ce_setup: undefined, pe_setup: undefined, three_candle_setup: undefined, setup_state: undefined, status_message: undefined,
+    })
+    try { await request(STRATEGY_URL, { method: 'DELETE' }) } catch { /* the server closes it by itself */ }
+    await syncExecutionState(false)
+  }, [syncExecutionState])
+  useEffect(() => {
+    if (!strategyOpen) return
+    let touched = Date.now()
+    let kept = Date.now()
+    const touch = () => { touched = Date.now() }
+    const events = ['pointerdown', 'pointermove', 'keydown', 'scroll', 'touchstart'] as const
+    events.forEach((name) => window.addEventListener(name, touch, { passive: true, capture: true }))
+    const iv = setInterval(() => {
+      if (Date.now() - touched > STRATEGY_IDLE_MS) { void lockStrategy(); return }
+      if (Date.now() - kept < STRATEGY_KEEP_MS) return
+      kept = Date.now()
+      request<{ open: boolean }>(`${STRATEGY_URL}/keep`, { method: 'POST' })
+        .then((res) => { if (!res.open) void lockStrategy() })
+        .catch(() => undefined)
+    }, 5000)
+    return () => {
+      clearInterval(iv)
+      events.forEach((name) => window.removeEventListener(name, touch, { capture: true }))
+    }
+  }, [strategyOpen, lockStrategy])
 
   // LIVE notices of the server (target not placed, position closed in the Angel One app, ...), once each.
   const seenLiveNoticesRef = useRef(new Set<string>())
@@ -1801,7 +1842,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
     <aside className={`sidebar ${navOpen ? 'nav-open' : ''}`}>
       <div className="brand"><img className="brand-mark brand-logo" src="/logo-192.png" alt="NIFTY System Desk logo" width={34} height={34} /><span>NIFTY<span className="brand-sub">SYSTEM DESK</span></span><button type="button" className="nav-close" aria-label="Close menu" onClick={() => setNavOpen(false)}>×</button></div>
       <div className="session-label">MULTI-BROKER TRADING · INDIA</div>
-      <nav aria-label="Dashboard pages">{nav.map(([key, label]) => <button key={key} title={label} aria-label={label} aria-current={page === key ? 'page' : undefined} className={`nav-item ${page === key ? 'active' : ''}`} onClick={() => { setPage(key); setError(''); setNotice(''); setNavOpen(false) }}><NavIcon name={key} />{label}</button>)}</nav>
+      <nav aria-label="Dashboard pages">{nav.map(([key, label]) => <button key={key} title={label} aria-label={key === 'strategy' && !strategyOpen ? `${label} (locked)` : label} aria-current={page === key ? 'page' : undefined} className={`nav-item ${page === key ? 'active' : ''}`} onClick={() => { setPage(key); setError(''); setNotice(''); setNavOpen(false) }}><NavIcon name={key} />{label}{key === 'strategy' && !strategyOpen && <svg className="nav-lock" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 10.5h12v9H6zM8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" /></svg>}</button>)}</nav>
       <ThemeSwitch />
       <div className="side-bottom">
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '3px' }}>
@@ -1931,14 +1972,6 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
               )
             })()}
             <Metric label="WIN RATE" value={portfolio?.win_rate_pct == null ? '—' : `${portfolio.win_rate_pct}%`} detail={`${liveTradingEnabled ? 'Demat · ' : ''}${portfolio?.winning_trades ?? 0} wins · ${portfolio?.losing_trades ?? 0} losses`} />
-            <CandleStage
-              ce={automationStatus?.ce_setup}
-              pe={automationStatus?.pe_setup}
-              ceName={`${ceStrike} CE`}
-              peName={`${peStrike} PE`}
-              legsOn={legsOn}
-              onOpen={() => setPage('strategy')}
-            />
           </section>
           {(() => {
             const strikeOptions: number[] = []
@@ -2413,41 +2446,24 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
               </div>
 
               {(() => {
-                const ceSl = automationStatus?.ce_setup?.levels?.c2_low_sl
-                const peSl = automationStatus?.pe_setup?.levels?.c2_low_sl
-                const ceTgt = automationStatus?.ce_setup?.levels?.target_level
-                const cePts = automationStatus?.ce_setup?.levels?.target_points
-                const peTgt = automationStatus?.pe_setup?.levels?.target_level
-                const pePts = automationStatus?.pe_setup?.levels?.target_points
-                // While a LIVE position is open: its own stop loss and target.
-                const held = liveTradingEnabled ? (portfolio?.open_positions ?? []).filter((p) => /(CE|PE)$/.test(p.instrument_identifier)) : []
-                const heldPrices = (price: (p: Position) => string | null) =>
-                  held.map((p) => `${p.instrument_identifier.slice(-2)} ${price(p) ? money(price(p)) : 'Not set'}`).join(' · ')
-                const byHand = held.some((p) => !p.algo_position)
-                const slDisplay = held.length ? heldPrices((p) => p.stop_loss_price) : ceSl && peSl
-                  ? `CE ₹${ceSl} · PE ₹${peSl}`
-                  : ceSl
-                    ? `CE ₹${ceSl}`
-                    : peSl
-                      ? `PE ₹${peSl}`
-                      : 'C2 Low − 0.50'
-                const tgtDisplay = held.length ? heldPrices((p) => p.target_price) : ceTgt && peTgt
-                  ? `CE ₹${ceTgt} · PE ₹${peTgt}`
-                  : ceTgt
-                    ? `CE ₹${ceTgt}${cePts ? ` (+${cePts})` : ''}`
-                    : peTgt
-                      ? `PE ₹${peTgt}${pePts ? ` (+${pePts})` : ''}`
-                      : '80% × C2 Range'
+                // The stop loss and target of what is open. The strategy behind them is on its own page.
+                const held = (portfolio?.open_positions ?? []).filter((p) => /(CE|PE)$/.test(p.instrument_identifier))
+                const heldPrices = (price: (p: Position) => string | null) => held.length
+                  ? held.map((p) => `${p.instrument_identifier.slice(-2)} ${price(p) ? money(price(p)) : 'Not set'}`).join(' · ')
+                  : 'Set by the strategy'
+                const source = !held.length ? 'AUTOMATIC' : liveTradingEnabled && held.some((p) => !p.algo_position) ? 'ANGEL ONE ORDER' : 'OPEN POSITION'
+                const slDisplay = heldPrices((p) => p.stop_loss_price)
+                const tgtDisplay = heldPrices((p) => p.target_price)
                 return (
                   <div className="risk-snapshot-grid">
                     <div className="risk-snapshot-tile is-sl">
                       <div className="risk-snapshot-head">
                         <span>Stop loss</span>
-                        <span className="risk-snapshot-tag" style={{ color: 'var(--down-ink)' }}>{byHand ? 'ANGEL ONE ORDER' : 'C2 LOW − 0.50'}</span>
+                        <span className="risk-snapshot-tag" style={{ color: 'var(--down-ink)' }}>{source}</span>
                       </div>
                       <div
                         className="risk-snapshot-value"
-                        style={{ color: 'var(--down-value)', fontSize: (held.length ? held.length > 1 : ceSl && peSl) ? '12.5px' : undefined }}
+                        style={{ color: 'var(--down-value)', fontSize: held.length > 1 ? '12.5px' : undefined }}
                         title={slDisplay}
                       >
                         {slDisplay}
@@ -2456,11 +2472,11 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                     <div className="risk-snapshot-tile is-target">
                       <div className="risk-snapshot-head">
                         <span>Profit target</span>
-                        <span className="risk-snapshot-tag" style={{ color: 'var(--up-ink)' }}>{byHand ? 'ANGEL ONE ORDER' : '80% C2 RANGE'}</span>
+                        <span className="risk-snapshot-tag" style={{ color: 'var(--up-ink)' }}>{source}</span>
                       </div>
                       <div
                         className="risk-snapshot-value"
-                        style={{ color: 'var(--up-value)', fontSize: (held.length ? held.length > 1 : ceTgt && peTgt) ? '12.5px' : undefined }}
+                        style={{ color: 'var(--up-value)', fontSize: held.length > 1 ? '12.5px' : undefined }}
                         title={tgtDisplay}
                       >
                         {tgtDisplay}
@@ -3091,45 +3107,8 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
               <span className="eyebrow">ENTRY GUARDRAILS & STRATEGY RISK CONTROLS</span>
               <h2>Risk management & Strategy Exit Rules</h2>
               <p className="subheading">
-                Stop loss and Profit target are strictly governed by the 3-candle strategy on the underlying NIFTY chart.
+                Stop loss and profit target are set by the strategy for every trade.
               </p>
-
-              <div className="risk-rule-box">
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-                    <span style={{ fontSize: '11px', color: 'var(--text-secondary)', fontWeight: 600 }}>STOP LOSS (STRATEGY RULE)</span>
-                    <span className="tag red">C2 LOW − 0.50</span>
-                  </div>
-                  <div style={{ fontSize: '15px', fontWeight: 700, color: 'var(--down-ink)' }}>
-                    {(() => {
-                      const ceSl = automationStatus?.ce_setup?.levels?.c2_low_sl
-                      const peSl = automationStatus?.pe_setup?.levels?.c2_low_sl
-                      if (ceSl && peSl) return `CE ₹${ceSl} · PE ₹${peSl}`
-                      if (ceSl) return `CE ₹${ceSl} (Selected Strike C2 Low − 0.50)`
-                      if (peSl) return `PE ₹${peSl} (Selected Strike C2 Low − 0.50)`
-                      return 'Candle 2 Low − 0.50 (Selected Strike)'
-                    })()}
-                  </div>
-                  <small style={{ color: 'var(--text-muted)', fontSize: '11px' }}>Fail-closed exit: triggers immediately if the option rate goes below C2 low − 0.50</small>
-                </div>
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
-                    <span style={{ fontSize: '11px', color: 'var(--text-secondary)', fontWeight: 600 }}>PROFIT TARGET (STRATEGY RULE)</span>
-                    <span className="tag lime">80% C2 RANGE</span>
-                  </div>
-                  <div style={{ fontSize: '15px', fontWeight: 700, color: 'var(--up-ink)' }}>
-                    {(() => {
-                      const ceT = automationStatus?.ce_setup?.levels
-                      const peT = automationStatus?.pe_setup?.levels
-                      if (ceT?.target_level && peT?.target_level) return `CE ₹${ceT.target_level} · PE ₹${peT.target_level}`
-                      if (ceT?.target_level) return `CE ₹${ceT.target_level} (+${ceT.target_points} pts)`
-                      if (peT?.target_level) return `PE ₹${peT.target_level} (+${peT.target_points} pts)`
-                      return '(C2 High − C2 Low) × 80% (Selected Strike)'
-                    })()}
-                  </div>
-                  <small style={{ color: 'var(--text-muted)', fontSize: '11px' }}>Dynamic target: 80% of C2 range above entry breakout</small>
-                </div>
-              </div>
 
               <form className="form-grid" onSubmit={saveRisk}>
                 <Field label="Capital allocation (%)" value={riskForm.capital_allocation_pct} onChange={(v) => setRiskForm({ ...riskForm, capital_allocation_pct: v })} type="number" />
@@ -3140,8 +3119,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
               </form>
 
               <div className="guardrail-list" style={{ marginTop: '16px' }}>
-                <Guard label="Strategy Stop Loss" value="Strictly Candle 2 Low on underlying NIFTY chart (dynamic per setup)" />
-                <Guard label="Strategy Profit Target" value="Strictly (C2 High − C2 Low) × 80% on underlying NIFTY chart" />
+                <Guard label="Stop loss and target" value="Set by the strategy for every trade" />
                 <Guard label="Square off" value={`${(risk?.square_off_time ?? riskForm.square_off_time).slice(0, 5)} IST`} />
                 <Guard label="Open positions" value="Concurrent CE + PE (max 1 CE + 1 PE)" />
                 <Guard label="Emergency stop" value={risk?.emergency_stop ? 'ACTIVE (TRADING BLOCKED)' : 'Inactive'} />
@@ -3150,10 +3128,20 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
             </section>
           </div>
         )}
-        {page === 'strategy' && (() => {
+        {page === 'strategy' && !strategyOpen && (automationStatus
+          ? <StrategyLock onUnlock={unlockStrategy} />
+          : <section className="panel full-panel"><Empty title={loading ? 'Loading…' : 'Strategy unavailable'} detail="The server has not answered yet." /></section>)}
+        {page === 'strategy' && strategyOpen && (() => {
           const tc = (strategySideTab === 'CE' ? automationStatus?.ce_setup : automationStatus?.pe_setup) ?? automationStatus?.three_candle_setup
           const sideContractLabel = tc?.position?.selected_contract ?? tc?.position?.selected_ce_contract ?? tc?.instrument_id ?? `NIFTY ${strategySideTab}`
-          return (
+          return (<>
+            <CandleStage
+              ce={automationStatus?.ce_setup}
+              pe={automationStatus?.pe_setup}
+              ceName={`${ceStrike} CE`}
+              peName={`${peStrike} PE`}
+              legsOn={legsOn}
+            />
             <section className="panel full-panel">
               <div className="panel-head order-history-head">
                 <div>
@@ -3187,6 +3175,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                   >
                     Reset Setup ↻
                   </button>
+                  <button type="button" className="secondary-button" onClick={() => void lockStrategy()}>Lock</button>
                 </div>
               </div>
 
@@ -3334,7 +3323,7 @@ function DashboardApp({ user, onSignOut }: { user: AppUser; onSignOut: (reason?:
                 <Guard label="Fail-Closed Architecture" value="Feed disconnects, missing candles or emergency stop immediately invalidate setup." />
               </div>
             </section>
-          )
+          </>)
         })()}
         {page === 'system' && <div className="settings-grid"><section className="panel full-panel"><span className="eyebrow">SYSTEM CONNECTIONS</span><h2>Service status</h2><div className="guardrail-list"><Guard label="API" value={health?.status === 'ok' ? 'Connected' : error ? 'Unavailable' : 'Checking'} /><Guard label="Database" value={health?.database ?? 'Checking'} /><Guard label="Execution mode" value={multiBrokers?.execution_mode ?? 'PAPER'} /><Guard label="Algorithm" value="Stopped" /><Guard label="Market data" value={liveProvider.connected ? 'Connected' : 'LIVE DATA NOT CONNECTED'} /></div><button className="secondary-button" onClick={() => void refresh()} disabled={loading}>{loading ? 'Checking…' : 'Refresh connections'}</button></section><section className="panel full-panel"><span className="eyebrow">ORDER SAFETY</span><h2>Live execution safeguards</h2><div className="guardrail-list"><Guard label="Mode" value={multiBrokers?.live_trading_enabled ? 'LIVE (real broker orders)' : 'PAPER only'} /><Guard label="Live broker requests" value={multiBrokers?.live_trading_enabled ? `Enabled · ${(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')}` : 'Disabled'} /><Guard label="Order route" value={`${(multiBrokers?.selected_broker ?? 'ANGEL_ONE').replace('_', ' ')} · ${(multiBrokers?.brokers ?? []).some((b) => b.broker === (multiBrokers?.selected_broker ?? 'ANGEL_ONE') && b.connected) ? 'Connected' : 'Not connected'}`} /><Guard label="Emergency stop" value={risk?.emergency_stop ? 'Active' : 'Inactive'} /></div><button className={risk?.emergency_stop ? 'secondary-button' : 'danger-button'} disabled={saving} onClick={() => void toggleEmergencyStop()}>{risk?.emergency_stop ? 'Reset emergency stop' : 'Emergency Stop'}</button></section><section className="panel full-panel log-panel"><div className="panel-head"><div><span className="eyebrow">PERSISTED AUDIT EVENTS</span><h2>System logs</h2></div><button className="text-action" onClick={() => void request<LogEntry[]>('/api/v1/system/logs?limit=200').then(setLogs).catch((reason) => setError(reason instanceof Error ? reason.message : 'Could not load system logs'))}>Refresh logs ↻</button></div>{logs.length ? <div className="log-list">{logs.map((log) => <article className="log-entry" key={log.id}><span className={`log-level ${log.severity.toLowerCase()}`}>{log.severity}</span><div className="log-copy"><div><strong>{log.event.replaceAll('_', ' ')}</strong><span>{log.category}</span></div><p>{log.message}</p>{log.instrument_identifier && <small>{log.instrument_identifier}</small>}</div><time>{dateTime(log.created_at)}</time></article>)}</div> : <Empty title="No audit events recorded" detail="User settings, market data imports, contract selection, and paper execution activity will appear here." />}</section></div>}
         <footer className="page-footer"><span>{liveTradingEnabled ? 'Live environment · real orders via connected demat account' : 'Paper environment · live order execution disabled'}</span><span>{loading ? 'Updating…' : `Updated ${new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}`}</span></footer>

@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.db import get_db
+from app.strategy.access import hide_strategy, require_open
 from app.strategy.engine import LLHLEvent
 from app.strategy.entry_engine import VolumeRule
 from app.strategy.service import read_structure_events
@@ -73,7 +74,7 @@ class AutomationSidesRequest(BaseModel):
     pe_enabled: bool
 
 
-@router.get("/patterns", response_model=list[LLHLEvent])
+@router.get("/patterns", response_model=list[LLHLEvent], dependencies=[Depends(require_open)])
 def pattern_history(
     instrument_id: Annotated[str, Query(min_length=1, max_length=100)],
     limit: Annotated[int, Query(ge=1, le=1000)] = 200,
@@ -83,7 +84,7 @@ def pattern_history(
     return read_structure_events(db, instrument_id, limit)
 
 
-@router.get("/three-candle/status")
+@router.get("/three-candle/status", include_in_schema=False, dependencies=[Depends(require_open)])
 def three_candle_status(db: Session = Depends(get_db)) -> dict:
     """Return comprehensive 3-candle strategy state and dashboard summary for the authenticated user."""
     user_id = db.info.get("user_id")
@@ -105,7 +106,7 @@ def three_candle_status(db: Session = Depends(get_db)) -> dict:
     return summary
 
 
-@router.post("/three-candle/tick")
+@router.post("/three-candle/tick", include_in_schema=False, dependencies=[Depends(require_open)])
 def process_live_tick(body: TickInput, db: Session = Depends(get_db)) -> dict:
     """Process a live intrabar tick against the authenticated user's 3-candle state machine."""
     user_id = db.info.get("user_id")
@@ -118,7 +119,7 @@ def process_live_tick(body: TickInput, db: Session = Depends(get_db)) -> dict:
     return engine.get_dashboard_summary()
 
 
-@router.post("/three-candle/candle")
+@router.post("/three-candle/candle", include_in_schema=False, dependencies=[Depends(require_open)])
 def process_completed_candle(body: CandleInput, db: Session = Depends(get_db)) -> dict:
     """Process a completed 5-minute candle against the authenticated user's 3-candle state machine."""
     user_id = db.info.get("user_id")
@@ -146,7 +147,7 @@ class SimulationEntryRequest(BaseModel):
     confirm_live: bool = False
 
 
-@router.post("/three-candle/reset")
+@router.post("/three-candle/reset", include_in_schema=False, dependencies=[Depends(require_open)])
 def reset_strategy_engine(db: Session = Depends(get_db)) -> dict:
     """Reset the authenticated user's 3-candle strategy state to IDLE across CE, PE, and legacy engines."""
     from sqlalchemy import select
@@ -199,11 +200,18 @@ def reset_strategy_engine(db: Session = Depends(get_db)) -> dict:
     return {"message": "3-candle strategy engine reset to IDLE", "summary": engine.get_dashboard_summary()}
 
 
-@router.post("/three-candle/simulate-entry")
-def simulate_strategy_entry(
+@router.post("/three-candle/simulate-entry", include_in_schema=False)
+def test_buy(
     body: Optional[SimulationEntryRequest] = None,
     db: Session = Depends(get_db),
 ) -> dict:
+    result = simulate_strategy_entry(body, db)
+    if not db.info.get("strategy_open", True):
+        result.pop("summary", None)
+    return result
+
+
+def simulate_strategy_entry(body: Optional[SimulationEntryRequest], db: Session) -> dict:
     """
     Tests the approved 3-candle breakout entry on the user's selected NIFTY CE/PE strike
     using that strike's live option rate (never fixed prices when a live strike quote exists).
@@ -378,7 +386,15 @@ def simulate_strategy_entry(
 
 @router.get("/automation/status")
 def automation_status(db: Session = Depends(get_db)) -> dict:
-    """Show user-isolated automation status with full 3-Candle Breakout Strategy integration."""
+    """The user's automation status; the strategy in it only while the Strategy page is unlocked."""
+    status = _automation_status(db)
+    # Known for every web request (set at sign-in check); absent only when the server asks itself.
+    opened = getattr(db, "info", {}).get("strategy_open", True) if hasattr(db, "info") else True
+    return {**(status if opened else hide_strategy(status)), "strategy_open": opened}
+
+
+def _automation_status(db: Session) -> dict:
+    """User-isolated automation status with full 3-Candle Breakout Strategy integration."""
     try:
         from app.market_data.angel_one_feed import angel_one_feed
         from app.broker.base import BrokerType
@@ -713,7 +729,7 @@ def set_automation_sides(body: AutomationSidesRequest, db: Session = Depends(get
 
     A leg switched OFF starts no new setup and takes no new entry; a position it already holds
     stays protected by its SL / target. A leg switched ON while the algo runs starts fresh,
-    looking for a new Candle 1 from the next completed candle.
+    looking for a new setup from the next completed candle.
     """
     from app.strategy.algo_state import enabled_sides, is_algo_running, set_enabled_sides
 

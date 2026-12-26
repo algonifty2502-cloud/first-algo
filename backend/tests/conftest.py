@@ -144,3 +144,10 @@ def pytest_unconfigure(config):
     except Exception:
         pass
     shutil.rmtree(_TMP_DIR, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _strategy_unlocked(request, monkeypatch):
+    """The Strategy page's PIN is entered, except for the tests of the PIN itself."""
+    if "strategy_pin" not in request.node.nodeid:
+        monkeypatch.setattr("app.strategy.access.is_open", lambda _request, _user_id: True)

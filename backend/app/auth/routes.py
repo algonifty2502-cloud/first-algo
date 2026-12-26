@@ -177,6 +177,9 @@ def _cookies(
 
 
 def _clear_cookies(response: Response) -> None:
+    from app.strategy.access import forget
+
+    forget(response)
     for key in ("nifty_access", "nifty_refresh", "nifty_csrf", "nifty_logged_in"):
         response.delete_cookie(key, path="/", secure=settings.auth_cookie_secure, httponly=key not in ("nifty_csrf", "nifty_logged_in"), samesite=settings.auth_cookie_samesite)
 
@@ -263,6 +266,14 @@ def _session_pair(db: Session, user: UserRecord) -> tuple[str, str, datetime]:
     return _access_token(user, row), refresh, expires_at
 
 
+def _note_user(request: Request, db: Session, user: UserRecord) -> None:
+    from app.strategy.access import is_open
+
+    request.state.user_id = user.id
+    db.info["user_id"] = user.id
+    db.info["strategy_open"] = is_open(request, user.id)
+
+
 async def require_authenticated_user(request: Request, db: Session = Depends(get_db)) -> UserRecord:
     token = request.cookies.get("nifty_access")
     if not token:
@@ -294,8 +305,7 @@ async def require_authenticated_user(request: Request, db: Session = Depends(get
                     role=str(snap["role"]),
                     is_active=True,
                 )
-                request.state.user_id = user_obj.id
-                db.info["user_id"] = user_obj.id
+                _note_user(request, db, user_obj)
                 return user_obj
 
     row = db.execute(
@@ -330,8 +340,7 @@ async def require_authenticated_user(request: Request, db: Session = Depends(get
                     "is_active": user.is_active,
                 },
             )
-    request.state.user_id = user.id
-    db.info["user_id"] = user.id
+    _note_user(request, db, user)
     return user
 
 
@@ -374,6 +383,9 @@ def login(body: LoginBody, request: Request, response: Response, db: Session = D
     user.last_login_at = _now()
     access, refresh, expires_at = _session_pair(db, user)
     db.commit()
+    from app.strategy.access import forget
+
+    forget(response)  # the Strategy page starts locked
     _cookies(response, access, refresh, secrets.token_urlsafe(32), session_expires_at=expires_at)
     return {"user": _public_user(user)}
 

@@ -1166,7 +1166,7 @@ def _execute_live_entry(
                 broker=BrokerType(broker_reg.selected_broker.value), order_id=resting.order_id,
                 client_order_id="", trading_symbol=target_symbol, side=OrderSide.BUY,
                 order_status=OrderStatus.SUBMITTED, requested_quantity=quantity, filled_quantity=0,
-                average_fill_price=None, status_message="Resting stop-limit BUY at C2 high", is_live=True,
+                average_fill_price=None, status_message="Resting stop-limit BUY", is_live=True,
             )
         else:
             if limit_price:
@@ -1293,7 +1293,7 @@ def _execute_live_entry(
                     setup.invalidation_reason = f"Live MARKET BUY not filled: {reason}"
                     setup.status_message = f"Live BUY {target_symbol} not filled at market ({reason})"
                 else:
-                    setup.invalidation_reason = f"Live BUY not filled at ₹{ref_price} (never bought above C2 high): {reason}"
+                    setup.invalidation_reason = f"Live BUY not filled at ₹{ref_price} (never bought above the trigger price): {reason}"
                     setup.status_message = f"Live BUY {target_symbol} not filled at ₹{ref_price} ({reason})"
                 _save_live(session, setup, event="live_order_rejected", severity="ERROR",
                            message=setup.status_message, symbol=target_symbol, details={"order_id": order_id})

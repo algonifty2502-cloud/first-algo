@@ -84,13 +84,12 @@ function GhostCandle({ kind }: { kind: 1 | 2 | 3 }) {
   )
 }
 
-export function CandleStage({ ce, pe, ceName, peName, legsOn, onOpen }: {
+export function CandleStage({ ce, pe, ceName, peName, legsOn, }: {
   ce?: StageSetup
   pe?: StageSetup
   ceName: string
   peName: string
   legsOn: Record<Side, boolean>
-  onOpen?: () => void
 }) {
   const [picked, setPicked] = useState<Side | null>(null)
   const furthest: Side = legsOn.PE && (!legsOn.CE || progress(pe) > progress(ce)) ? 'PE' : 'CE'
@@ -187,7 +186,6 @@ export function CandleStage({ ce, pe, ceName, peName, legsOn, onOpen }: {
 
       <footer className="stage-foot">
         <p aria-live="polite">{legsOn[side] ? setup?.status_message ?? 'Waiting for the strategy status' : `NIFTY ${side} is switched off, so the algo skips it.`}</p>
-        {onOpen && <button type="button" className="text-action" onClick={onOpen}>Strategy details</button>}
       </footer>
     </section>
   )
